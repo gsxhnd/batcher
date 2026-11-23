@@ -271,7 +271,7 @@ func (m *model) editFocused(row rosterRow) (bool, tea.Cmd) {
 }
 
 // renameBatch 修改主任务名称并持久化。队列中的任务经队列改名（异步落盘，列表实时刷新）；
-// 历史任务不在队列里，直接改数据库副本。最后重读数据库并刷新列表。
+// 历史任务先保存副本，成功后再提交内存修改。最后重读数据库并刷新列表。
 func (m *model) renameBatch(id, name string) error {
 	if m.queue != nil {
 		if _, inQueue := m.queue.BatchCopy(id); inQueue {
@@ -286,10 +286,12 @@ func (m *model) renameBatch(id, name string) error {
 	if !ok {
 		return fmt.Errorf("未找到任务 %s", id)
 	}
-	b.Name = strings.TrimSpace(name)
-	if err := b.Save(); err != nil {
+	updated := *b
+	updated.Name = strings.TrimSpace(name)
+	if err := updated.Save(); err != nil {
 		return err
 	}
+	*b = updated
 	m.syncRosterFromStore()
 	return nil
 }
@@ -377,7 +379,7 @@ func (m *model) retryFocused(row rosterRow) bool {
 
 // canStartRow 报告该行是一条还在等待、可以手动开始的主任务。暂停中的批次留给中止键。
 func (m model) canStartRow(row rosterRow) bool {
-	if m.queue == nil || row.batchID == "" || m.pausedBatch == row.batchID {
+	if m.queue == nil || row.batchID == "" || row.itemID != "" || m.pausedBatch == row.batchID {
 		return false
 	}
 	snap, ok := m.batchByID(row.batchID)

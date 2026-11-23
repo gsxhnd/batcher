@@ -120,6 +120,28 @@ func TestStatusTerminal(t *testing.T) {
 	}
 }
 
+func TestIsOutputExists(t *testing.T) {
+	tests := []struct {
+		name string
+		msg  string
+		want bool
+	}{
+		{name: "空错误", msg: "", want: false},
+		{name: "规划输出冲突", msg: "输出文件已存在: /tmp/a.mkv", want: true},
+		{name: "ffmpeg 单引号", msg: "File '/tmp/a.mkv' already exists. Exiting.", want: true},
+		{name: "ffmpeg 双引号大写", msg: "FILE \"/tmp/a.mkv\" ALREADY EXISTS.", want: true},
+		{name: "输入文件错误", msg: "输入文件已存在但无法读取", want: false},
+		{name: "字幕错误", msg: "字幕已存在", want: false},
+		{name: "宽泛英文", msg: "resource already exists", want: false},
+		{name: "输入路径碰巧包含英文", msg: "Input #0, mov, from 'already exists.mp4'", want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, IsOutputExists(tt.msg))
+		})
+	}
+}
+
 func TestItemAddStderrKeepsTail(t *testing.T) {
 	it := &Item{}
 	for i := range 60 {

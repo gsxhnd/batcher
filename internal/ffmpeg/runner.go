@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"runtime"
@@ -84,9 +85,19 @@ func newCommand(ctx context.Context, args []string) *exec.Cmd {
 func (r *Runner) Run(ctx context.Context, call Call) error {
 	if r.OnEvent == nil {
 		cmd := newCommand(ctx, call.Args)
+		tail := &stderrTail{}
+		stderr := newLineWriter(tail.add)
 		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		if err := cmd.Run(); err != nil {
+		cmd.Stderr = io.MultiWriter(os.Stderr, stderr)
+		err := cmd.Run()
+		stderr.Flush()
+		// 无事件监听时也要识别 ffmpeg 对已有输出返回零退出码的情况。
+		if ctx.Err() == nil {
+			if line := tail.existsLine(); line != "" {
+				err = fmt.Errorf("%w: %s", ErrOutputExists, line)
+			}
+		}
+		if err != nil {
 			if ctx.Err() != nil {
 				return fmt.Errorf("任务已取消: %w", ctx.Err())
 			}

@@ -457,6 +457,41 @@ func TestPresetReorderPersists(t *testing.T) {
 	assert.Equal(t, []presets.Preset{{Args: "b"}, {Args: "a"}, {Args: "c"}}, loaded, "顺序应持久化")
 }
 
+func TestPresetListNoticeSeverity(t *testing.T) {
+	t.Run("成功提示", func(t *testing.T) {
+		isolatePresets(t)
+		require.NoError(t, presets.Save([]presets.Preset{{Args: "a"}, {Args: "b"}}))
+		m := newModel()
+		m.openPresetList()
+		m.movePreset(1)
+		content := m.presetListContent()
+		assert.Contains(t, content, "已调整顺序")
+		assert.NotContains(t, content, "× 已调整顺序")
+	})
+
+	t.Run("普通提示", func(t *testing.T) {
+		isolatePresets(t)
+		m := newModel()
+		m.openPresetList()
+		press(&m, "e")
+		content := m.presetListContent()
+		assert.Contains(t, content, "还没有预设")
+		assert.NotContains(t, content, "× 还没有预设")
+	})
+
+	t.Run("错误提示", func(t *testing.T) {
+		isolatePresets(t)
+		m := newModel()
+		m.presets = []presets.Preset{{Args: "a"}, {Args: "b"}}
+		m.openPresetList()
+		presets.Bind(failPresetStore{})
+		m.movePreset(1)
+		content := m.presetListContent()
+		assert.Contains(t, content, "× 保存预设失败")
+		assert.NotContains(t, content, "× ×")
+	})
+}
+
 func TestPresetGuardsBuiltins(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
@@ -1098,6 +1133,38 @@ func TestRenameHistoryTask(t *testing.T) {
 	saved, err := db.LoadTask(batch.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "历史任务改名", saved.Name, "历史任务改名直接落盘")
+}
+
+func TestRenameHistoryTaskSaveFailureKeepsModel(t *testing.T) {
+	db, err := store.OpenDir(t.TempDir())
+	require.NoError(t, err)
+	task.BindStore(db)
+	presets.Bind(db)
+	t.Cleanup(func() {
+		_ = db.Close()
+		task.BindStore(nil)
+		presets.Bind(nil)
+	})
+
+	original := task.NewBatch("history", testPlanOut(t, "a.mkv"), command.Selection{Convert: true}, time.Now())
+	original.Name = "原始名称"
+	original.Status = task.StatusDone
+	require.NoError(t, original.Save())
+	m := newModel()
+	m.db = db
+	m.savedList = []*task.Batch{original}
+	task.BindStore(failTaskSaveStore{BatchStore: db})
+
+	err = m.renameBatch(original.ID, "未保存的名称")
+	require.Error(t, err)
+	m.syncRoster()
+	require.Len(t, m.roster, 1)
+	assert.Equal(t, "原始名称", m.savedList[0].Name, "落盘失败不能修改列表共享的任务对象")
+	assert.Contains(t, m.roster[0].title, "原始名称")
+	assert.NotContains(t, m.roster[0].title, "未保存的名称")
+	stored, loadErr := db.LoadTask(original.ID)
+	require.NoError(t, loadErr)
+	assert.Equal(t, "原始名称", stored.Name)
 }
 
 // editFixturePlan 用占位文件生成一份真实计划，供编辑测试预填与入队。

@@ -51,26 +51,41 @@ func TestRunnerEmitsLifecycleEvents(t *testing.T) {
 }
 
 func TestRunnerExistingOutputExitZeroIsFailure(t *testing.T) {
-	t.Setenv(existingOutputHelperEnv, "1")
-	orig := ffmpegBin
-	ffmpegBin = os.Args[0]
-	t.Cleanup(func() { ffmpegBin = orig })
-
-	var events []Event
-	r := &Runner{OnEvent: func(e Event) { events = append(events, e) }}
-	err := r.Run(context.Background(), Call{Total: 1, Args: []string{"-n", "-i", "a.mkv", "out.mkv"}})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "已存在")
-	assert.Contains(t, err.Error(), "already exists")
-	require.NotEmpty(t, events)
-	assert.Equal(t, EventCommandFailed, events[len(events)-1].Type)
-	var logged bool
-	for _, e := range events {
-		if e.Type == EventLog && strings.Contains(e.Message, "already exists") {
-			logged = true
+	for _, withListener := range []bool{true, false} {
+		name := "无事件监听"
+		if withListener {
+			name = "有事件监听"
 		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(existingOutputHelperEnv, "1")
+			orig := ffmpegBin
+			ffmpegBin = os.Args[0]
+			t.Cleanup(func() { ffmpegBin = orig })
+
+			var events []Event
+			r := &Runner{}
+			if withListener {
+				r.OnEvent = func(e Event) { events = append(events, e) }
+			}
+			err := r.Run(context.Background(), Call{Total: 1, Args: []string{"-n", "-i", "a.mkv", "out.mkv"}})
+			require.Error(t, err)
+			assert.ErrorIs(t, err, ErrOutputExists)
+			assert.Contains(t, err.Error(), "already exists")
+			if !withListener {
+				assert.Empty(t, events)
+				return
+			}
+			require.NotEmpty(t, events)
+			assert.Equal(t, EventCommandFailed, events[len(events)-1].Type)
+			var logged bool
+			for _, e := range events {
+				if e.Type == EventLog && strings.Contains(e.Message, "already exists") {
+					logged = true
+				}
+			}
+			assert.True(t, logged, "stderr 里的已存在提示仍要出现在日志里")
+		})
 	}
-	assert.True(t, logged, "stderr 里的已存在提示仍要出现在日志里")
 }
 
 func TestRunnerReportsFailure(t *testing.T) {

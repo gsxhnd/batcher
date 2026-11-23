@@ -77,7 +77,14 @@ func IsOutputExists(msg string) bool {
 	if msg == "" {
 		return false
 	}
-	return strings.Contains(msg, "已存在") || strings.Contains(strings.ToLower(msg), "already exists")
+	if strings.Contains(msg, "输出文件已存在") {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	if !strings.Contains(lower, "already exists") {
+		return false
+	}
+	return strings.Contains(lower, "file '") || strings.Contains(lower, "file \"")
 }
 
 // BeginAttemptLog 为新的一次执行准备一段输出。调用方需已持有队列锁。

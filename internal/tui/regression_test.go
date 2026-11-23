@@ -959,6 +959,23 @@ func TestStartStoredPendingTaskWithX(t *testing.T) {
 	assert.Equal(t, stored.ID, queued.ID, "重新入队必须保留历史任务 ID")
 }
 
+func TestStartOnlyFromBatchRow(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	testQueue(t, &m)
+	batch, err := m.queue.Enqueue(testPlanOut(t, "a.mkv"), queueSelection())
+	require.NoError(t, err)
+	m.expanded = map[string]bool{batch.ID: true}
+	m.syncRoster()
+	require.Len(t, m.roster, 2)
+
+	assert.True(t, m.canStartRow(m.roster[0]), "等待中的主任务行可以开始")
+	assert.False(t, m.canStartRow(m.roster[1]), "子任务行不能启动整个批次")
+	attempt := m.roster[1]
+	attempt.attempt = 1
+	assert.False(t, m.canStartRow(attempt), "执行次数行也不能启动整个批次")
+}
+
 // 删除后不移除事件喂给 Update 就直接退出，quitCleanup 仍要删掉数据库记录。
 func TestQuitCleanupDeletesForgottenBeforeEvents(t *testing.T) {
 	db, err := store.OpenDir(t.TempDir())

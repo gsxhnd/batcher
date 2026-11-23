@@ -958,7 +958,12 @@ func (m model) presetListContent() string {
 		b.WriteString("\n  " + codeStyle.Render(m.presets[cur].Args) + "\n")
 	}
 	if m.modal != nil && m.modal.err != "" {
-		b.WriteString("  " + errorStyle.Render("× "+m.modal.err) + "\n")
+		notice := m.modal.err
+		style := statusStyle
+		if isErrorNotice(notice) {
+			style = errorStyle
+		}
+		b.WriteString("  " + style.Render(notice) + "\n")
 	}
 	b.WriteString("  " + descStyle.Render("a 空白新建 · c 复制当前 · e 编辑 · d 删除 · J/K 排序 · esc 关闭") + "\n")
 	return b.String()
