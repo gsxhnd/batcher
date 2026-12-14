@@ -399,7 +399,8 @@ func (m model) progressBlock() string {
 		return "  " + subtitleStyle.Render("正在启动...") + "\n"
 	}
 	if !m.focusedBatchRunning() && !paused {
-		head := fmt.Sprintf("进度: %d/%d 完成，耗时 %s", settled, total, m.focusedElapsed().Round(time.Second).String())
+		label, d := m.progressElapsed(true)
+		head := fmt.Sprintf("%s: %d/%d 完成，%s %s", m.progressScope(), settled, total, label, d.Round(time.Second).String())
 		if failed > 0 {
 			head += fmt.Sprintf("，失败 %d", failed)
 		}
@@ -424,10 +425,96 @@ func (m model) focusedElapsed() time.Duration {
 	return m.elapsed
 }
 
+// onSubtaskRow 表示光标停在子任务或它的某一次上，而不是主任务行。
+func (m model) onSubtaskRow() bool {
+	row, ok := m.focusedRosterRow()
+	return ok && row.itemID != ""
+}
+
+// focusedItemElapsed 返回光标所在子任务这一次执行的耗时；
+// 停在主任务行、还没开始或旧记录没有耗时数据时返回 false。
+func (m model) focusedItemElapsed() (time.Duration, bool) {
+	row, ok := m.focusedRosterRow()
+	if !ok || row.itemID == "" {
+		return 0, false
+	}
+	return m.itemElapsed(row)
+}
+
+// itemElapsed 计算某个子任务行的耗时：已结束的用队列记下的 DurationMs，
+// 执行中的用本次开始时刻。次数行只有最近一次留有耗时记录，
+// 看更早的次数时返回 false，界面退回主任务总耗时。
+func (m model) itemElapsed(row rosterRow) (time.Duration, bool) {
+	snap, ok := m.batchByID(row.batchID)
+	if !ok || snap == nil {
+		return 0, false
+	}
+	var it *task.Item
+	for _, x := range snap.Items {
+		if x != nil && x.ID == row.itemID {
+			it = x
+			break
+		}
+	}
+	if it == nil {
+		return 0, false
+	}
+	if row.attempt > 0 && row.attempt != it.Attempts {
+		return 0, false
+	}
+	switch it.Status {
+	case task.StatusDone, task.StatusFailed, task.StatusCanceled, task.StatusInterrupted:
+		if it.DurationMs > 0 {
+			return time.Duration(it.DurationMs) * time.Millisecond, true
+		}
+		return 0, false
+	case task.StatusRunning:
+		start, ok := m.itemStart[itemStartKey(row.batchID, row.itemID)]
+		if !ok || start.IsZero() {
+			return 0, false
+		}
+		end := time.Now()
+		if !m.pausedAt.IsZero() && m.pausedBatch == row.batchID {
+			end = m.pausedAt
+		}
+		d := end.Sub(start)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+// progressScope 给进度行加主语：停在子任务上时进度仍是主任务的，要点明来源。
+func (m model) progressScope() string {
+	if m.onSubtaskRow() {
+		return "主任务进度"
+	}
+	return "进度"
+}
+
+// progressElapsed 给进度行挑耗时来源：主任务行用总耗时；子任务行优先用自己的耗时，
+// 还没有数据时退回主任务总耗时并标明来源，免得把总耗时当成子任务耗时。
+// idle 为真表示批次已结束（用快照的起止时间），否则用实时计时。
+func (m model) progressElapsed(idle bool) (string, time.Duration) {
+	if d, ok := m.focusedItemElapsed(); ok {
+		return "子任务耗时", d
+	}
+	label := "耗时"
+	if m.onSubtaskRow() {
+		label = "主任务耗时"
+	}
+	if idle {
+		return label, m.focusedElapsed()
+	}
+	return label, m.elapsedNow()
+}
+
 // progressHint 组合进度/耗时的一行状态文本，超宽时截断。
 func (m model) progressHint() string {
 	settled, failed, skipped, canceled, total, paused := m.progressNumbers()
-	hint := fmt.Sprintf("进度: %d/%d", settled, total)
+	hint := fmt.Sprintf("%s: %d/%d", m.progressScope(), settled, total)
 	if failed > 0 {
 		hint += fmt.Sprintf("，失败 %d", failed)
 	}
@@ -437,7 +524,8 @@ func (m model) progressHint() string {
 	if skipped > 0 {
 		hint += fmt.Sprintf("，跳过 %d", skipped)
 	}
-	hint += "   耗时: " + m.elapsedNow().Round(time.Second).String()
+	label, d := m.progressElapsed(false)
+	hint += "   " + label + ": " + d.Round(time.Second).String()
 	if paused {
 		hint += "（已暂停）"
 	}
@@ -682,6 +770,10 @@ func (m model) itemProgressHint(p ffmpeg.Progress) string {
 	}
 	if p.FPS > 0 {
 		hint += "  " + trimFloat(p.FPS) + " fps"
+	}
+	// 执行中的子任务顺带报自己的墙钟耗时，别让用户去主任务的总耗时里猜。
+	if d, ok := m.focusedItemElapsed(); ok {
+		hint += "  子任务耗时 " + d.Round(time.Second).String()
 	}
 	return "  " + ansi.Truncate(subtitleStyle.Render(hint), max(m.rightW-2, 10), "…")
 }

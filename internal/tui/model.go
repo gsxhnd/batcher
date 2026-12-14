@@ -132,6 +132,9 @@ type model struct {
 	pausedAt    time.Time // 非零时处于暂停等待决策，计时冻结到该时刻
 	queue       *task.Queue
 
+	// 子任务本次开始时刻：收到 item_started 时记下，执行中的子任务按它显示自己的耗时。
+	itemStart map[string]time.Time
+
 	// 队列视图：主任务 + 可展开的子任务 + 子任务下可展开的每一次。
 	roster           []rosterRow
 	expanded         map[string]bool // 主任务 ID → 是否展开子任务（未记录时：运行/暂停的主任务默认展开）
@@ -1676,6 +1679,22 @@ func (m model) elapsedNow() time.Duration {
 	return end.Sub(m.startAt)
 }
 
+// markItemStart 记下子任务本次开始的时刻，执行中的子任务按它算自己的耗时。
+func (m *model) markItemStart(batchID, itemID string) {
+	if batchID == "" || itemID == "" {
+		return
+	}
+	if m.itemStart == nil {
+		m.itemStart = make(map[string]time.Time, 4)
+	}
+	m.itemStart[itemStartKey(batchID, itemID)] = time.Now()
+}
+
+// itemStartKey 是子任务开始时刻表的键：主任务 ID 与子任务 ID 拼在一起。
+func itemStartKey(batchID, itemID string) string {
+	return batchID + "\x00" + itemID
+}
+
 // setStatus 更新临时提示，并按它是否占详情行数重算滚动区高度。
 func (m *model) setStatus(msg string) {
 	if m.statusMsg == msg {
@@ -1783,6 +1802,7 @@ func (m *model) handleQueueEvent(e task.QueueEvent) tea.Cmd {
 		// 决策（重试/跳过）已生效，队列恢复执行：把暂停时长从总耗时扣除。
 		m.pausedBatch = ""
 		m.resumeTimer()
+		m.markItemStart(e.BatchID, e.ItemID)
 		if idx := itemIndexOf(e.ItemID); idx >= 0 && idx < len(m.files) {
 			cmd = m.handleEvent(ffmpeg.Event{Type: ffmpeg.EventCommandStart, Index: idx, Total: m.total, Command: m.files[idx].cmd})
 			// 正在看这个子任务时，重试后光标跟到新的一次；浏览其他任务时不抢走光标。

@@ -1115,6 +1115,60 @@ func TestFocusedBatchUsesOwnSnapshotWhileAnotherRuns(t *testing.T) {
 	assert.Contains(t, m.progressHint(), "40s", "只有切回 active batch 才使用全局实时耗时")
 }
 
+// 子任务详情里的耗时必须是这个子任务自己的：已结束的用队列记下的 DurationMs，
+// 执行中的用本次开始时刻，只有还没有数据时才退回主任务总耗时，并标明来源。
+func TestSubtaskShowsOwnElapsedNotBatchTotal(t *testing.T) {
+	isolatePresets(t)
+	now := time.Now()
+	b := &task.Batch{
+		ID: "b", Status: task.StatusRunning, StartedAt: now.Add(-40 * time.Second),
+		Items: []*task.Item{
+			{ID: "001", Status: task.StatusDone, Attempts: 2, DurationMs: 12000},
+			{ID: "002", Status: task.StatusRunning, Attempts: 1},
+			{ID: "003", Status: task.StatusPending},
+		},
+	}
+	m := newModel()
+	m.width, m.height, m.rightW = 120, 36, 100
+	m.running, m.activeBatch, m.startAt = true, b.ID, b.StartedAt
+	m.liveBatches = map[string]*task.Batch{b.ID: b}
+	m.itemStart = map[string]time.Time{itemStartKey("b", "002"): now.Add(-7 * time.Second)}
+	m.roster = []rosterRow{
+		{batchID: "b"},
+		{batchID: "b", itemID: "001", state: fileDone},
+		{batchID: "b", itemID: "002", state: fileRunning},
+		{batchID: "b", itemID: "003", state: filePending},
+		{batchID: "b", itemID: "001", attempt: 1, state: fileFailed},
+		{batchID: "b", itemID: "001", attempt: 2, state: fileDone},
+	}
+
+	m.fileCursor = 1
+	assert.Contains(t, m.progressBlock(), "子任务耗时: 12s", "已结束的子任务要用自己的耗时")
+	assert.NotContains(t, m.progressBlock(), "主任务耗时", "有子任务耗时就不该再报总耗时")
+
+	m.fileCursor = 2
+	assert.Contains(t, m.progressBlock(), "子任务耗时: 7s", "执行中的子任务按开始时刻算自己的耗时")
+
+	m.fileCursor = 3
+	assert.Contains(t, m.progressBlock(), "主任务耗时", "还没开始的子任务退回主任务总耗时并标明来源")
+
+	m.fileCursor = 4
+	assert.Contains(t, m.progressBlock(), "主任务耗时", "更早的次数没有耗时记录，不能拿最近一次的顶替")
+	m.fileCursor = 5
+	assert.Contains(t, m.progressBlock(), "子任务耗时: 12s", "最近一次的次数行显示最近一次的耗时")
+
+	m.fileCursor = 0
+	assert.Contains(t, m.progressBlock(), "耗时: 40s", "主任务行仍然显示总耗时")
+
+	// 批次结束后耗时取快照的起止时间，子任务仍显示自己的。
+	b.Status, b.FinishedAt = task.StatusDone, now
+	m.running = false
+	m.fileCursor = 1
+	idle := m.progressBlock()
+	assert.Contains(t, idle, "主任务进度: 1/3 完成", "子任务上的进度要点明是主任务的")
+	assert.Contains(t, idle, "子任务耗时 12s")
+}
+
 func TestApplyBatchStartUsesSnapshotStartTime(t *testing.T) {
 	started := time.Now().Add(-12 * time.Second)
 	m := newModel()
