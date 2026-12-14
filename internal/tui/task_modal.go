@@ -617,7 +617,7 @@ func enqueueConfirmLines(md *modal, width int) ([]string, []jobSpan) {
 	add(md.prompt)
 	if len(md.sharedFonts) > 0 {
 		add("")
-		add(sectionTitleStyle.Render("字体"))
+		add(sectionTitleStyle.Render(fontSectionTitle(len(md.sharedFonts))))
 		for _, font := range md.sharedFonts {
 			add("  " + font)
 		}
@@ -631,7 +631,7 @@ func enqueueConfirmLines(md *modal, width int) ([]string, []jobSpan) {
 		if open {
 			lines = append(lines, pathSection(job.files, "文件", width)...)
 			if md.showJobFonts {
-				lines = append(lines, pathSection(job.fonts, "字体", width)...)
+				lines = append(lines, pathSection(job.fonts, fontSectionTitle(len(job.fonts)), width)...)
 			}
 			lines = append(lines, subtitleNoticeLines(job, width)...)
 		}
@@ -697,6 +697,15 @@ func countPhrase(n int, name string) string {
 		return "没有" + name
 	}
 	return fmt.Sprintf("%d 个%s", n, name)
+}
+
+// fontSectionTitle 带数量的字体小节标题，让确认弹窗一眼看出内嵌了几个字体。
+// 空列表沿用「字体」，交给 pathSection 显示「（没有字体）」。
+func fontSectionTitle(n int) string {
+	if n == 0 {
+		return "字体"
+	}
+	return fmt.Sprintf("字体（共 %d 个）", n)
 }
 
 func pathSection(paths []string, title string, width int) []string {

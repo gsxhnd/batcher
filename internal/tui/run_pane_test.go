@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -47,7 +48,7 @@ func TestPinnedCmdRender(t *testing.T) {
 	m.running = true
 	m.current = "ffmpeg -i /very/long/path/a.mkv -c copy " + strings.Repeat("-metadata a=b ", 20) + "out/a.mkv"
 
-	out := m.render()
+	out := ansi.Strip(m.render())
 	require.Contains(t, out, "固定 · 当前任务完整命令", "应显示置顶命令区标题")
 	require.Contains(t, out, "ffmpeg -i /very/long/path/a.mkv", "完整命令应显示（含前段）")
 	require.Contains(t, out, "out/a.mkv", "长命令折行后结尾不应缺失")

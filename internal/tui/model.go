@@ -147,12 +147,9 @@ type model struct {
 
 func newModel() model {
 	m := model{
-		ctx:   context.Background(),
-		focus: panelRun,
-		bar: progress.New(
-			progress.WithColors(lipgloss.Color(cProgress), lipgloss.Color(cOk)),
-			progress.WithScaled(true),
-		),
+		ctx:    context.Background(),
+		focus:  panelRun,
+		bar:    newProgressBar(),
 		runIdx: -1,
 	}
 	user, err := presets.Load()
@@ -160,9 +157,53 @@ func newModel() model {
 		m.setStatus("× 读取自定义预设失败: " + err.Error())
 	}
 	m.presets = user
-	m.bar.EmptyColor = lipgloss.Color(cKeyBg)
-	m.bar.PercentageStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(cText)).Bold(true)
 	return m
+}
+
+// newProgressBar 按当前配色建一条进度条。
+func newProgressBar() progress.Model {
+	bar := progress.New(
+		progress.WithColors(col(cProgress), col(cOk)),
+		progress.WithScaled(true),
+	)
+	bar.EmptyColor = col(cKeyBg)
+	bar.PercentageStyle = lipgloss.NewStyle().Foreground(col(cText)).Bold(true)
+	return bar
+}
+
+// applyBackground 按终端背景明暗切换整套配色，并刷新已经建好的组件样式。
+// 包级样式由 applyTheme 重建；进度条和输入框是按颜色快照建的，需要单独换一遍。
+func (m *model) applyBackground(isDark bool) {
+	if isDark == themeDark {
+		return
+	}
+	applyTheme(isDark)
+	width := m.bar.Width()
+	m.bar = newProgressBar()
+	if width > 0 {
+		m.bar.SetWidth(width)
+	}
+	m.refreshFieldStyles()
+}
+
+// refreshFieldStyles 让当前打开的弹窗（含入队确认背后保存的表单）用上新配色。
+func (m *model) refreshFieldStyles() {
+	for _, md := range []*modal{m.modal, m.modalTaskForm()} {
+		if md == nil {
+			continue
+		}
+		for i := range md.fields {
+			md.fields[i].input.SetStyles(fieldInputStyles())
+		}
+	}
+}
+
+// modalTaskForm 返回入队确认背后保存的创建表单，没有时返回 nil。
+func (m model) modalTaskForm() *modal {
+	if m.modal == nil {
+		return nil
+	}
+	return m.modal.taskForm
 }
 
 // initQueue 在拥有最终 ctx 与事件通道后启动队列消费者；事件写入缓冲 channel，
@@ -317,6 +358,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.logDirty = false
 			}
 		}
+		return m, nil
+
+	case tea.BackgroundColorMsg:
+		// 终端背景明暗变化时整体换配色；包级样式随之重建。
+		m.applyBackground(msg.IsDark())
 		return m, nil
 
 	case tea.MouseClickMsg:
@@ -854,10 +900,9 @@ func (m *model) scrollCmdPane(delta int) {
 func (m *model) syncCmdPane() {
 	m.cmdVp.SetWidth(max(m.rightW-4, 10))
 	m.cmdVp.SetHeight(m.pinCmdMaxLines())
-	cmd := m.pinnedCmdText()
 	wrapped := ""
-	if cmd != "" {
-		wrapped = wrapText(cmdPinStyle.Render(cmd), max(m.rightW-4, 10))
+	if m.pinnedCmdText() != "" {
+		wrapped = wrapText(m.cmdHighlighted(), max(m.rightW-4, 10))
 	}
 	if wrapped != m.cmdContent {
 		m.cmdContent = wrapped
@@ -1354,15 +1399,11 @@ func (m *model) syncRoster() {
 func (m *model) syncRosterSnapshot(live []*task.Batch) {
 	rows := make([]rosterRow, 0, 8)
 	for _, b := range m.rosterBatchesSnapshot(live) {
-		c := b.Counts()
-		settled := c.Done + c.Skipped + c.Canceled
-		title := fmt.Sprintf("%s（%s %d/%d）", b.Name, batchStateText(b.Status), settled, c.Total)
-		if c.Failed > 0 {
-			title = fmt.Sprintf("%s（%s %d/%d 失败%d）", b.Name, batchStateText(b.Status), settled, c.Total, c.Failed)
-		}
+		// 主任务行只放名称；状态、完成数和进度条由 rosterRowView 按当前快照渲染，
+		// 避免同一行里重复写两遍状态。
 		rows = append(rows, rosterRow{
 			batchID: b.ID,
-			title:   title,
+			title:   b.Name,
 			state:   batchState(b.Status),
 		})
 		open, seen := m.expanded[b.ID]

@@ -4,170 +4,160 @@ package tui
 
 import "charm.land/lipgloss/v2"
 
-// 配色按深色终端设计：冷色强调、低饱和状态色，避免高亮把正文冲掉。
-const (
-	cAccent      = "73"  // 焦点边框、链接
-	cAccentHi    = "159" // 选中文字
-	cProgress    = "81"  // 进度条已完成段
-	cText        = "252"
-	cTextDim     = "246"
-	cMuted       = "243"
-	cBorder      = "240"
-	cBorderDim   = "237"
-	cDimBg       = "234" // 弹窗打开时压暗主界面
-	cInput       = "255"
-	cOnColor     = "231"
-	cPlaceholder = "241"
-	cLabel       = "152"
-	cStepOk      = "157"
-	cStepErr     = "224"
-	cOk          = "114"
-	cErr         = "210"
-	cWarn        = "222"
-	cInfo        = "110"
-	cHeaderBg    = "236"
-	cSelectBg    = "24"
-	cKeyBg       = "238"
-	cBadgeBg     = "31"
-	cOkBg        = "22"
-	cErrBg       = "52"
-	cRunBg       = "23"
+// 样式统一在 buildStyles 里按当前配色重建：applyTheme 切换明暗时整体刷新。
+// 配色取值见 theme.go。
+var (
+	subtitleStyle     lipgloss.Style
+	taskTitleStyle    lipgloss.Style
+	titleMarkStyle    lipgloss.Style
+	selectedStyle     lipgloss.Style
+	selectedMark      lipgloss.Style
+	selectedRowStyle  lipgloss.Style
+	normalStyle       lipgloss.Style
+	descStyle         lipgloss.Style
+	codeStyle         lipgloss.Style
+	labelStyle        lipgloss.Style
+	labelFocusedStyle lipgloss.Style
+	checkedStyle      lipgloss.Style
+	uncheckedStyle    lipgloss.Style
+	errorStyle        lipgloss.Style
+	errorToastStyle   lipgloss.Style
+	dragSelectStyle   lipgloss.Style
+	statusStyle       lipgloss.Style
+	appBadgeStyle     lipgloss.Style
+	headerBarStyle    lipgloss.Style
+	stepActiveStyle   lipgloss.Style
+	stepTodoStyle     lipgloss.Style
+	stepOkStyle       lipgloss.Style
+	stepErrStyle      lipgloss.Style
+	dividerStyle      lipgloss.Style
+	gutterStyle       lipgloss.Style
+	helpKeyStyle      lipgloss.Style
+	helpDescStyle     lipgloss.Style
+	helpSepStyle      lipgloss.Style
+	footerPadStyle    lipgloss.Style
+
+	sectionTitleStyle   lipgloss.Style
+	panelTitleStyle     lipgloss.Style
+	panelTitleIdleStyle lipgloss.Style
+
+	logLineInfoStyle    lipgloss.Style
+	logLineDoneStyle    lipgloss.Style
+	logLineFailedStyle  lipgloss.Style
+	logLineDefaultStyle lipgloss.Style
+
+	// cmdPinStyle 执行中置顶完整 CLI 命令的兜底样式（解析失败时整条按它显示）。
+	cmdPinStyle lipgloss.Style
+
+	// dimStyle 弹窗打开时压暗主界面的底色。
+	dimStyle lipgloss.Style
+
+	// 命令语法着色：按 token 角色分色，取代改造前整条单一暖黄。
+	cmdProgStyle   lipgloss.Style
+	cmdFlagStyle   lipgloss.Style
+	cmdInputStyle  lipgloss.Style
+	cmdCodecStyle  lipgloss.Style
+	cmdFilterStyle lipgloss.Style
+	cmdMetaStyle   lipgloss.Style
+	cmdOutputStyle lipgloss.Style
+
+	// 列表里的树形连接线、迷你进度条轨道与状态胶囊。
+	treeStyle       lipgloss.Style
+	trackStyle      lipgloss.Style
+	miniFillStyle   lipgloss.Style
+	stateRunStyle   lipgloss.Style
+	stateOkStyle    lipgloss.Style
+	stateErrStyle   lipgloss.Style
+	statePauseStyle lipgloss.Style
+	stateIdleStyle  lipgloss.Style
+
+	// 顶栏队列概览。
+	overviewStyle    lipgloss.Style
+	overviewNumStyle lipgloss.Style
 )
 
-var (
-	subtitleStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cTextDim)).
-			Padding(0, 1)
-
-	taskTitleStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color(cAccentHi))
-
-	titleMarkStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cAccent)).
-			Bold(true)
-
-	selectedStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color(cAccentHi))
-
-	selectedMark = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cAccent)).
-			Bold(true)
-
+// buildStyles 按当前配色重建全部样式。包初始化时由 applyTheme 调用一次。
+func buildStyles() {
+	subtitleStyle = lipgloss.NewStyle().Foreground(col(cTextDim)).Padding(0, 1)
+	taskTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cAccentHi))
+	titleMarkStyle = lipgloss.NewStyle().Foreground(col(cAccent)).Bold(true)
+	selectedStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cAccentHi))
+	selectedMark = lipgloss.NewStyle().Foreground(col(cAccent)).Bold(true)
 	// selectedRowStyle 铺满侧栏一行的选中底色。只用于整行渲染，避免套在已有颜色上被重置。
-	selectedRowStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color(cInput)).
-				Background(lipgloss.Color(cSelectBg)).
-				Bold(true)
+	selectedRowStyle = lipgloss.NewStyle().Foreground(col(cInput)).Background(col(cSelectBg)).Bold(true)
 
-	normalStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cText))
+	normalStyle = lipgloss.NewStyle().Foreground(col(cText))
+	descStyle = lipgloss.NewStyle().Foreground(col(cMuted))
+	codeStyle = lipgloss.NewStyle().Foreground(col(cWarn))
+	labelStyle = lipgloss.NewStyle().Foreground(col(cLabel)).Width(16)
+	labelFocusedStyle = lipgloss.NewStyle().Foreground(col(cAccentHi)).Bold(true).Width(16)
 
-	descStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cMuted))
+	checkedStyle = lipgloss.NewStyle().Foreground(col(cOk)).Bold(true)
+	uncheckedStyle = lipgloss.NewStyle().Foreground(col(cMuted))
 
-	codeStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cWarn))
-
-	labelStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cLabel)).
-			Width(16)
-
-	labelFocusedStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color(cAccentHi)).
-				Bold(true).
-				Width(16)
-
-	checkedStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color(cOk)).Bold(true)
-	uncheckedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(cMuted))
-
-	errorStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cErr)).
-			Bold(true)
-
+	errorStyle = lipgloss.NewStyle().Foreground(col(cErr)).Bold(true)
 	// errorToastStyle 右上角错误卡片：和面板一样的圆角边框，底色跟顶栏齐，只把字和边框标红。
 	errorToastStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cErr)).
-			Background(lipgloss.Color(cHeaderBg)).
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(lipgloss.Color(cErr)).
-			BorderBackground(lipgloss.Color(cHeaderBg)).
-			Padding(0, 1)
+		Foreground(col(cErr)).
+		Background(col(cHeaderBg)).
+		Border(lipgloss.RoundedBorder()).
+		BorderForeground(col(cErr)).
+		BorderBackground(col(cHeaderBg)).
+		Padding(0, 1)
 
 	// dragSelectStyle 鼠标拖选时盖住被选中的格子。
-	dragSelectStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cOnColor)).
-			Background(lipgloss.Color(cSelectBg))
+	dragSelectStyle = lipgloss.NewStyle().Foreground(col(cOnColor)).Background(col(cSelectBg))
 
-	statusStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cInfo))
+	statusStyle = lipgloss.NewStyle().Foreground(col(cInfo))
+	appBadgeStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cOnColor)).Background(col(cBadgeBg)).Padding(0, 1)
+	headerBarStyle = lipgloss.NewStyle().Background(col(cHeaderBg))
 
-	appBadgeStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color(cOnColor)).
-			Background(lipgloss.Color(cBadgeBg)).
-			Padding(0, 1)
+	stepActiveStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cAccentHi)).Background(col(cRunBg))
+	stepTodoStyle = lipgloss.NewStyle().Foreground(col(cText)).Background(col(cHeaderBg))
+	stepOkStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cStepOk)).Background(col(cOkBg))
+	stepErrStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cStepErr)).Background(col(cErrBg))
 
-	headerBarStyle = lipgloss.NewStyle().
-			Background(lipgloss.Color(cHeaderBg))
+	dividerStyle = lipgloss.NewStyle().Foreground(col(cBorder))
+	gutterStyle = lipgloss.NewStyle().Foreground(col(cBorderDim))
+	helpKeyStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cOnColor)).Background(col(cKeyBg)).Padding(0, 1)
+	helpDescStyle = lipgloss.NewStyle().Foreground(col(cTextDim))
+	helpSepStyle = lipgloss.NewStyle().Foreground(col(cMuted))
+	footerPadStyle = lipgloss.NewStyle().Background(col(cHeaderBg))
 
-	stepActiveStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color(cAccentHi)).
-			Background(lipgloss.Color(cRunBg))
+	sectionTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cAccent))
+	panelTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cAccentHi))
+	panelTitleIdleStyle = lipgloss.NewStyle().Foreground(col(cTextDim))
 
-	stepTodoStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cText)).
-			Background(lipgloss.Color(cHeaderBg))
+	logLineInfoStyle = lipgloss.NewStyle().Foreground(col(cAccent))
+	logLineDoneStyle = lipgloss.NewStyle().Foreground(col(cOk))
+	logLineFailedStyle = lipgloss.NewStyle().Foreground(col(cErr))
+	logLineDefaultStyle = lipgloss.NewStyle().Foreground(col(cTextDim))
 
-	stepOkStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color(cStepOk)).
-			Background(lipgloss.Color(cOkBg))
+	cmdPinStyle = lipgloss.NewStyle().Foreground(col(cWarn)).Bold(true)
 
-	stepErrStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color(cStepErr)).
-			Background(lipgloss.Color(cErrBg))
+	// dimStyle 弹窗打开时压暗主界面：前景再压暗一档，让弹窗成为唯一焦点。
+	dimStyle = lipgloss.NewStyle().Foreground(col(cBorderDim)).Background(col(cDimBg))
 
-	dividerStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cBorder))
+	cmdProgStyle = lipgloss.NewStyle().Foreground(col(cCmdProg))
+	cmdFlagStyle = lipgloss.NewStyle().Foreground(col(cCmdFlag))
+	cmdInputStyle = lipgloss.NewStyle().Foreground(col(cCmdInput))
+	cmdCodecStyle = lipgloss.NewStyle().Foreground(col(cCmdCodec))
+	cmdFilterStyle = lipgloss.NewStyle().Foreground(col(cCmdFilter))
+	cmdMetaStyle = lipgloss.NewStyle().Foreground(col(cCmdMeta))
+	cmdOutputStyle = lipgloss.NewStyle().Foreground(col(cCmdOutput))
 
-	gutterStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cBorderDim))
+	treeStyle = lipgloss.NewStyle().Foreground(col(cTreeLine))
+	trackStyle = lipgloss.NewStyle().Foreground(col(cTrackBg))
+	miniFillStyle = lipgloss.NewStyle().Foreground(col(cProgress))
+	stateRunStyle = lipgloss.NewStyle().Foreground(col(cAccentHi)).Background(col(cRunBg))
+	stateOkStyle = lipgloss.NewStyle().Foreground(col(cStepOk)).Background(col(cOkBg))
+	stateErrStyle = lipgloss.NewStyle().Foreground(col(cStepErr)).Background(col(cErrBg))
+	statePauseStyle = lipgloss.NewStyle().Foreground(col(cWarn)).Background(col(cKeyBg))
+	stateIdleStyle = lipgloss.NewStyle().Foreground(col(cPendingFg)).Background(col(cPendingBg))
 
-	helpKeyStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color(cOnColor)).
-			Background(lipgloss.Color(cKeyBg)).
-			Padding(0, 1)
+	// 顶栏队列概览：底色跟顶栏齐，否则会在标题栏里露出一段默认底色。
+	overviewStyle = lipgloss.NewStyle().Foreground(col(cTextDim)).Background(col(cHeaderBg))
+	overviewNumStyle = lipgloss.NewStyle().Foreground(col(cText)).Bold(true).Background(col(cHeaderBg))
+}
 
-	helpDescStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cTextDim))
-
-	helpSepStyle = lipgloss.NewStyle().
-			Foreground(lipgloss.Color(cMuted))
-
-	footerPadStyle = lipgloss.NewStyle().
-			Background(lipgloss.Color(cHeaderBg))
-
-	sectionTitleStyle = lipgloss.NewStyle().
-				Bold(true).
-				Foreground(lipgloss.Color(cAccent))
-
-	panelTitleStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color(cAccentHi))
-
-	panelTitleIdleStyle = lipgloss.NewStyle().
-				Foreground(lipgloss.Color(cTextDim))
-
-	logLineInfoStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color(cAccent))
-	logLineDoneStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color(cOk))
-	logLineFailedStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color(cErr))
-	logLineDefaultStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(cTextDim))
-
-	// cmdPinStyle 执行中置顶完整 CLI 命令的高亮样式（暖色，与日志区分）。
-	cmdPinStyle = lipgloss.NewStyle().Foreground(lipgloss.Color(cWarn)).Bold(true)
-)
+func init() { applyTheme(true) }

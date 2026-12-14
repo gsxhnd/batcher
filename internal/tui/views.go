@@ -27,10 +27,6 @@ func (m model) View() tea.View {
 	return v
 }
 
-var dimStyle = lipgloss.NewStyle().
-	Foreground(lipgloss.Color(cBorder)).
-	Background(lipgloss.Color(cDimBg))
-
 // dimScreen 去掉主界面原有颜色，铺成一层灰底，让弹窗成为唯一的焦点。
 func (m model) dimScreen(s string) string {
 	style := dimStyle
@@ -202,16 +198,59 @@ func (m model) taskDetail() string {
 
 // ---------- 顶栏与底栏 ----------
 
-// header 顶部标题栏：左侧应用徽标，右侧显示当前操作组合或执行状态。
+// header 顶部标题栏：左侧应用徽标，中间队列概览，右侧当前操作组合或执行状态。
 func (m model) header() string {
 	left := appBadgeStyle.Render("batcher" + badgeVersion())
 	right := m.headerStatus()
-	gap := m.width - lipgloss.Width(left) - lipgloss.Width(right)
-	if gap < 1 {
-		right = ansi.Truncate(right, max(m.width-lipgloss.Width(left)-1, 1), "…")
-		gap = max(m.width-lipgloss.Width(left)-lipgloss.Width(right), 0)
+	mid := m.headerOverview()
+	// 宽度不够时先让出概览，再截断右侧状态。
+	if mid != "" && lipgloss.Width(left)+lipgloss.Width(mid)+lipgloss.Width(right)+1 > m.width {
+		mid = ""
 	}
-	return fitWidth(left+headerBarStyle.Render(strings.Repeat(" ", gap))+right, m.width, headerBarStyle)
+	gap := m.width - lipgloss.Width(left) - lipgloss.Width(mid) - lipgloss.Width(right)
+	if gap < 1 {
+		right = ansi.Truncate(right, max(m.width-lipgloss.Width(left)-lipgloss.Width(mid)-1, 1), "…")
+		gap = max(m.width-lipgloss.Width(left)-lipgloss.Width(mid)-lipgloss.Width(right), 0)
+	}
+	return fitWidth(left+mid+headerBarStyle.Render(strings.Repeat(" ", gap))+right, m.width, headerBarStyle)
+}
+
+// headerOverview 顶栏中间的队列概览：任务数、排队数、文件完成进度。
+// 没有任务时返回空串，把整条留给右侧状态。
+func (m model) headerOverview() string {
+	n := m.rosterBatchCount()
+	if n == 0 {
+		return ""
+	}
+	var queued, total, settled int
+	count := func(b *task.Batch) {
+		if b == nil {
+			return
+		}
+		c := b.Counts()
+		total += c.Total
+		settled += c.Done + c.Skipped + c.Canceled
+		if b.Status == task.StatusPending {
+			queued++
+		}
+	}
+	// 队列里的实时副本与库里的历史任务都要算；只统计，不重建列表。
+	// 历史任务用 rosterBatchesSnapshot(nil) 取已去重的列表，与左侧列表同一口径。
+	for _, b := range m.liveBatches {
+		count(b)
+	}
+	for _, b := range m.rosterBatchesSnapshot(nil) {
+		count(b)
+	}
+	sep := overviewStyle.Render("  ·  ")
+	parts := []string{
+		overviewStyle.Render("任务 ") + overviewNumStyle.Render(strconv.Itoa(n)),
+	}
+	if queued > 0 {
+		parts = append(parts, overviewStyle.Render("排队 ")+overviewNumStyle.Render(strconv.Itoa(queued)))
+	}
+	parts = append(parts, overviewStyle.Render("文件 ")+overviewNumStyle.Render(fmt.Sprintf("%d/%d", settled, total)))
+	return overviewStyle.Render("  ") + strings.Join(parts, sep)
 }
 
 // headerStatus 右侧状态胶囊，文案与原先一致，只改颜色和底色。
@@ -565,13 +604,23 @@ func (m model) pinnedCmdBlock() string {
 
 // cmdLines 把置顶命令按宽度折行成显示行。渲染与滚动共用同一来源。
 func (m model) cmdLines() []string {
-	cmd := m.pinnedCmdText()
-	if cmd == "" {
+	highlighted := m.cmdHighlighted()
+	if highlighted == "" {
 		return nil
 	}
-	lines := strings.Split(wrapText(cmdPinStyle.Render(cmd), max(m.rightW-4, 10)), "\n")
+	lines := strings.Split(wrapText(highlighted, max(m.rightW-4, 10)), "\n")
 	lines[0] = "  " + lines[0]
 	return lines
+}
+
+// cmdHighlighted 返回按 token 角色着色后的完整命令；命令为空时返回空串。
+// syncCmdPane 用它判断命令是否变化，渲染也用它，两边保持同一来源。
+func (m model) cmdHighlighted() string {
+	cmd := m.pinnedCmdText()
+	if cmd == "" {
+		return ""
+	}
+	return highlightCommand(cmd)
 }
 
 // cmdTitle 命令区标题：Tab 聚焦时用 ▸ 高亮标出，命令超长时提示可以上下翻。
@@ -586,7 +635,7 @@ func (m model) cmdTitle() string {
 	return descStyle.Render(title)
 }
 
-// cmdPaneBody 命令区正文：固定高度（pinCmdMaxLines）内对折行后的完整命令开窗，
+// cmdPaneBody 命令区正文：高度取 pinCmdMaxLines，对折行后的完整命令开窗，
 // 窗口位置来自 cmdVp 的滚动偏移。命令为空时显示等待提示。
 func (m model) cmdPaneBody() string {
 	lines := m.cmdLines()
@@ -596,8 +645,8 @@ func (m model) cmdPaneBody() string {
 	h := m.pinCmdMaxLines()
 	start := clamp(m.cmdVp.YOffset(), 0, max(len(lines)-h, 0))
 	end := min(start+h, len(lines))
-	// 命令区是固定高度：折行后不足 pinCmdMaxLines 行时补空行，
-	// 与 runPinH 的「标题 + pinCmdMaxLines + 状态行」对账，否则输出视口会被算矮、底部留白。
+	// 命令区高度与 runPinH 的「标题 + pinCmdMaxLines + 状态行」对账，
+	// 折行后不足 h 行时补空行，否则输出视口会被算矮、底部留白。
 	body := make([]string, 0, h)
 	body = append(body, lines[start:end]...)
 	for len(body) < h {
@@ -611,8 +660,11 @@ func (m model) cmdOverflow() bool {
 	return len(m.cmdLines()) > m.pinCmdMaxLines()
 }
 
-// pinCmdMaxLines 命令区的固定高度。窗口越矮给得越少，命令过长时在高度内滚动，
+// pinCmdMaxLines 命令区的高度。窗口越矮给得越少，命令过长时在高度内滚动，
 // 保证下面的进度和输出区始终可见。
+//
+// 命令折行后放得下时按实际行数取，不再补空行：短命令不再白占一屏，
+// 省下的行数留给输出区。runPinH 与 cmdPaneBody 都读这一个值，行数仍然对得上。
 func (m model) pinCmdMaxLines() int {
 	inner := max(m.bodyH()-2, 2)
 	if h := m.narrowFilePaneH(); h > 0 {
@@ -620,7 +672,11 @@ func (m model) pinCmdMaxLines() int {
 	}
 	// 内区高度扣掉命令标题、状态行和进度/分隔区后，命令与输出平分剩余空间；3–8 行。
 	budget := inner - m.runBarH() - m.statusBlockH() - 3
-	return max(3, min(8, budget/2))
+	limit := max(3, min(8, budget/2))
+	if m.pinnedCmdText() == "" {
+		return limit
+	}
+	return max(1, min(limit, len(m.cmdLines())))
 }
 
 // outputDivider 把子任务的固定信息和下面的输出区隔开，固定一行。
@@ -852,33 +908,226 @@ func (m model) filePane(h int) string {
 	return strings.Join(rows, "\n")
 }
 
-// rosterRowView 渲染队列列表的一行：批次行显示状态与进度概要；正在执行的子任务带上自己的进度。
+// rosterRowView 渲染队列列表的一行。
+// 主任务行：名称 + 迷你进度条 + 完成数 + 状态胶囊。
+// 子任务行：树形连接线 + 文件名 + 进度胶囊或状态标记。
+// 次数行：更深一层的树形连接线 + 次数 + 状态标记。
 func (m model) rosterRowView(idx int, row rosterRow) string {
 	focused := idx == m.fileCursor
-	indent, budget := "", m.leftW-6
-	switch {
-	case row.attempt > 0:
-		indent, budget = "    ", m.leftW-10
-	case row.itemID != "":
-		indent, budget = "  ", m.leftW-8
+	// 整行可用宽度：扣掉盒子内边距与左侧 2 列光标标记。
+	avail := max(m.leftW-4, 4)
+	var plain, shown string
+	if row.itemID == "" && row.attempt == 0 {
+		plain, shown = m.batchRowParts(row, avail)
+	} else {
+		plain, shown = m.itemRowParts(row, m.rosterTreePrefix(idx), avail)
 	}
-	extra := ""
+	styled := m.mark(panelRun, focused) + m.rowStyle(panelRun, focused).Render(shown)
+	return m.barLine(m.focus == panelRun, focused, plain, styled)
+}
+
+// batchRowParts 组装主任务行：名称后面跟迷你进度条、完成数和状态胶囊。
+// 空间不够时依次让出进度条和完成数，名称始终保留。
+func (m model) batchRowParts(row rosterRow, avail int) (plain, shown string) {
+	pillPlain, pillStyled := batchStatePill(row.state)
+	pillW := lipgloss.Width(pillPlain)
+	// 一次取数，完成数和进度条共用；避免同一行里重复统计任务计数。
+	counts, hasCounts := m.batchCounts(row.batchID)
+	countPlain := ""
+	countStyled := ""
+	if hasCounts {
+		countPlain = fmt.Sprintf("%d/%d", counts.settled, counts.total)
+		countStyled = overviewNumStyle.Render(countPlain)
+	}
+	countW := lipgloss.Width(countPlain)
+	barW := 6
+
+	// 固定部分：胶囊 + 各自前面的一个空格。
+	fixed := pillW + 1
+	nameW := avail - fixed
+	if countPlain != "" && nameW-countW-1 >= 8 {
+		fixed += countW + 1
+		nameW -= countW + 1
+	} else {
+		countPlain, countStyled = "", ""
+	}
+	if nameW-barW-1 >= 8 {
+		fixed += barW + 1
+		nameW -= barW + 1
+	} else {
+		barW = 0
+	}
+
+	name := truncateText(row.title, max(nameW, 1))
+	plain, shown = name, name
+	if barW > 0 {
+		filled := 0
+		if hasCounts && counts.total > 0 {
+			filled = int(float64(counts.settled)/float64(counts.total)*float64(barW) + 0.5)
+		}
+		bp, bs := miniBar(filled, barW)
+		plain += " " + bp
+		shown += " " + bs
+	}
+	if countPlain != "" {
+		plain += " " + countPlain
+		shown += " " + countStyled
+	}
+	plain += " " + pillPlain
+	shown += " " + pillStyled
+	return plain, shown
+}
+
+// itemRowParts 组装子任务行与次数行：树形连接线 + 名称 + 进度或状态标记。
+func (m model) itemRowParts(row rosterRow, prefix string, avail int) (plain, shown string) {
+	markPlain, markStyled := m.itemStateMark(row)
+	markW := lipgloss.Width(markPlain)
+	nameW := max(avail-lipgloss.Width(prefix)-markW-1, 1)
+	name := truncateText(row.title, nameW)
+	plain = prefix + name + " " + markPlain
+	shown = treeStyle.Render(prefix) + name + " " + markStyled
+	return plain, shown
+}
+
+// itemStateMark 返回子任务行与次数行末尾的标记：正在执行时是进度胶囊，否则是彩色状态字符。
+func (m model) itemStateMark(row rosterRow) (plain, styled string) {
 	if row.attempt == 0 && row.state == fileRunning {
-		extra = m.itemProgressLabel(row.batchID, row.itemID, task.StatusRunning)
+		if label := m.itemProgressLabel(row.batchID, row.itemID, task.StatusRunning); label != "" {
+			return " " + label + " ", stateRunStyle.Render(" " + label + " ")
+		}
 	}
 	glyph := fileStatusGlyph(row.state)
-	titleWidth := budget - lipgloss.Width(glyph) - 1
-	if extra != "" {
-		titleWidth -= lipgloss.Width(extra) + 1
+	return glyph, fileStatusMark(row.state)
+}
+
+// miniBar 画一条 width 格宽的迷你进度条：已完成段用实心块，剩余段用浅色轨道。
+func miniBar(filled, width int) (plain, styled string) {
+	if width <= 0 {
+		return "", ""
 	}
-	core := truncateText(row.title, max(titleWidth, 1))
-	if extra != "" {
-		core += " " + extra
+	filled = clamp(filled, 0, width)
+	plain = strings.Repeat("█", filled) + strings.Repeat("░", width-filled)
+	styled = miniFillStyle.Render(strings.Repeat("█", filled)) +
+		trackStyle.Render(strings.Repeat("░", width-filled))
+	return plain, styled
+}
+
+// batchStatePill 返回主任务行末尾的状态胶囊。
+func batchStatePill(state string) (plain, styled string) {
+	text := batchRowStateText(state)
+	plain = " " + text + " "
+	switch state {
+	case fileRunning:
+		return plain, stateRunStyle.Render(plain)
+	case filePaused:
+		return plain, statePauseStyle.Render(plain)
+	case fileDone:
+		return plain, stateOkStyle.Render(plain)
+	case fileFailed:
+		return plain, stateErrStyle.Render(plain)
+	default:
+		return plain, stateIdleStyle.Render(plain)
 	}
-	name := indent + core + " " + glyph
-	shown := indent + core + " " + fileStatusMark(row.state)
-	styled := m.mark(panelRun, focused) + m.rowStyle(panelRun, focused).Render(shown)
-	return m.barLine(m.focus == panelRun, focused, name, styled)
+}
+
+// batchRowStateText 是主任务行胶囊里的短状态词。
+func batchRowStateText(state string) string {
+	switch state {
+	case fileRunning:
+		return "执行中"
+	case filePaused:
+		return "已暂停"
+	case fileDone:
+		return "已完成"
+	case fileFailed:
+		return "失败"
+	case fileCanceled:
+		return "已取消"
+	default:
+		return "等待"
+	}
+}
+
+// batchCounts 返回某个主任务的完成数与总数，供列表里的迷你进度条使用。
+func (m model) batchCounts(batchID string) (struct{ settled, total int }, bool) {
+	snap, ok := m.batchByID(batchID)
+	if !ok || snap == nil {
+		return struct{ settled, total int }{}, false
+	}
+	c := snap.Counts()
+	return struct{ settled, total int }{
+		settled: c.Done + c.Skipped + c.Canceled,
+		total:   c.Total,
+	}, true
+}
+
+// rosterTreePrefix 返回第 idx 行的树形连接线前缀（纯文本）。
+// 子任务挂在主任务下，次数挂在子任务下；最后一个用 └，其余用 ├。
+func (m model) rosterTreePrefix(idx int) string {
+	if idx < 0 || idx >= len(m.roster) {
+		return ""
+	}
+	row := m.roster[idx]
+	switch {
+	case row.attempt > 0:
+		// 父行不是最后一个子任务时，竖线要一直连下来。
+		cont := "│ "
+		if p := m.parentItemRow(idx); p >= 0 && m.rowIsLastItem(p) {
+			cont = "  "
+		}
+		if m.rowIsLastAttempt(idx) {
+			return cont + "└ "
+		}
+		return cont + "├ "
+	case row.itemID != "":
+		if m.rowIsLastItem(idx) {
+			return "└ "
+		}
+		return "├ "
+	}
+	return ""
+}
+
+// parentItemRow 返回第 idx 行所属子任务行的下标；不是次数行时返回 -1。
+func (m model) parentItemRow(idx int) int {
+	row := m.roster[idx]
+	for j := idx - 1; j >= 0; j-- {
+		r := m.roster[j]
+		if r.batchID != row.batchID {
+			return -1
+		}
+		if r.itemID == row.itemID && r.attempt == 0 {
+			return j
+		}
+	}
+	return -1
+}
+
+// rowIsLastItem 报告第 idx 行是不是所属主任务下的最后一个子任务。
+func (m model) rowIsLastItem(idx int) bool {
+	row := m.roster[idx]
+	for j := idx + 1; j < len(m.roster); j++ {
+		next := m.roster[j]
+		if next.batchID != row.batchID {
+			return true
+		}
+		if next.itemID != "" && next.attempt == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// rowIsLastAttempt 报告第 idx 行是不是所属子任务下的最后一次执行。
+func (m model) rowIsLastAttempt(idx int) bool {
+	row := m.roster[idx]
+	for j := idx + 1; j < len(m.roster); j++ {
+		next := m.roster[j]
+		if next.batchID != row.batchID || next.itemID != row.itemID || next.attempt == 0 {
+			return true
+		}
+	}
+	return true
 }
 
 // fileStatusMark 渲染文件执行状态标记。
@@ -996,91 +1245,184 @@ func drawBox(w int, title string, focused, enabled bool, content string, content
 
 // ---------- 底栏快捷键提示 ----------
 
-func (m model) footer() string {
-	var hints []string
+// footerGroup 是底栏里的一组快捷键提示。level 越大越先被隐藏：
+// 0 表示必须保留（退出、新建、帮助），放不下时先让出任务操作，再让出导航。
+type footerGroup struct {
+	hints []string
+	level int
+}
+
+const (
+	footerKeep = iota // 全局键：退出、新建、预设、帮助
+	footerNav         // 导航键
+	footerOps         // 任务操作键
+)
+
+// footerGroups 按当前界面状态给出底栏分组：导航 | 操作 | 全局。
+func (m model) footerGroups() []footerGroup {
 	switch {
 	case m.modal != nil:
-		switch m.modal.kind {
-		case modalHelp:
-			hints = []string{"↑/↓ 滚动", "esc 关闭"}
-		case modalConfirm:
-			if len(m.modal.jobs) > 0 {
-				confirm := "ctrl+s 加入队列"
-				if m.modal.editBatchID != "" {
-					confirm = "ctrl+s 保存修改"
-				}
-				hints = []string{"↑/↓ 选择", "enter 展开/收起", confirm, "esc 返回修改"}
-				break
-			}
-			hints = []string{"enter 确认", "esc 取消", "? 快捷键"}
-			if m.modal.vp.Height() > 0 {
-				hints = []string{"↑/↓ 滚动", "enter 确认", "esc 取消"}
-			}
-		default:
-			hints = []string{"↑/↓/Tab 切换", "enter 下一项/保存", "esc 取消", "? 快捷键"}
-			switch m.modal.kind {
-			case modalTask:
-				create := "ctrl+s 创建"
-				if m.modal.editBatchID != "" {
-					create = "ctrl+s 保存修改"
-				}
-				hints = []string{"↑/↓ 切换", "space 勾选", "ctrl+n 加字幕", create, "esc 取消"}
-			case modalRename:
-				hints = []string{"enter 保存", "esc 取消"}
-			case modalPresetList:
-				hints = []string{"↑/↓ 选择", "a 空白新建", "c 复制", "e 编辑", "d 删除", "J/K 排序", "esc 关闭"}
-			}
-		}
+		return m.modalFooterGroups()
 	case m.cmdFocus:
-		hints = []string{"↑/↓ 翻命令", "Tab 切回输出", "esc 返回", "y 复制"}
+		return []footerGroup{
+			{hints: []string{"↑/↓ 翻命令", "Tab 切回输出"}, level: footerNav},
+			{hints: []string{"esc 返回", "y 复制"}, level: footerKeep},
+		}
 	case m.outputFocus:
-		hints = []string{"↑/↓ 滚动输出", "Tab 翻命令", "esc 返回", "y 复制", "q 退出"}
+		return []footerGroup{
+			{hints: []string{"↑/↓ 滚动输出", "Tab 翻命令"}, level: footerNav},
+			{hints: []string{"esc 返回", "y 复制", "q 退出"}, level: footerKeep},
+		}
 	case m.running || m.queueViewActive():
-		hints = []string{"↑/↓ 切换", "r 重试", "d 删除", "c 取消", "s 跳过", "x 中止", "y 复制", "f 跟随"}
+		ops := []string{"r 重试"}
 		if m.canOverwriteFocused() {
-			withOverwrite := make([]string, 0, len(hints)+1)
-			for _, h := range hints {
-				withOverwrite = append(withOverwrite, h)
-				if h == "r 重试" {
-					withOverwrite = append(withOverwrite, "o 覆盖")
-				}
-			}
-			hints = withOverwrite
+			ops = append(ops, "o 覆盖")
 		}
+		ops = append(ops, "d 删除", "c 取消", "s 跳过")
 		if m.canStartFocused() {
-			for i, h := range hints {
-				if h == "x 中止" {
-					hints[i] = "x 开始"
-				}
-			}
-		}
-		if m.running || m.pausedBatch != "" {
-			hints = append(hints, "a 新建")
-			if m.pausedBatch != "" {
-				hints = append(hints, "esc 中止")
-			} else {
-				hints = append(hints, "esc 取消执行")
-			}
-			hints = append(hints, "q 退出")
+			ops = append(ops, "x 开始")
 		} else {
-			hints = append(hints, "a 新建", "p 预设", "? 帮助", "q 退出")
+			ops = append(ops, "x 中止")
+		}
+		ops = append(ops, "y 复制", "f 跟随")
+
+		var global []string
+		if m.running || m.pausedBatch != "" {
+			global = append(global, "a 新建")
+			if m.pausedBatch != "" {
+				global = append(global, "esc 中止")
+			} else {
+				global = append(global, "esc 取消执行")
+			}
+			global = append(global, "q 退出")
+		} else {
+			global = append(global, "a 新建", "p 预设", "? 帮助", "q 退出")
+		}
+		return []footerGroup{
+			{hints: []string{"↑/↓ 切换"}, level: footerNav},
+			{hints: ops, level: footerOps},
+			{hints: global, level: footerKeep},
 		}
 	default:
-		hints = []string{"a 新建任务", "p 转码预设", "↑/↓ 选择任务", "? 帮助", "q 退出"}
+		return []footerGroup{
+			{hints: []string{"↑/↓ 选择任务"}, level: footerNav},
+			{hints: []string{"a 新建任务", "p 转码预设", "? 帮助", "q 退出"}, level: footerKeep},
+		}
 	}
+}
+
+// modalFooterGroups 是弹窗打开时的底栏分组。
+func (m model) modalFooterGroups() []footerGroup {
+	switch m.modal.kind {
+	case modalHelp:
+		return []footerGroup{{hints: []string{"↑/↓ 滚动", "esc 关闭"}, level: footerKeep}}
+	case modalConfirm:
+		if len(m.modal.jobs) > 0 {
+			confirm := "ctrl+s 加入队列"
+			if m.modal.editBatchID != "" {
+				confirm = "ctrl+s 保存修改"
+			}
+			return []footerGroup{
+				{hints: []string{"↑/↓ 选择", "enter 展开/收起"}, level: footerNav},
+				{hints: []string{confirm, "esc 返回修改"}, level: footerKeep},
+			}
+		}
+		if m.modal.vp.Height() > 0 {
+			return []footerGroup{{hints: []string{"↑/↓ 滚动", "enter 确认", "esc 取消"}, level: footerKeep}}
+		}
+		return []footerGroup{{hints: []string{"enter 确认", "esc 取消", "? 快捷键"}, level: footerKeep}}
+	case modalTask:
+		create := "ctrl+s 创建"
+		if m.modal.editBatchID != "" {
+			create = "ctrl+s 保存修改"
+		}
+		return []footerGroup{
+			{hints: []string{"↑/↓ 切换", "space 勾选", "ctrl+n 加字幕"}, level: footerNav},
+			{hints: []string{create, "esc 取消"}, level: footerKeep},
+		}
+	case modalRename:
+		return []footerGroup{{hints: []string{"enter 保存", "esc 取消"}, level: footerKeep}}
+	case modalPresetList:
+		return []footerGroup{
+			{hints: []string{"↑/↓ 选择"}, level: footerNav},
+			{hints: []string{"a 空白新建", "c 复制", "e 编辑", "d 删除", "J/K 排序"}, level: footerOps},
+			{hints: []string{"esc 关闭"}, level: footerKeep},
+		}
+	default:
+		return []footerGroup{
+			{hints: []string{"↑/↓/Tab 切换", "enter 下一项/保存"}, level: footerNav},
+			{hints: []string{"esc 取消", "? 快捷键"}, level: footerKeep},
+		}
+	}
+}
+
+// footer 渲染底栏：一条分隔线加一行分组快捷键。
+// 宽度不够时从优先级最低的分组尾部逐条收起（先收任务操作，再收导航），
+// 关键的退出、新建、帮助始终保留，不再把最后一个键截成 …。
+func (m model) footer() string {
 	divider := dividerStyle.Render(strings.Repeat("─", max(m.width, 1)))
-	desc := helpDescStyle.Background(lipgloss.Color(cHeaderBg))
-	sep := helpSepStyle.Background(lipgloss.Color(cHeaderBg))
-	keys := make([]string, 0, len(hints))
-	for _, h := range hints {
-		k, v, ok := strings.Cut(h, " ")
+	bar := dividerStyle.Background(col(cHeaderBg)).Render("  │  ")
+	// 预算扣掉左侧一格内边距。
+	budget := max(m.width-1, 1)
+
+	groups := m.footerGroups()
+	var rendered []string
+	for {
+		rendered = renderFooterGroups(groups)
+		if lipgloss.Width(strings.Join(rendered, bar)) <= budget {
+			break
+		}
+		next, ok := shrinkFooterGroups(groups)
 		if !ok {
-			keys = append(keys, desc.Render(h))
+			break
+		}
+		groups = next
+	}
+	line := footerPadStyle.Render(" ") + strings.Join(rendered, bar)
+	return divider + "\n" + fitWidth(ansi.Truncate(line, max(m.width, 1), "…"), m.width, footerPadStyle)
+}
+
+// shrinkFooterGroups 从优先级最低的分组尾部去掉一条提示；该组空了就把整组移除。
+// 返回收缩后的分组，以及是否还能继续收缩。
+func shrinkFooterGroups(groups []footerGroup) ([]footerGroup, bool) {
+	idx := -1
+	for i := range groups {
+		if groups[i].level <= footerKeep || len(groups[i].hints) == 0 {
 			continue
 		}
-		keys = append(keys, helpKeyStyle.Render(k)+footerPadStyle.Render(" ")+desc.Render(v))
+		if idx < 0 || groups[i].level > groups[idx].level {
+			idx = i
+		}
 	}
-	line := footerPadStyle.Render(" ") + strings.Join(keys, sep.Render("  ·  "))
-	line = ansi.Truncate(line, max(m.width, 1), "…")
-	return divider + "\n" + fitWidth(line, m.width, footerPadStyle)
+	if idx < 0 {
+		return groups, false
+	}
+	groups[idx].hints = groups[idx].hints[:len(groups[idx].hints)-1]
+	if len(groups[idx].hints) == 0 {
+		groups = append(groups[:idx:idx], groups[idx+1:]...)
+	}
+	return groups, true
+}
+
+// renderFooterGroups 把每组提示渲染成「按键帽 + 说明」，组内用 · 分隔。
+func renderFooterGroups(groups []footerGroup) []string {
+	desc := helpDescStyle.Background(col(cHeaderBg))
+	sep := helpSepStyle.Background(col(cHeaderBg))
+	out := make([]string, 0, len(groups))
+	for _, g := range groups {
+		if len(g.hints) == 0 {
+			continue
+		}
+		keys := make([]string, 0, len(g.hints))
+		for _, h := range g.hints {
+			k, v, ok := strings.Cut(h, " ")
+			if !ok {
+				keys = append(keys, desc.Render(h))
+				continue
+			}
+			keys = append(keys, helpKeyStyle.Render(k)+footerPadStyle.Render(" ")+desc.Render(v))
+		}
+		out = append(out, strings.Join(keys, sep.Render("  ·  ")))
+	}
+	return out
 }

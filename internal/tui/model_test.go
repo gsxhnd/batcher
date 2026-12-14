@@ -10,6 +10,7 @@ import (
 	"time"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"github.com/gsxhnd/batcher/internal/command"
 	"github.com/gsxhnd/batcher/internal/presets"
 	"github.com/gsxhnd/batcher/internal/store"
@@ -868,6 +869,7 @@ func TestEnqueueConfirmListsFilesAndFonts(t *testing.T) {
 	assert.Contains(t, shared, "/v/b.mkv")
 	assert.Equal(t, 1, strings.Count(shared, "字体"))
 	assert.Equal(t, 1, strings.Count(shared, "/fonts/a.ttf"))
+	assert.Contains(t, shared, "字体（共 1 个）", "共用字体区显示字体数量")
 
 	differentPlan := &command.BatchPlan{Jobs: []command.Job{
 		{Input: "/v/a.mkv", Args: []string{"-i", "/v/a.mkv", "-attach", "/fonts/a.ttf"}},
@@ -878,6 +880,7 @@ func TestEnqueueConfirmListsFilesAndFonts(t *testing.T) {
 	assert.Contains(t, different, "/fonts/a.ttf")
 	assert.Contains(t, different, "/fonts/b.otf")
 	assert.Equal(t, 2, strings.Count(different, "字体"))
+	assert.Equal(t, 2, strings.Count(different, "字体（共 1 个）"), "各子任务的字体区分别显示数量")
 	press(&m, "down")
 	press(&m, "enter")
 	folded := m.modalView()
@@ -892,6 +895,22 @@ func TestEnqueueConfirmListsFilesAndFonts(t *testing.T) {
 	text := m.modalView()
 	assert.Contains(t, text, "文件")
 	assert.NotContains(t, text, "字体")
+}
+
+// TestEnqueueConfirmShowsFontCount 确认弹窗按实际 attach 数显示字体数量。
+func TestEnqueueConfirmShowsFontCount(t *testing.T) {
+	plan := &command.BatchPlan{Jobs: []command.Job{
+		{Input: "/v/a.mkv", Args: []string{
+			"-i", "/v/a.mkv",
+			"-attach", "/fonts/a.ttf", "-attach", "/fonts/b.ttf", "-attach", "/fonts/c.otf",
+		}},
+	}}
+	m := newModel()
+	m.width, m.height = 100, 40
+	m.openEnqueueConfirm(plan, nil)
+	shown := m.modalView()
+	assert.Contains(t, shown, "字体（共 3 个）")
+	assert.Contains(t, shown, "/fonts/c.otf")
 }
 
 // TestEnqueueConfirmMarksMissingSubtitles 入队确认里提示字幕匹配结果：
@@ -1436,7 +1455,9 @@ func TestSavedTaskRemainsAfterRestart(t *testing.T) {
 	}
 
 	require.NotEmpty(t, again.roster)
-	assert.Contains(t, again.roster[0].title, "等待执行")
+	// 状态和完成数不再写进标题，由列表行的状态胶囊渲染。
+	assert.Equal(t, "等待", batchRowStateText(again.roster[0].state))
+	assert.Contains(t, ansi.Strip(again.rosterRowView(0, again.roster[0])), "等待")
 }
 
 // TestRemovingPausedBatchEndsRun 删除暂停中的任务后界面要收尾，恢复空闲。
