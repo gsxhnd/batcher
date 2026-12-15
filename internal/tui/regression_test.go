@@ -870,6 +870,8 @@ func TestDeletePausedBatchRemovesStoredRecord(t *testing.T) {
 		m.fileCursor = 0
 
 		press(&m, "d")
+		require.Equal(t, modalConfirm, m.modal.kind, "删除前应先弹确认")
+		press(&m, "enter")
 		waitBatchEvent(t, &m, task.QueueBatchRemoved)
 		m.queue.Stop() // 等落盘协程退出，之后库里的内容不会再变
 
@@ -1001,6 +1003,8 @@ func TestQuitCleanupDeletesForgottenBeforeEvents(t *testing.T) {
 	require.NoError(t, err)
 	m.syncRoster()
 	press(&m, "d")
+	require.Equal(t, modalConfirm, m.modal.kind, "删除前应先弹确认")
+	press(&m, "enter")
 	require.Contains(t, m.forget, batch.ID)
 
 	require.NoError(t, m.quitCleanup())
@@ -1033,6 +1037,8 @@ func TestQuitCleanupReportsFinalDeleteError(t *testing.T) {
 	require.NoError(t, err)
 	m.syncRoster()
 	press(&m, "d")
+	require.Equal(t, modalConfirm, m.modal.kind, "删除前应先弹确认")
+	press(&m, "enter")
 	require.NoError(t, db.Close())
 
 	err = m.quitCleanup()
@@ -1069,6 +1075,8 @@ func TestDeleteAfterSaveFailureStillRemovesStoredRecord(t *testing.T) {
 	m.syncRoster()
 	m.fileCursor = 0
 	press(&m, "d")
+	require.Equal(t, modalConfirm, m.modal.kind, "删除前应先弹确认")
+	press(&m, "enter")
 	require.Contains(t, m.forget, batch.ID, "批次已移出队列时不能撤销 forget")
 	removed := waitBatchEvent(t, &m, task.QueueBatchRemoved)
 	require.Error(t, removed.evt.Err)

@@ -214,6 +214,14 @@ func (m *model) runTaskKeys(key string) (bool, tea.Cmd) {
 	if !ok {
 		return false, nil
 	}
+	// 子任务行上的重试/跳过/中止/覆盖只对暂停中的批次有效；其余情况给一句提示，
+	// 否则按下去完全没有反应，和帮助文案对不上。
+	if row.itemID != "" && m.pausedBatch != row.batchID {
+		if msg, ok := itemRowHint(key); ok {
+			m.setStatus(msg)
+			return true, nil
+		}
+	}
 	switch key {
 	case "n":
 		return m.renameFocused(row)
@@ -236,6 +244,23 @@ func (m *model) runTaskKeys(key string) (bool, tea.Cmd) {
 		return m.pauseDecision(row, task.DecisionAbort, "已发送中止指令"), nil
 	default:
 		return false, nil
+	}
+}
+
+// itemRowHint 返回子任务行上按 r/s/x/o 时的提示。这些键只对暂停中的批次有效，
+// 任务已结束或还在等待时按下去没有意义，提示用户该停在哪一行操作。
+func itemRowHint(key string) (string, bool) {
+	switch key {
+	case "r":
+		return "子任务只在任务暂停时才能单独重试；要重试整个任务请停在主任务行按 r", true
+	case "s":
+		return "只有任务暂停在失败项时才能跳过，当前没有暂停的任务", true
+	case "x":
+		return "只有任务暂停时才能中止；等待中的任务请停在主任务行按 x 开始", true
+	case "o":
+		return "只有任务暂停在「输出已存在」时才能覆盖", true
+	default:
+		return "", false
 	}
 }
 
@@ -460,58 +485,114 @@ func (m *model) pauseDecision(row rosterRow, d task.PauseDecision, msg string) b
 }
 
 // deleteFocused 删除光标所在的子任务，或把整个主任务移出队列。
+// 删除不可撤销，先弹确认；真正删除时再按当时的队列状态重新判断。
 func (m *model) deleteFocused(row rosterRow) bool {
+	if msg := m.deleteBlockReason(row); msg != "" {
+		m.setStatus(msg)
+		return true
+	}
+	batchID, itemID := row.batchID, row.itemID
+	title, prompt := m.deletePrompt(row)
+	m.openConfirmModal(title, prompt, func(m *model) tea.Cmd {
+		m.doDelete(batchID, itemID)
+		return nil
+	})
+	return true
+}
+
+// deleteBlockReason 返回现在不能删除的原因；为空表示可以删。
+// 队列自己也会拒绝，这里提前拦下只是为了不给一个注定失败的确认框。
+func (m *model) deleteBlockReason(row rosterRow) string {
+	snap, ok := m.batchByID(row.batchID)
+	if !ok {
+		return "" // 交给 doDelete 报「未找到」
+	}
 	if row.itemID == "" {
-		if _, inQueue := m.queue.BatchCopy(row.batchID); !inQueue {
+		if snap.Status == task.StatusRunning {
+			return "× 任务正在执行，无法删除"
+		}
+		return ""
+	}
+	for _, it := range snap.Items {
+		if it != nil && it.ID == row.itemID && it.Status == task.StatusRunning {
+			return "× 子任务正在执行，无法删除"
+		}
+	}
+	return ""
+}
+
+// deletePrompt 生成删除确认框的标题与说明。
+func (m *model) deletePrompt(row rosterRow) (title, prompt string) {
+	if row.itemID == "" {
+		name := row.title
+		if snap, ok := m.batchByID(row.batchID); ok && snap.Name != "" {
+			name = snap.Name
+		}
+		return "删除任务", fmt.Sprintf("删除任务「%s」？\n任务会从列表和数据库里永久删除，无法恢复。\n\nenter 删除，esc 取消", name)
+	}
+	path := row.title
+	if snap, ok := m.batchByID(row.batchID); ok {
+		for _, it := range snap.Items {
+			if it != nil && it.ID == row.itemID && it.Input != "" {
+				path = it.Input
+			}
+		}
+	}
+	return "删除子任务", fmt.Sprintf("删除子任务？\n%s\n\n子任务会从所属任务里永久移除，无法恢复。\n\nenter 删除，esc 取消", path)
+}
+
+// doDelete 真正执行删除。确认框打开期间队列状态可能已经变化，这里按 ID 重新判断。
+func (m *model) doDelete(batchID, itemID string) {
+	if itemID == "" {
+		if _, inQueue := m.queue.BatchCopy(batchID); !inQueue {
 			if m.db != nil {
-				if err := m.db.DeleteTask(row.batchID); err != nil {
+				if err := m.db.DeleteTask(batchID); err != nil {
 					m.setStatus("× 删除失败: " + err.Error())
-					return true
+					return
 				}
 			}
 			m.setStatus("已删除任务")
 			m.syncRosterFromStore()
-			return true
+			return
 		}
 		if m.forget == nil {
 			m.forget = map[string]struct{}{}
 		}
-		m.forget[row.batchID] = struct{}{}
-		if err := m.queue.Discard(row.batchID); err != nil {
-			if _, inQueue := m.queue.BatchCopy(row.batchID); inQueue {
+		m.forget[batchID] = struct{}{}
+		if err := m.queue.Discard(batchID); err != nil {
+			if _, inQueue := m.queue.BatchCopy(batchID); inQueue {
 				// 只有拒绝移除才撤销删除意图；已移除但旧快照落盘失败时仍要删掉库中记录。
-				delete(m.forget, row.batchID)
+				delete(m.forget, batchID)
 				m.setStatus("× 删除失败: " + err.Error())
-				return true
+				return
 			}
 			m.setStatus("× 任务已移出队列，等待删除记录；落盘错误: " + err.Error())
-			return true
+			return
 		}
-		if m.pausedBatch == row.batchID {
+		if m.pausedBatch == batchID {
 			m.clearPause("已删除任务")
-			return true
+			return
 		}
 		m.setStatus("已删除任务")
-		return true
+		return
 	}
 	pausedItem := false
-	if snap, ok := m.batchByID(row.batchID); ok && snap.Status == task.StatusPaused {
+	if snap, ok := m.batchByID(batchID); ok && snap.Status == task.StatusPaused {
 		for _, it := range snap.Items {
-			if it.ID == row.itemID && it.Status == task.StatusFailed {
+			if it.ID == itemID && it.Status == task.StatusFailed {
 				pausedItem = true
 			}
 		}
 	}
-	if err := m.queue.DiscardItem(row.batchID, row.itemID); err != nil {
+	if err := m.queue.DiscardItem(batchID, itemID); err != nil {
 		m.setStatus("× 删除失败: " + err.Error())
-		return true
+		return
 	}
 	if pausedItem {
 		m.clearPause("已删除子任务")
-		return true
+		return
 	}
 	m.setStatus("已删除子任务")
-	return true
 }
 
 // cancelFocused 取消光标所在的主任务：执行中的停止当前命令，等待中的不再开始。

@@ -48,6 +48,7 @@ type fileItem struct {
 	attempts    []attemptLog    // 按次数分开的输出，左侧列表挂在子任务下面
 	progress    ffmpeg.Progress // 当前这次执行的 ffmpeg 进度
 	hasProgress bool            // 收到过进度快照；重试开始时清掉，避免沿用上一次
+	removed     bool            // 子任务已从队列删除：不再计入日志序号和总数
 }
 
 // attemptLog 是子任务的一次执行。
@@ -466,14 +467,14 @@ func (m *model) typingInField() bool {
 	}
 }
 
-// modalHoldsQuit 表示创建任务或预设管理还开着。这时 q 不退出程序，先用 esc 关掉弹窗。
+// modalHoldsQuit 表示创建任务、预设管理或帮助还开着。这时 q 不退出程序，先用 esc 关掉弹窗。
 func (m *model) modalHoldsQuit() bool {
 	md := m.modal
 	if md == nil || md.quitting {
 		return false
 	}
 	switch md.kind {
-	case modalTask, modalPreset, modalRename, modalPresetList:
+	case modalTask, modalPreset, modalRename, modalPresetList, modalHelp:
 		return true
 	case modalConfirm:
 		return len(md.jobs) > 0 || md.returnTo == returnPresetList
@@ -575,11 +576,14 @@ func (m *model) handleEvent(e ffmpeg.Event) tea.Cmd {
 	case ffmpeg.EventLog:
 		m.recordLine(e.Index, "    "+e.Message, "", logLineDefaultStyle)
 	case ffmpeg.EventCommandDone:
-		m.recordLine(e.Index, fmt.Sprintf("✔ [%d/%d] 完成", e.Index+1, e.Total), fileDone, logLineDoneStyle)
+		ord, total := m.logOrdinal(e.Index, e.Total)
+		m.recordLine(e.Index, fmt.Sprintf("✔ [%d/%d] 完成", ord, total), fileDone, logLineDoneStyle)
 	case ffmpeg.EventCommandFailed:
-		m.recordLine(e.Index, fmt.Sprintf("✘ [%d/%d] 失败: %s", e.Index+1, e.Total, e.Message), fileFailed, logLineFailedStyle)
+		ord, total := m.logOrdinal(e.Index, e.Total)
+		m.recordLine(e.Index, fmt.Sprintf("✘ [%d/%d] 失败: %s", ord, total, e.Message), fileFailed, logLineFailedStyle)
 	case ffmpeg.EventCommandCanceled:
-		m.recordLine(e.Index, fmt.Sprintf("− [%d/%d] 已取消", e.Index+1, e.Total), fileCanceled, logLineInfoStyle)
+		ord, total := m.logOrdinal(e.Index, e.Total)
+		m.recordLine(e.Index, fmt.Sprintf("− [%d/%d] 已取消", ord, total), fileCanceled, logLineInfoStyle)
 	}
 	if e.Type == ffmpeg.EventLog {
 		m.logDirty = true
@@ -1784,13 +1788,64 @@ func buildQueueItems(items []*task.Item) []fileItem {
 	fs := make([]fileItem, 0, len(items))
 	for _, it := range items {
 		fs = append(fs, fileItem{
-			input:  it.Input,
-			output: it.Output,
-			cmd:    command.FormatCommand(it.PlanArgs),
-			state:  itemState(it.Status),
+			input:   it.Input,
+			output:  it.Output,
+			cmd:     command.FormatCommand(it.PlanArgs),
+			state:   itemState(it.Status),
+			removed: it.Removed,
 		})
 	}
 	return fs
+}
+
+// syncFilesRemoved 让执行面板跟上子任务删除：被删掉的子任务不再计入日志序号和总数。
+func (m *model) syncFilesRemoved() {
+	if len(m.files) == 0 || m.filesBatch == "" {
+		return
+	}
+	snap, ok := m.batchByID(m.filesBatch)
+	if !ok {
+		return
+	}
+	total := 0
+	for i, it := range snap.Items {
+		if i >= len(m.files) || it == nil {
+			break
+		}
+		m.files[i].removed = it.Removed
+		if !it.Removed {
+			total++
+		}
+	}
+	// 只有正在执行的这个批次才改顶部计数，避免动到别的批次的统计。
+	if m.running && m.filesBatch == m.activeBatch && total > 0 {
+		m.total = total
+	}
+}
+
+// logOrdinal 返回日志里 [名次/总数] 的两个数字。删除子任务后总数会变小，
+// 名次和总数必须都按未删除的子任务算，否则会出现 [3/2]。
+// 没有子任务被删除时沿用事件自带的总数，保持既有日志格式。
+func (m *model) logOrdinal(idx, fallbackTotal int) (int, int) {
+	removed, total, ord := false, 0, 0
+	for i := range m.files {
+		if m.files[i].removed {
+			removed = true
+			continue
+		}
+		total++
+		if i == idx {
+			ord = total
+		}
+	}
+	if !removed || total == 0 {
+		return idx + 1, fallbackTotal
+	}
+	if ord == 0 {
+		// 被删除的子任务自己也会收到一条取消日志，名次不能超过总数。
+		ord = min(idx+1, total)
+	}
+	return ord, total
 }
 
 // handleQueueEvent 把队列事件映射到既有执行状态。ffmpeg 日志与进度都走 handleEvent；
@@ -1826,6 +1881,8 @@ func (m *model) handleQueueEvent(e task.QueueEvent) tea.Cmd {
 		}
 	}
 	live := m.refreshLiveBatches()
+	// 子任务可能被删除：先让执行面板的序号和总数跟上快照。
+	m.syncFilesRemoved()
 	// 入队、开始、删除、取消以及子任务删除都要在空闲时刷新列表。
 	// 正在执行的批次的结束事件仍走下面的收尾；其他批次的结束只刷新列表。
 	if !m.running && !queueEventWhenIdle(e.Type) {
@@ -1874,7 +1931,8 @@ func (m *model) handleQueueEvent(e task.QueueEvent) tea.Cmd {
 		m.resumeTimer()
 		m.pausedBatch = ""
 		if idx := itemIndexOf(e.ItemID); idx >= 0 && idx < len(m.files) {
-			m.recordLine(idx, fmt.Sprintf("− [%d/%d] 已跳过", idx+1, m.total), fileSkipped, logLineInfoStyle)
+			ord, total := m.logOrdinal(idx, m.total)
+			m.recordLine(idx, fmt.Sprintf("− [%d/%d] 已跳过", ord, total), fileSkipped, logLineInfoStyle)
 			m.syncLogPane()
 		}
 	case task.QueueItemRetry:
@@ -1984,6 +2042,7 @@ func (m *model) applyBatchFinish(e task.QueueEvent) tea.Cmd {
 				break
 			}
 			m.files[i].state = itemState(it.Status)
+			m.files[i].removed = it.Removed
 		}
 		// 按快照状态修正对账：事件计数可能遗漏未启动的子任务，删除的子任务不再计入总数。
 		c := snap.Counts()
