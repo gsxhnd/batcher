@@ -515,7 +515,7 @@ func TestBuiltinCopyPresetFromPanelPresets(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	builtin := presets.Builtins()[0]
-	src := presets.Preset{Name: builtin.Name, Args: builtin.Args}
+	src := presets.Preset(builtin)
 	m.presets = []presets.Preset{src}
 	press(&m, "p")
 	require.Equal(t, 0, m.modal.focus)
