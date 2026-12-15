@@ -20,20 +20,32 @@ type VideoBatchOption struct {
 	// Subtitles 为多条字幕列表；为空时回退到 InputSub* 单字幕字段。
 	Subtitles []SubtitleOption `json:"subtitles,omitempty"`
 	Advance   string           `json:"advance"`
+	// ExtractAudioFormat 是提取纯音频的输出后缀。提取只做流复制不重编码，
+	// 后缀必须能装下源音频编码（aac 用 m4a/mp4，pcm 用 mkv 等），否则该子任务会失败。
+	ExtractAudioFormat string `json:"extractAudioFormat,omitempty"`
+	// ExtractSubFormat 是提取纯字幕的输出后缀；留空时跟随源视频后缀。
+	// 字幕同样是流复制：ass 进不了 mp4、mov_text 进不了 mkv，跟随源容器最稳。
+	ExtractSubFormat string `json:"extractSubFormat,omitempty"`
+	// RemoveExtracted 为真时，额外在输出目录生成一份去掉已提取轨道的新视频；
+	// 原视频文件始终不动。默认保留原轨道，只做提取。
+	RemoveExtracted bool `json:"removeExtracted,omitempty"`
 }
 
 // DefaultOption 返回各字段的默认值，TUI 表单初始值来自这里。
 func DefaultOption() VideoBatchOption {
 	return VideoBatchOption{
-		InputPath:      "./",
-		InputFormat:    "mp4",
-		Recursive:      false, // 默认只扫描输入目录第一层
-		OutputPath:     "./result/",
-		OutputFormat:   "mkv",
-		InputSubSuffix: "ass",
-		InputSubNo:     0,
-		InputSubLang:   "chi",
-		InputSubTitle:  "Chinese",
+		InputPath:          "./",
+		InputFormat:        "mp4",
+		Recursive:          false, // 默认只扫描输入目录第一层
+		OutputPath:         "./result/",
+		OutputFormat:       "mkv",
+		InputSubSuffix:     "ass",
+		InputSubNo:         0,
+		InputSubLang:       "chi",
+		InputSubTitle:      "Chinese",
+		ExtractAudioFormat: "m4a",
+		ExtractSubFormat:   "",    // 留空跟随源视频后缀
+		RemoveExtracted:    false, // 默认保留原视频里的轨道
 	}
 }
 

@@ -207,22 +207,37 @@ func Stem(path string) string {
 
 // OutputPaths 为每个输入视频生成输出文件路径，同名输入追加 -1、-2 ... 后缀以避免覆盖。
 func OutputPaths(inputs []string, outputDir, format string) map[string]string {
+	namer := NewOutputNamer(outputDir)
 	outputs := make(map[string]string, len(inputs))
-	used := make(map[string]bool, len(inputs))
-	next := make(map[string]int)
-
 	for _, videoPath := range inputs {
-		base := Stem(videoPath)
-		name := base
-		for used[strings.ToLower(name)] {
-			next[base]++
-			name = fmt.Sprintf("%s-%d", base, next[base])
-		}
-		used[strings.ToLower(name)] = true
-
-		outputs[videoPath] = filepath.Join(outputDir, name+"."+format)
+		outputs[videoPath] = namer.Name(Stem(videoPath), format)
 	}
 	return outputs
+}
+
+// OutputNamer 在同一个输出目录里分配互不重名的文件名。
+// 一次批处理可能为同一个视频产出多种后缀（视频、音频、字幕），
+// 因此重名判断按完整文件名进行，1.mkv 与 1.m4a 可以共存。
+type OutputNamer struct {
+	dir  string
+	used map[string]bool
+	next map[string]int
+}
+
+// NewOutputNamer 创建一个输出文件命名器。
+func NewOutputNamer(dir string) *OutputNamer {
+	return &OutputNamer{dir: dir, used: make(map[string]bool), next: make(map[string]int)}
+}
+
+// Name 为 base 分配一个尚未被占用的完整路径；重名时追加 -1、-2 ... 后缀。
+func (n *OutputNamer) Name(base, format string) string {
+	name := base
+	for n.used[strings.ToLower(name+"."+format)] {
+		n.next[base]++
+		name = fmt.Sprintf("%s-%d", base, n.next[base])
+	}
+	n.used[strings.ToLower(name+"."+format)] = true
+	return filepath.Join(n.dir, name+"."+format)
 }
 
 // CheckPaths 校验一组任务的输入输出：输出不能与任何输入重合，也不能互相重名；

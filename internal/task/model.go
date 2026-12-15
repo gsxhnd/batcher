@@ -51,6 +51,9 @@ type Item struct {
 	ID     string `json:"id"`
 	Input  string `json:"input"`
 	Output string `json:"output"`
+	// Label 标明这条子任务在做什么（提取音频、提取字幕、去轨道）；常规任务为空。
+	// 同一个视频可能产生多条子任务，列表靠它区分。
+	Label string `json:"label,omitempty"`
 	// PlanArgs 是计划里的原始参数。执行时再注入进度选项，不另存一份。
 	PlanArgs []string `json:"planArgs"`
 	Status   Status   `json:"status"`
@@ -221,6 +224,7 @@ func NewBatch(id string, plan *command.BatchPlan, sel command.Selection, now tim
 			ID:       fmt.Sprintf("%03d", i+1),
 			Input:    input,
 			Output:   output,
+			Label:    job.Label,
 			PlanArgs: planArgs,
 			Status:   StatusPending,
 		})

@@ -105,7 +105,10 @@ func TestRecordJSONShape(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &raw))
 	assert.EqualValues(t, recordVersion, raw["version"])
 	assert.Equal(t, "pending", raw["status"])
-	assert.Equal(t, map[string]any{"convert": true, "addSubtitle": false, "addFonts": false}, raw["selection"])
+	assert.Equal(t, map[string]any{
+		"convert": true, "addSubtitle": false, "addFonts": false,
+		"extractAudio": false, "extractSubtitle": false,
+	}, raw["selection"])
 	assert.NotContains(t, raw, "startedAt", "未开始时不写时间字段")
 
 	items, ok := raw["items"].([]any)

@@ -208,6 +208,84 @@ func TestAddingFontsPreservesExistingAttachmentMetadata(t *testing.T) {
 	}, attachments)
 }
 
+// TestExtractAudioAndSubtitleFromRealMedia 用真实媒体验证提取：音频与字幕各成一份文件，
+// 内容与源里的轨道一致，且源视频原样保留。
+func TestExtractAudioAndSubtitleFromRealMedia(t *testing.T) {
+	fx := newMediaFixture(t)
+	opt := command.DefaultOption()
+	opt.InputPath, opt.InputFormat = fx.input, "mkv"
+	opt.OutputPath = filepath.Join(t.TempDir(), "提取输出")
+	opt.ExtractAudioFormat = "mka"
+	opt.ExtractSubFormat = "mka"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sel := command.Selection{ExtractAudio: true, ExtractSubtitle: true}
+	plan, err := command.BuildPlan(ctx, &opt, sel)
+	require.NoError(t, err)
+	require.Len(t, plan.Jobs, 2, "提取音频与提取字幕各一条子任务")
+
+	before, err := os.ReadFile(fx.video)
+	require.NoError(t, err)
+	_, err = runViaQueue(ctx, plan, sel)
+	require.NoError(t, err)
+
+	for _, job := range plan.Jobs {
+		assert.FileExists(t, job.Output)
+		streams := probeStreams(t, job.Output)
+		require.NotEmpty(t, streams, "%s 应至少含一条流", job.Label)
+		for _, s := range streams {
+			switch job.Label {
+			case "提取音频":
+				assert.Equal(t, "audio", s.Type, "音频产物里只应有音频流")
+			case "提取字幕":
+				assert.Equal(t, "subtitle", s.Type, "字幕产物里只应有字幕流")
+			}
+		}
+	}
+	// 提取只读源文件，原视频逐字节不变。
+	after, err := os.ReadFile(fx.video)
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "提取不得改动原视频")
+}
+
+// TestRemoveExtractedStripsTracksFromRealMedia 勾选删除后额外产出不含该轨道的视频，
+// 其余流（视频、另一类轨道、附件）原样保留，原视频不动。
+func TestRemoveExtractedStripsTracksFromRealMedia(t *testing.T) {
+	fx := newMediaFixture(t)
+	opt := command.DefaultOption()
+	opt.InputPath, opt.InputFormat = fx.input, "mkv"
+	opt.OutputPath = filepath.Join(t.TempDir(), "去轨道输出")
+	opt.ExtractAudioFormat = "mka"
+	opt.RemoveExtracted = true
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sel := command.Selection{ExtractAudio: true}
+	plan, err := command.BuildPlan(ctx, &opt, sel)
+	require.NoError(t, err)
+	require.Len(t, plan.Jobs, 2, "提取音频一条 + 去轨道一条")
+
+	before, err := os.ReadFile(fx.video)
+	require.NoError(t, err)
+	_, err = runViaQueue(ctx, plan, sel)
+	require.NoError(t, err)
+
+	strip := plan.Jobs[1]
+	require.Equal(t, "去轨道", strip.Label)
+	counts := map[string]int{}
+	for _, s := range probeStreams(t, strip.Output) {
+		counts[s.Type]++
+	}
+	assert.Equal(t, 1, counts["video"], "视频流应保留")
+	assert.Zero(t, counts["audio"], "已提取的音频轨道应被去掉")
+	assert.Equal(t, 1, counts["subtitle"], "没提取的字幕轨道应保留")
+
+	after, err := os.ReadFile(fx.video)
+	require.NoError(t, err)
+	assert.Equal(t, before, after, "去轨道只写输出目录，原视频不动")
+}
+
 // runViaQueue 用正式队列执行计划快照，直到完成、暂停或超时。
 func runViaQueue(ctx context.Context, plan *command.BatchPlan, sel command.Selection) (*Batch, error) {
 	q := NewQueue(ctx, nil)
