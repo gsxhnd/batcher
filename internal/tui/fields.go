@@ -119,6 +119,16 @@ func (f *field) applyDefaults(d *command.VideoBatchOption) {
 	case "fonts_path":
 		// 默认用当前目录下的 fonts；灰色占位提示，留空保存时采用。
 		f.useDefault("fonts")
+	case "extract_audio_format":
+		// 旧任务记录里没有这个字段，回退到内置默认值，避免编辑时被迫手填。
+		if d.ExtractAudioFormat != "" {
+			f.useDefault(d.ExtractAudioFormat)
+		} else {
+			f.useDefault(command.DefaultOption().ExtractAudioFormat)
+		}
+	case "extract_sub_format":
+		// 留空表示跟随源视频后缀：字幕是流复制，ass 进不了 mp4、mov_text 进不了 mkv。
+		f.input.Placeholder = "留空则跟随源视频后缀"
 	}
 }
 
@@ -199,5 +209,9 @@ func setStringOption(opt *command.VideoBatchOption, key, val string) {
 		opt.Advance = val
 	case "fonts_path":
 		opt.FontsPath = val
+	case "extract_audio_format":
+		opt.ExtractAudioFormat = val
+	case "extract_sub_format":
+		opt.ExtractSubFormat = val
 	}
 }

@@ -310,7 +310,12 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.plan == nil || len(msg.plan.Jobs) == 0 {
-			m.setStatus("× 未找到匹配的视频文件")
+			// 扫描到了视频但子任务全被探测跳过时，说清原因，别误报成“没有视频”。
+			if msg.plan != nil && len(msg.plan.ExtractNotes) > 0 {
+				m.setStatus("× 没有可提取的内容：" + msg.plan.ExtractNotes[0])
+			} else {
+				m.setStatus("× 未找到匹配的视频文件")
+			}
 			return m, nil
 		}
 		plan := msg.plan
@@ -1188,6 +1193,9 @@ func (m model) batchItemLines(batchID string) []string {
 			continue
 		}
 		line := itemStateText(it.Status) + "  " + filepath.Base(it.Input)
+		if it.Label != "" {
+			line += "  · " + it.Label
+		}
 		if it.Attempts > 0 {
 			line += fmt.Sprintf("  第 %d 次", it.Attempts)
 		}
@@ -1425,7 +1433,7 @@ func (m *model) syncRosterSnapshot(live []*task.Batch) {
 			rows = append(rows, rosterRow{
 				batchID: b.ID,
 				itemID:  it.ID,
-				title:   filepath.Base(it.Input),
+				title:   itemTitle(it),
 				state:   itemState(it.Status),
 				cmd:     cmd,
 			})
@@ -1781,6 +1789,16 @@ func itemIndexOf(itemID string) int {
 		return -1
 	}
 	return n - 1
+}
+
+// itemTitle 是子任务在列表里的展示名：源文件名加上它在做什么。
+// 同一个视频可能产出多条子任务（提取音频、提取字幕、去轨道），靠标签区分。
+func itemTitle(it *task.Item) string {
+	title := filepath.Base(it.Input)
+	if it.Label != "" {
+		title += " · " + it.Label
+	}
+	return title
 }
 
 // buildQueueItems 把队列批次快照转换成任务面板的文件列表。

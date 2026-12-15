@@ -41,16 +41,18 @@ type modal struct {
 	kind         modalKind
 	title        string
 	fields       []field
-	focus        int            // 表单弹窗内的字段下标
-	picking      bool           // 新建任务里转码预设列表是否展开
-	err          string         // 预设弹窗/预设列表的错误，显示在弹窗内
-	info         string         // 弹窗内的进行中提示（新建任务扫描时），不用错误样式
-	editIndex    int            // 编辑的条目下标，-1 表示新增
-	prompt       string         // 确认弹窗的说明文字 / 帮助弹窗的原始文本
-	jobs         []enqueueJob   // 入队确认里的子任务；为空时按普通确认框处理
-	sharedFonts  []string       // 各子任务字体相同时，列在列表上方
-	showJobFonts bool           // 字体不同，展开后写在各自的子任务里
-	jobOpen      []bool         // 与 jobs 等长，默认全部展开
+	focus        int          // 表单弹窗内的字段下标
+	picking      bool         // 新建任务里转码预设列表是否展开
+	err          string       // 预设弹窗/预设列表的错误，显示在弹窗内
+	info         string       // 弹窗内的进行中提示（新建任务扫描时），不用错误样式
+	editIndex    int          // 编辑的条目下标，-1 表示新增
+	prompt       string       // 确认弹窗的说明文字 / 帮助弹窗的原始文本
+	jobs         []enqueueJob // 入队确认里的子任务；为空时按普通确认框处理
+	sharedFonts  []string     // 各子任务字体相同时，列在列表上方
+	showJobFonts bool         // 字体不同，展开后写在各自的子任务里
+	jobOpen      []bool       // 与 jobs 等长，默认全部展开
+	// extractNotes 是规划阶段探测后跳过提取的原因（如源文件没有音轨），列在子任务上方。
+	extractNotes []string
 	quitting     bool           // 这是退出确认；再按 q 不再重复打开
 	vp           viewport.Model // 长内容弹窗的滚动视口（帮助、入队确认等）
 	// onConfirm 确认回调：由打开处捕获需要的下标等上下文，内部完成变更并清理弹窗。

@@ -42,6 +42,8 @@ func (m *model) openTaskForm(opt command.VideoBatchOption, sel command.Selection
 		{key: "op_convert", label: "视频转码", kind: fieldBool},
 		{key: "op_subtitle", label: "添加字幕", kind: fieldBool},
 		{key: "op_fonts", label: "添加字体", kind: fieldBool},
+		{key: "op_extract_audio", label: "提取音频", kind: fieldBool},
+		{key: "op_extract_subtitle", label: "提取字幕", kind: fieldBool},
 		{key: "batch_name", label: "队列名称"},
 		{key: "input_path", label: "源视频路径"},
 		{key: "input_format", label: "源视频后缀"},
@@ -51,6 +53,9 @@ func (m *model) openTaskForm(opt command.VideoBatchOption, sel command.Selection
 		{key: "preset", label: "转码预设", kind: fieldChoice},
 		{key: "advance", label: "高级参数"},
 		{key: "fonts_path", label: "字体文件夹"},
+		{key: "extract_audio_format", label: "音频输出后缀"},
+		{key: "extract_sub_format", label: "字幕输出后缀"},
+		{key: "remove_extracted", label: "删除已提取轨道", kind: fieldBool},
 	}
 	fields := make([]field, 0, len(defs)+len(subFieldDefs))
 	for _, def := range defs {
@@ -334,6 +339,16 @@ func (m *model) collectTaskForm(md *modal) (command.Selection, command.VideoBatc
 	if !sel.AddFonts {
 		opt.FontsPath = ""
 	}
+	if !sel.ExtractAudio {
+		opt.ExtractAudioFormat = ""
+	}
+	if !sel.ExtractSubtitle {
+		opt.ExtractSubFormat = ""
+	}
+	if !sel.ExtractAudio && !sel.ExtractSubtitle {
+		// 没勾提取时删除开关没有意义，不让它悄悄生效。
+		opt.RemoveExtracted = false
+	}
 	if !sel.AddSubtitle {
 		opt.Subtitles = nil
 		return sel, opt, name, nil, true
@@ -367,6 +382,8 @@ func applyTaskValues(fields []field, opt command.VideoBatchOption, sel command.S
 		f.input.SetValue(opt.Advance)
 	}
 	set("fonts_path", opt.FontsPath)
+	set("extract_audio_format", opt.ExtractAudioFormat)
+	set("extract_sub_format", opt.ExtractSubFormat)
 	check := func(key string, on bool) {
 		f, _ := fieldByKey(fields, key)
 		if f != nil {
@@ -376,7 +393,10 @@ func applyTaskValues(fields []field, opt command.VideoBatchOption, sel command.S
 	check("op_convert", sel.Convert)
 	check("op_subtitle", sel.AddSubtitle)
 	check("op_fonts", sel.AddFonts)
+	check("op_extract_audio", sel.ExtractAudio)
+	check("op_extract_subtitle", sel.ExtractSubtitle)
 	check("recursive", opt.Recursive)
+	check("remove_extracted", opt.RemoveExtracted)
 	if f, _ := fieldByKey(fields, "preset"); f != nil {
 		for i, args := range f.choiceArgs {
 			if args != "" && strings.TrimSpace(args) == strings.TrimSpace(opt.Advance) {
@@ -412,10 +432,17 @@ func readSubtitleGroups(fields []field, sel *command.Selection, opt *command.Vid
 			sel.AddSubtitle = f.checked
 		case "op_fonts":
 			sel.AddFonts = f.checked
-		case "input_path", "input_format", "output_path", "output_format", "advance", "fonts_path":
+		case "op_extract_audio":
+			sel.ExtractAudio = f.checked
+		case "op_extract_subtitle":
+			sel.ExtractSubtitle = f.checked
+		case "input_path", "input_format", "output_path", "output_format", "advance", "fonts_path",
+			"extract_audio_format", "extract_sub_format":
 			setStringOption(opt, f.def.key, f.resolved())
 		case "recursive":
 			opt.Recursive = f.checked
+		case "remove_extracted":
+			opt.RemoveExtracted = f.checked
 		case "sub_suffix":
 			flush()
 			cur = &command.SubtitleOption{Suffix: f.resolved()}
@@ -507,6 +534,10 @@ type enqueueJob struct {
 	name  string
 	files []string
 	fonts []string
+	// label 标明这条子任务在做什么（提取音频、提取字幕、去轨道）；常规任务为空。
+	label string
+	// output 是这条子任务写出的文件，确认列表里直接告诉用户产物落在哪。
+	output string
 	// subNotes 是这条命令没配上的字幕提示（未找到、匹配到多个）；非空说明对应字幕已跳过。
 	subNotes []string
 	// noSub 表示勾选了添加字幕但这条命令一条字幕都没配上，确认时标出“没有字幕”。
@@ -554,7 +585,7 @@ func enqueueJobs(plan *command.BatchPlan) (header string, shared []string, jobs 
 		if name == "" || name == "." {
 			name = fmt.Sprintf("任务 %d", i+1)
 		}
-		jobs[i] = enqueueJob{name: name, files: jobInputs(job)}
+		jobs[i] = enqueueJob{name: name, files: jobInputs(job), label: job.Label, output: job.Output}
 		// 勾选了添加字幕的任务里，命令没有 -sub_charenc 就是一条字幕都没配上。
 		// 没勾字幕的计划没有字幕输入也没有提示，不会误标。
 		jobs[i].subNotes = job.SubtitleNotes
@@ -589,6 +620,9 @@ func (m *model) openEnqueueConfirm(plan *command.BatchPlan, onConfirm func(*mode
 		onConfirm:    onConfirm,
 		taskForm:     taskForm,
 	}
+	if plan != nil {
+		m.modal.extractNotes = plan.ExtractNotes
+	}
 	m.layoutConfirm()
 }
 
@@ -622,6 +656,14 @@ func enqueueConfirmLines(md *modal, width int) ([]string, []jobSpan) {
 			add("  " + font)
 		}
 	}
+	// 探测后被跳过的提取子任务列在最前面：它决定实际入队的任务比勾选的少。
+	if len(md.extractNotes) > 0 {
+		add("")
+		add(sectionTitleStyle.Render("已跳过"))
+		for _, note := range md.extractNotes {
+			add("  " + errorStyle.Render("· "+note))
+		}
+	}
 	spans := make([]jobSpan, len(md.jobs))
 	for i, job := range md.jobs {
 		add("")
@@ -630,6 +672,9 @@ func enqueueConfirmLines(md *modal, width int) ([]string, []jobSpan) {
 		add(fitLine(jobHeaderLine(job, i, open, i == md.focus, md.showJobFonts), width))
 		if open {
 			lines = append(lines, pathSection(job.files, "文件", width)...)
+			if job.output != "" {
+				lines = append(lines, pathSection([]string{job.output}, "输出", width)...)
+			}
 			if md.showJobFonts {
 				lines = append(lines, pathSection(job.fonts, fontSectionTitle(len(job.fonts)), width)...)
 			}
@@ -666,6 +711,10 @@ func jobHeaderLine(job enqueueJob, index int, open, focused, showFonts bool) str
 		mark = "▸"
 	}
 	title := fmt.Sprintf("%s [%d] %s", mark, index+1, job.name)
+	// 同一个视频可能产出多条子任务，标题上直接标出这条在做什么。
+	if job.label != "" {
+		title += "  · " + job.label
+	}
 	if !open {
 		title += "  " + jobFoldSummary(job, showFonts)
 	}
@@ -1058,7 +1107,7 @@ func (m model) taskModalView() string {
 }
 
 // taskModalFlags 汇总顶部徽标需要的勾选状态和字幕组数。
-func taskModalFlags(fields []field) (convert, sub, font bool, groups int) {
+func taskModalFlags(fields []field) (convert, sub, font, audio, subExtract bool, groups int) {
 	for i := range fields {
 		switch fields[i].def.key {
 		case "op_convert":
@@ -1067,6 +1116,10 @@ func taskModalFlags(fields []field) (convert, sub, font bool, groups int) {
 			sub = fields[i].checked
 		case "op_fonts":
 			font = fields[i].checked
+		case "op_extract_audio":
+			audio = fields[i].checked
+		case "op_extract_subtitle":
+			subExtract = fields[i].checked
 		case "sub_suffix":
 			groups++
 		}
@@ -1081,7 +1134,7 @@ func (m model) taskModalHeader() []string {
 	if md == nil {
 		return nil
 	}
-	convertOn, subOn, fontOn, subGroups := taskModalFlags(md.fields)
+	convertOn, subOn, fontOn, audioOn, subExtractOn, subGroups := taskModalFlags(md.fields)
 	chip := func(on bool, name string) string {
 		if on {
 			return stepOkStyle.Render(" " + name + " ")
@@ -1098,6 +1151,12 @@ func (m model) taskModalHeader() []string {
 	if fontOn {
 		parts = append(parts, "字体")
 	}
+	if audioOn {
+		parts = append(parts, "提取音频")
+	}
+	if subExtractOn {
+		parts = append(parts, "提取字幕")
+	}
 	summary := "先勾选要做的事，路径、预设和字幕都在这一页"
 	if len(parts) > 0 {
 		summary = "这次会做：" + strings.Join(parts, "、")
@@ -1105,8 +1164,13 @@ func (m model) taskModalHeader() []string {
 			summary += fmt.Sprintf("，%d 组字幕", subGroups)
 		}
 	}
+	// 提取与删除开关放在摘要里：删除会多产出一份视频，值得一眼看到。
+	if removeOn := taskOpChecked(md.fields, "remove_extracted"); removeOn && (audioOn || subExtractOn) {
+		summary += "；并在输出目录额外生成去掉该轨道的视频，原视频不动"
+	}
 	return []string{
-		"  " + chip(convertOn, "转码") + " " + chip(subOn, "字幕") + " " + chip(fontOn, "字体") + "\n",
+		"  " + chip(convertOn, "转码") + " " + chip(subOn, "字幕") + " " + chip(fontOn, "字体") +
+			" " + chip(audioOn, "提取音频") + " " + chip(subExtractOn, "提取字幕") + "\n",
 		"  " + descStyle.Render(summary) + "\n",
 	}
 }
@@ -1117,7 +1181,8 @@ func (m model) taskModalLines(boxW int) []taskLine {
 		return nil
 	}
 	convertOn, subOn, fontOn := false, false, false
-	var ops, paths, encode, fonts, subs []int
+	audioOn, subExtractOn := false, false
+	var ops, paths, encode, fonts, extract, subs []int
 	for i := range md.fields {
 		switch md.fields[i].def.key {
 		case "op_convert":
@@ -1129,12 +1194,20 @@ func (m model) taskModalLines(boxW int) []taskLine {
 		case "op_fonts":
 			fontOn = md.fields[i].checked
 			ops = append(ops, i)
+		case "op_extract_audio":
+			audioOn = md.fields[i].checked
+			ops = append(ops, i)
+		case "op_extract_subtitle":
+			subExtractOn = md.fields[i].checked
+			ops = append(ops, i)
 		case "batch_name", "input_path", "input_format", "recursive", "output_path", "output_format":
 			paths = append(paths, i)
 		case "preset", "advance":
 			encode = append(encode, i)
 		case "fonts_path":
 			fonts = append(fonts, i)
+		case "extract_audio_format", "extract_sub_format", "remove_extracted":
+			extract = append(extract, i)
 		default:
 			subs = append(subs, i)
 		}
@@ -1180,9 +1253,11 @@ func (m model) taskModalLines(boxW int) []taskLine {
 	rule()
 	head("操作", "可以同时勾选，一次 ffmpeg 做完")
 	fieldsOf(ops, map[string]string{
-		"op_convert":  "重新编码，可选用预设或手写参数",
-		"op_subtitle": "封装外挂字幕，新字幕排在原字幕之前",
-		"op_fonts":    "把字体文件夹里的字体打进容器",
+		"op_convert":          "重新编码，可选用预设或手写参数",
+		"op_subtitle":         "封装外挂字幕，新字幕排在原字幕之前",
+		"op_fonts":            "把字体文件夹里的字体打进容器",
+		"op_extract_audio":    "把视频里的音轨原样复制成独立文件，不重编码",
+		"op_extract_subtitle": "把视频里的字幕原样复制成独立文件，不重编码",
 	})
 
 	rule()
@@ -1203,6 +1278,32 @@ func (m model) taskModalLines(boxW int) []taskLine {
 		rule()
 		head("字体", "留空使用 fonts；目录里的字体都会作为附件写入")
 		fieldsOf(fonts, nil)
+	}
+
+	if audioOn || subExtractOn {
+		rule()
+		head("提取", "只做流复制，不重编码；后缀要能装下原编码，否则该子任务会失败")
+		for _, idx := range extract {
+			switch md.fields[idx].def.key {
+			case "extract_audio_format":
+				if !audioOn {
+					continue
+				}
+			case "extract_sub_format":
+				if !subExtractOn {
+					continue
+				}
+			}
+			f := &md.fields[idx]
+			extra := map[string]string{
+				"extract_audio_format": "aac 用 m4a/mp4，pcm 用 mkv",
+				"extract_sub_format":   "留空跟随源视频后缀最稳妥",
+				"remove_extracted":     "勾选后额外生成一份去掉该轨道的视频，原视频不动",
+			}[f.def.key]
+			for _, ln := range taskFieldLines(f, idx == md.focus, false, boxW, extra) {
+				add(idx, ln)
+			}
+		}
 	}
 
 	appendTaskSubtitles(md, subs, subOn, boxW, add, head, rule)
@@ -1273,6 +1374,12 @@ func taskFieldReachable(fields []field, focus, idx int) bool {
 	switch fields[idx].def.key {
 	case "fonts_path":
 		return taskOpChecked(fields, "op_fonts")
+	case "extract_audio_format":
+		return taskOpChecked(fields, "op_extract_audio")
+	case "extract_sub_format":
+		return taskOpChecked(fields, "op_extract_subtitle")
+	case "remove_extracted":
+		return taskOpChecked(fields, "op_extract_audio") || taskOpChecked(fields, "op_extract_subtitle")
 	case "sub_suffix", "sub_lang", "sub_title", "sub_default":
 		if !taskOpChecked(fields, "op_subtitle") {
 			return false
