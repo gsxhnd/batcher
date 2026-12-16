@@ -31,6 +31,7 @@ var (
 	bucketMeta    = []byte("meta")
 	keyPresetList = []byte("list")
 	keyImported   = []byte("presetsImported")
+	keyWorkspace  = []byte("workspaceDir")
 )
 
 // executablePath 返回当前进程可执行文件路径，测试中可替换。
@@ -349,6 +350,33 @@ func (db *DB) markPresetsImported() error {
 	})
 	if err != nil {
 		return fmt.Errorf("写入预设迁移标记: %w", err)
+	}
+	return nil
+}
+
+// WorkspaceDir 返回上次指定的工作区目录；没有记录时返回空串。
+func (db *DB) WorkspaceDir() (string, error) {
+	var dir string
+	err := db.bolt.View(func(tx *bolt.Tx) error {
+		dir = string(tx.Bucket(bucketMeta).Get(keyWorkspace))
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("读取工作区目录: %w", err)
+	}
+	return dir, nil
+}
+
+// SetWorkspaceDir 记住用户指定的工作区目录；传空串表示清除。
+func (db *DB) SetWorkspaceDir(dir string) error {
+	err := db.bolt.Update(func(tx *bolt.Tx) error {
+		if dir == "" {
+			return tx.Bucket(bucketMeta).Delete(keyWorkspace)
+		}
+		return tx.Bucket(bucketMeta).Put(keyWorkspace, []byte(dir))
+	})
+	if err != nil {
+		return fmt.Errorf("写入工作区目录: %w", err)
 	}
 	return nil
 }

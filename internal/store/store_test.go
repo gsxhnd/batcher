@@ -240,3 +240,23 @@ func TestDirUsesExecutableFolder(t *testing.T) {
 	}
 	assert.Equal(t, dir, got)
 }
+
+func TestWorkspaceDirRoundTrip(t *testing.T) {
+	db, err := OpenDir(t.TempDir())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+
+	got, err := db.WorkspaceDir()
+	require.NoError(t, err)
+	assert.Empty(t, got, "没有记录时返回空串")
+
+	require.NoError(t, db.SetWorkspaceDir("/v/media"))
+	got, err = db.WorkspaceDir()
+	require.NoError(t, err)
+	assert.Equal(t, "/v/media", got)
+
+	require.NoError(t, db.SetWorkspaceDir(""))
+	got, err = db.WorkspaceDir()
+	require.NoError(t, err)
+	assert.Empty(t, got, "清空后回到没有记录的状态")
+}
