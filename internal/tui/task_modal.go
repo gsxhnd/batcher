@@ -73,7 +73,8 @@ func (m *model) openTaskForm(opt command.VideoBatchOption, sel command.Selection
 		applyTaskValues(fields, opt, sel, name)
 		subs = opt.Subtitles
 	}
-	m.modal = &modal{kind: modalTask, title: title, fields: fields, editBatchID: editID}
+	md := &modal{kind: modalTask, title: title, fields: fields, editBatchID: editID}
+	m.modal = md
 	if editID != "" {
 		for _, sub := range subs {
 			m.appendSubtitleFields(sub)
@@ -82,7 +83,8 @@ func (m *model) openTaskForm(opt command.VideoBatchOption, sel command.Selection
 		m.appendSubtitleFields(subtitleDefaults())
 	}
 	m.syncTaskDefaults()
-	return focusField(m.modal.fields, 0)
+	anim := m.showModal(md)
+	return tea.Batch(focusField(m.modal.fields, 0), anim)
 }
 
 // defaultOutputDir 是未填写输出目录时的位置：源目录下的 result。
@@ -606,10 +608,10 @@ func (m *model) openEnqueueConfirm(plan *command.BatchPlan, onConfirm func(*mode
 		open[i] = true
 	}
 	var taskForm *modal
-	if m.modal != nil && m.modal.kind == modalTask {
+	if m.modal != nil && (m.modal.kind == modalTask || m.modal.kind == modalExtract) {
 		taskForm = m.modal
 	}
-	m.modal = &modal{
+	m.showModal(&modal{
 		kind:         modalConfirm,
 		title:        "确认加入队列",
 		prompt:       header,
@@ -619,7 +621,7 @@ func (m *model) openEnqueueConfirm(plan *command.BatchPlan, onConfirm func(*mode
 		jobOpen:      open,
 		onConfirm:    onConfirm,
 		taskForm:     taskForm,
-	}
+	})
 	if plan != nil {
 		m.modal.extractNotes = plan.ExtractNotes
 	}
@@ -913,7 +915,7 @@ func (m *model) openPresetList() {
 	} else if m.presetCursor < 0 || m.presetCursor >= n {
 		m.presetCursor = 0
 	}
-	m.modal = &modal{kind: modalPresetList, title: "转码预设", focus: m.presetCursor}
+	m.showModal(&modal{kind: modalPresetList, title: "转码预设", focus: m.presetCursor})
 }
 
 func (m *model) updatePresetList(key string) tea.Cmd {
@@ -1103,7 +1105,7 @@ func (m model) taskModalView() string {
 	if len(lines) > window {
 		title = fmt.Sprintf("%s  %d–%d / %d", title, start+1, end, len(lines))
 	}
-	return drawBox(w, title, true, true, b.String(), contentH)
+	return m.drawModalBox(w, title, b.String(), contentH)
 }
 
 // taskModalFlags 汇总顶部徽标需要的勾选状态和字幕组数。

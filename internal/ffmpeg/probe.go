@@ -36,9 +36,10 @@ func Duration(ctx context.Context, path string) (time.Duration, error) {
 type StreamKind string
 
 const (
-	StreamVideo    StreamKind = "video"
-	StreamAudio    StreamKind = "audio"
-	StreamSubtitle StreamKind = "subtitle"
+	StreamVideo      StreamKind = "video"
+	StreamAudio      StreamKind = "audio"
+	StreamSubtitle   StreamKind = "subtitle"
+	StreamAttachment StreamKind = "attachment"
 )
 
 // Stream 描述源文件里的一条流。提取只关心类型与编码：
@@ -88,6 +89,129 @@ func parseStreams(data []byte) ([]Stream, error) {
 		streams = append(streams, Stream{Kind: kind, Codec: strings.ToLower(s.CodecName)})
 	}
 	return streams, nil
+}
+
+// StreamInfo 描述媒体文件里一条流的完整信息，用于界面展示与逐流提取。
+// Index 是 ffprobe 报告的绝对流序号，-map 0:<Index> 直接引用它。
+type StreamInfo struct {
+	Index      int
+	Kind       StreamKind
+	Codec      string
+	Language   string
+	Title      string
+	Default    bool
+	Forced     bool
+	Width      int
+	Height     int
+	Channels   int
+	SampleRate int
+	BitRate    int64
+	FileName   string // 附件流的原始文件名
+}
+
+// MediaInfo 是 ffprobe 对单个媒体文件的完整探测结果。
+type MediaInfo struct {
+	Path     string
+	Format   string
+	Duration time.Duration
+	Size     int64
+	BitRate  int64
+	Streams  []StreamInfo
+}
+
+// Probe 用 ffprobe 读出媒体文件的容器信息与全部流（含附件、数据流）。
+// 与 Streams 不同，这里不做过滤，调用方自行决定要展示或提取哪些流。
+func Probe(ctx context.Context, path string) (MediaInfo, error) {
+	out, err := exec.CommandContext(ctx, ffprobeBin,
+		"-v", "error", "-show_format", "-show_streams", "-of", "json", "-i", path,
+	).Output()
+	if err != nil {
+		return MediaInfo{}, fmt.Errorf("探测媒体信息 %s: %w", path, err)
+	}
+	info, err := parseMediaInfo(out)
+	if err != nil {
+		return MediaInfo{}, fmt.Errorf("探测媒体信息 %s: %w", path, err)
+	}
+	info.Path = path
+	return info, nil
+}
+
+// parseMediaInfo 解析 ffprobe 的 -show_format -show_streams 输出。
+// ffprobe 失败时仍可能在 stdout 里留下半截内容，所以只认结构完整的 JSON。
+func parseMediaInfo(data []byte) (MediaInfo, error) {
+	var probe struct {
+		Streams []struct {
+			Index       int    `json:"index"`
+			CodecType   string `json:"codec_type"`
+			CodecName   string `json:"codec_name"`
+			Width       int    `json:"width"`
+			Height      int    `json:"height"`
+			Channels    int    `json:"channels"`
+			SampleRate  string `json:"sample_rate"`
+			BitRate     string `json:"bit_rate"`
+			Disposition struct {
+				Default int `json:"default"`
+				Forced  int `json:"forced"`
+			} `json:"disposition"`
+			Tags map[string]string `json:"tags"`
+		} `json:"streams"`
+		Format struct {
+			FormatName string `json:"format_name"`
+			Duration   string `json:"duration"`
+			Size       string `json:"size"`
+			BitRate    string `json:"bit_rate"`
+		} `json:"format"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return MediaInfo{}, fmt.Errorf("解析 ffprobe 输出: %w", err)
+	}
+	info := MediaInfo{
+		Format:  probe.Format.FormatName,
+		Size:    parseInt64(probe.Format.Size),
+		BitRate: parseInt64(probe.Format.BitRate),
+	}
+	if secs := parseFloat(probe.Format.Duration); secs > 0 && secs < 1e8 {
+		info.Duration = time.Duration(secs * float64(time.Second))
+	}
+	info.Streams = make([]StreamInfo, 0, len(probe.Streams))
+	for _, s := range probe.Streams {
+		stream := StreamInfo{
+			Index:      s.Index,
+			Kind:       StreamKind(s.CodecType),
+			Codec:      strings.ToLower(s.CodecName),
+			Width:      s.Width,
+			Height:     s.Height,
+			Channels:   s.Channels,
+			SampleRate: int(parseInt64(s.SampleRate)),
+			BitRate:    parseInt64(s.BitRate),
+			Default:    s.Disposition.Default != 0,
+			Forced:     s.Disposition.Forced != 0,
+		}
+		if s.Tags != nil {
+			stream.Language = s.Tags["language"]
+			stream.Title = s.Tags["title"]
+			stream.FileName = s.Tags["filename"]
+		}
+		info.Streams = append(info.Streams, stream)
+	}
+	return info, nil
+}
+
+// parseInt64 读取 ffprobe 里以字符串给出的数值字段，解析不了时返回 0。
+func parseInt64(s string) int64 {
+	v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
+func parseFloat(s string) float64 {
+	v, err := strconv.ParseFloat(strings.TrimSpace(s), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return v
 }
 
 func parseDuration(s string) (time.Duration, error) {

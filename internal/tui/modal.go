@@ -9,6 +9,7 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/gsxhnd/batcher/internal/commandline"
+	"github.com/gsxhnd/batcher/internal/ffmpeg"
 	"github.com/gsxhnd/batcher/internal/presets"
 	"github.com/gsxhnd/batcher/internal/task"
 )
@@ -23,6 +24,8 @@ const (
 	modalTask                        // 新建任务：全部字段在同一个弹窗里
 	modalPresetList                  // 转码预设管理列表
 	modalRename                      // 主任务重命名（单个名称字段）
+	modalExtract                     // 独立提取任务：先探测，再逐条勾选要提取的流
+	modalProbe                       // 媒体信息：ffprobe 读出的容器与流清单
 )
 
 // modalReturn 是这个弹窗关闭后要回到的界面。只记在当前弹窗上，
@@ -65,6 +68,32 @@ type modal struct {
 	// editBatchID 是编辑主任务详情时要更新的任务 ID；空表示新建流程。
 	// 任务表单与编辑后的入队确认都带它，确认弹窗据此把文案换成「更新任务」。
 	editBatchID string
+	// extract 是独立提取任务弹窗的探测结果与勾选状态。
+	extract *extractState
+	// 媒体信息弹窗的状态：正在探测的源文件、探测结果与本次探测的序号。
+	probePath string
+	probing   bool
+	media     *ffmpeg.MediaInfo
+	seq       int
+}
+
+// animating 报告这个弹窗里是否还有需要界面动画的进行中状态。
+func (md *modal) animating() bool {
+	switch md.kind {
+	case modalExtract:
+		return md.extract != nil && md.extract.probing
+	case modalProbe:
+		return md.probing
+	default:
+		return false
+	}
+}
+
+// showModal 换上新的弹窗：重置打开扫光的帧计数，并按需挂起界面动画。
+func (m *model) showModal(md *modal) tea.Cmd {
+	m.modal = md
+	m.modalAge = 0
+	return m.startUIAnim()
 }
 
 // openPresetModal 打开转码参数编辑弹窗。index=-1 表示新增，p 为表单初始值。
@@ -86,8 +115,8 @@ func (m *model) openPresetModal(index int, p presets.Preset) tea.Cmd {
 	if m.modal != nil && m.modal.kind == modalPresetList {
 		back = returnPresetList
 	}
-	m.modal = &modal{kind: modalPreset, title: title, fields: fields, editIndex: index, returnTo: back}
-	return m.modal.fields[0].input.Focus()
+	anim := m.showModal(&modal{kind: modalPreset, title: title, fields: fields, editIndex: index, returnTo: back})
+	return tea.Batch(m.modal.fields[0].input.Focus(), anim)
 }
 
 // openRenameModal 打开主任务重命名弹窗，输入框预填当前名称。
@@ -98,8 +127,8 @@ func (m *model) openRenameModal(b *task.Batch) tea.Cmd {
 		nf.input.SetValue(b.Name)
 		fields = append(fields, nf)
 	}
-	m.modal = &modal{kind: modalRename, title: "重命名任务", fields: fields, renameID: b.ID}
-	return m.modal.fields[0].input.Focus()
+	anim := m.showModal(&modal{kind: modalRename, title: "重命名任务", fields: fields, renameID: b.ID})
+	return tea.Batch(m.modal.fields[0].input.Focus(), anim)
 }
 
 // openConfirmModal 打开通用确认弹窗，onConfirm 里完成实际变更并负责关闭弹窗。
@@ -109,14 +138,13 @@ func (m *model) openConfirmModal(title, prompt string, onConfirm func(*model) te
 	if m.modal != nil && m.modal.kind == modalPresetList {
 		back = returnPresetList
 	}
-	m.modal = &modal{kind: modalConfirm, title: title, prompt: prompt, onConfirm: onConfirm, returnTo: back}
+	m.showModal(&modal{kind: modalConfirm, title: title, prompt: prompt, onConfirm: onConfirm, returnTo: back})
 	m.layoutConfirm()
 }
 
 // openHelpModal 打开快捷键帮助弹窗（? 键开关），内容放入可滚动视口。
 func (m *model) openHelpModal() {
-	md := &modal{kind: modalHelp, title: "快捷键"}
-	m.modal = md
+	m.showModal(&modal{kind: modalHelp, title: "快捷键"})
 	m.resizeModal()
 }
 
@@ -144,6 +172,12 @@ func (m *model) resizeModal() {
 		md.vp.SetWidth(inner)
 		md.vp.SetHeight(max(m.bodyH()-4, 3))
 		md.vp.SetContent(wrapText(helpText(), inner))
+	case modalProbe:
+		_, inner := m.helpModalSize()
+		md := m.modal
+		md.vp.SetWidth(inner)
+		md.vp.SetHeight(max(m.bodyH()-4, 3))
+		md.vp.SetContent(wrapText(m.probeContent(), inner))
 	case modalConfirm:
 		m.layoutConfirm()
 	}
@@ -241,6 +275,8 @@ func helpText() string {
 	}
 
 	row("a", "新建任务；执行中也可以创建，新任务排在当前任务之后")
+	row("E", "提取任务：先探测源文件，再逐条勾选要提取的流")
+	row("i", "查看光标所在任务源文件的媒体信息（ffprobe）")
 	row("p", "转码预设管理")
 	row("?", "打开/关闭本帮助")
 	row("q", "退出；创建任务或预设管理打开时先按 esc 关掉，执行中再确认一次")
@@ -282,6 +318,14 @@ func helpText() string {
 	row("e", "编辑当前预设")
 	row("d", "删除自定义预设（弹窗确认）")
 	row("J / K", "下移 / 上移自定义预设")
+
+	section("提取任务")
+	row("E", "打开提取任务弹窗；填好源路径后按 ctrl+r 探测")
+	row("ctrl+r", "用 ffprobe 探测源文件里有哪些流；改了源参数要重新探测")
+	row("space", "勾选/取消光标所在的那条流；ctrl+a 全选或全不选")
+	row("↑/↓", "在表单字段与流清单之间移动")
+	row("ctrl+s", "按勾选的流生成提取任务并进入入队确认")
+	row("提取范围", "视频流、音频、字幕、附件（字体等）都能逐条提取，只做流复制")
 	if version != "" || buildDate != "" || gitCommit != "" {
 		section("构建信息")
 		if version != "" {
@@ -302,7 +346,7 @@ func (m model) modalView() string {
 	md := m.modal
 	w, _ := m.helpModalSize()
 	switch md.kind {
-	case modalHelp, modalTask:
+	case modalHelp, modalTask, modalProbe:
 	case modalConfirm:
 		w, _ = m.confirmModalSize()
 	default:
@@ -311,11 +355,15 @@ func (m model) modalView() string {
 	var content string
 	switch md.kind {
 	case modalHelp:
-		return drawBox(w, md.title+"（↑/↓ 滚动，esc 关闭）", true, true, md.vp.View(), -1)
+		return m.drawModalBox(w, md.title+"（↑/↓ 滚动，esc 关闭）", md.vp.View(), -1)
+	case modalProbe:
+		return m.drawModalBox(w, md.title+"（↑/↓ 滚动，esc 关闭）", md.vp.View(), -1)
 	case modalPresetList:
-		return drawBox(w, md.title, true, true, m.presetListContent(), -1)
+		return m.drawModalBox(w, md.title, m.presetListContent(), -1)
 	case modalTask:
 		return m.taskModalView()
+	case modalExtract:
+		return m.extractModalView()
 	case modalConfirm:
 		if len(md.jobs) > 0 {
 			if md.vp.Height() > 0 {
@@ -377,7 +425,7 @@ func (m model) modalView() string {
 		b.WriteString("  " + descStyle.Render("enter 下一项（末项保存）· ctrl+s 保存 · esc 取消") + "\n")
 		content = b.String()
 	}
-	return drawBox(w, md.title, true, true, content, -1)
+	return m.drawModalBox(w, md.title, content, -1)
 }
 
 // updateModal 处理弹窗内的按键，全部按键在此消费，不会泄漏到主界面。
@@ -394,6 +442,10 @@ func (m *model) updateModal(msg tea.Msg) tea.Cmd {
 		return m.updateConfirmModal(key, msg)
 	case modalPresetList:
 		return m.updatePresetList(key.String())
+	case modalExtract:
+		return m.updateExtractModal(key, msg)
+	case modalProbe:
+		return m.updateProbeModal(key, msg)
 	}
 	if md.kind == modalTask && md.picking {
 		return m.updatePresetPick(key.String())
@@ -405,8 +457,11 @@ func (m *model) updateModal(msg tea.Msg) tea.Cmd {
 func (m *model) updateModalInput(msg tea.Msg) tea.Cmd {
 	md := m.modal
 	switch md.kind {
-	case modalPreset, modalTask, modalRename:
+	case modalPreset, modalTask, modalRename, modalExtract:
 	default:
+		return nil
+	}
+	if md.extract != nil && md.extract.inList {
 		return nil
 	}
 	if len(md.fields) == 0 {
@@ -418,8 +473,11 @@ func (m *model) updateModalInput(msg tea.Msg) tea.Cmd {
 	}
 	var cmd tea.Cmd
 	f.input, cmd = f.input.Update(msg)
-	if md.kind == modalTask {
+	switch md.kind {
+	case modalTask:
 		m.syncTaskDefaults()
+	case modalExtract:
+		m.syncExtractDefaults()
 	}
 	return cmd
 }
@@ -484,6 +542,9 @@ func (m *model) updateEnqueueConfirm(key tea.KeyPressMsg, msg tea.Msg) tea.Cmd {
 		// esc 回到新建任务表单继续改参数；不是从表单进入时直接关闭。
 		if form := md.taskForm; form != nil {
 			m.modal = form
+			if form.extract != nil {
+				form.extract.inList = false
+			}
 			if len(form.fields) > 0 {
 				return focusField(form.fields, form.focus)
 			}

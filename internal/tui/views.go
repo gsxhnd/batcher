@@ -188,8 +188,14 @@ func (m model) taskDetail() string {
 		return m.runBody()
 	}
 	var b strings.Builder
-	b.WriteString(titleLine("还没有任务") + "\n")
-	b.WriteString(subtitleStyle.Render("按 a 创建任务，按 p 管理转码预设") + "\n")
+	b.WriteString(titleLine("还没有任务") + "\n\n")
+	b.WriteString("  " + titleMarkStyle.Render("◈") + "  " +
+		descStyle.Render("一次编排，批量转码、封装字幕与字体内嵌") + "\n\n")
+	b.WriteString("  " +
+		helpKeyStyle.Render("a") + " " + helpDescStyle.Render("新建任务") + "   " +
+		helpKeyStyle.Render("E") + " " + helpDescStyle.Render("提取任务") + "   " +
+		helpKeyStyle.Render("p") + " " + helpDescStyle.Render("转码预设") + "   " +
+		helpKeyStyle.Render("?") + " " + helpDescStyle.Render("快捷键") + "\n")
 	if m.statusMsg != "" && !isErrorNotice(m.statusMsg) {
 		b.WriteString("\n  " + statusStyle.Render(m.statusMsg) + "\n")
 	}
@@ -259,8 +265,12 @@ func (m model) headerStatus() string {
 	style := stepTodoStyle
 	switch {
 	case m.running:
-		text = "执行中…"
+		// 省略号换成旋转指示：既表达"进行中"，又与整屏动画共用同一帧。
+		text = "执行中 " + spinnerFrame(m.frame)
 		style = stepActiveStyle
+		if m.pulseOn() {
+			style = stepActivePulseStyle
+		}
 	case errors.Is(m.runErr, context.Canceled):
 		text = "上次执行已取消，按 r 重试"
 	case m.runErr != nil:
@@ -272,6 +282,9 @@ func (m model) headerStatus() string {
 	case m.total > 0:
 		text = fmt.Sprintf("上次执行 %d/%d 成功", m.done, m.total)
 		style = stepOkStyle
+		if m.flashOn() {
+			style = stepOkFlashStyle
+		}
 	default:
 		if n := m.rosterBatchCount(); n == 0 {
 			text = "按 a 创建任务"
@@ -435,7 +448,7 @@ func (m model) errorToast() string {
 func (m model) progressBlock() string {
 	settled, failed, _, _, total, paused := m.progressNumbers()
 	if total <= 0 {
-		return "  " + subtitleStyle.Render("正在启动...") + "\n"
+		return "  " + spinnerText(m.frame) + " " + subtitleStyle.Render("正在启动...") + "\n"
 	}
 	if !m.focusedBatchRunning() && !paused {
 		label, d := m.progressElapsed(true)
@@ -450,7 +463,7 @@ func (m model) progressBlock() string {
 		return "  " + style.Render(head) + "\n"
 	}
 	percent := float64(settled) / float64(total)
-	return "  " + m.bar.ViewAs(percent) + "\n" + m.progressHint() + "\n"
+	return "  " + m.barView(percent) + "\n" + m.progressHint() + "\n"
 }
 
 // focusedElapsed 用光标所在主任务自己的起止时间。还没跑过的任务显示 0，不用上一次执行的耗时。
@@ -769,9 +782,13 @@ func (m model) batchOverviewBlock(row rosterRow) string {
 		return line("主任务已不在队列中") + line("") + line("") + line("")
 	}
 	c := snap.Counts()
+	state := batchStateText(snap.Status)
+	if snap.Status == task.StatusRunning {
+		state += " " + spinnerFrame(m.frame)
+	}
 	return line(fmt.Sprintf("主任务 · %s", snap.Name)) +
 		line(fmt.Sprintf("状态：%s    完成 %d / 失败 %d / 跳过 %d / 取消 %d，共 %d",
-			batchStateText(snap.Status), c.Done, c.Failed, c.Skipped, c.Canceled, c.Total)) +
+			state, c.Done, c.Failed, c.Skipped, c.Canceled, c.Total)) +
 		line("输入: "+snap.InputDir) +
 		line("输出: "+snap.OutputDir)
 }
@@ -801,9 +818,9 @@ func (m model) taskProgressBlock() string {
 func (m model) itemProgressBlock(p ffmpeg.Progress) string {
 	var head string
 	if ratio, ok := p.Percent(); ok {
-		head = "  " + m.bar.ViewAs(ratio)
+		head = "  " + m.barView(ratio)
 	} else {
-		head = "  " + subtitleStyle.Render("处理中")
+		head = "  " + spinnerText(m.frame) + " " + subtitleStyle.Render("处理中")
 	}
 	return head + "\n" + m.itemProgressHint(p) + "\n"
 }
@@ -930,6 +947,17 @@ func (m model) rosterRowView(idx int, row rosterRow) string {
 // 空间不够时依次让出进度条和完成数，名称始终保留。
 func (m model) batchRowParts(row rosterRow, avail int) (plain, shown string) {
 	pillPlain, pillStyled := batchStatePill(row.state)
+	if row.state == fileRunning {
+		// 执行中胶囊尾部挂旋转指示，与顶栏、进度区共用同一帧。
+		// batchStatePill 保持静态，避免影响直接断言文案的测试。
+		pillPlain += " " + spinnerFrame(m.frame)
+		pillStyled = stateRunStyle.Render(pillPlain)
+		if m.pulseOn() {
+			pillStyled = stateRunPulseStyle.Render(pillPlain)
+		}
+	} else if row.state == fileDone && m.flashOn() {
+		pillStyled = stateOkFlashStyle.Render(pillPlain)
+	}
 	pillW := lipgloss.Width(pillPlain)
 	// 一次取数，完成数和进度条共用；避免同一行里重复统计任务计数。
 	counts, hasCounts := m.batchCounts(row.batchID)
@@ -965,7 +993,7 @@ func (m model) batchRowParts(row rosterRow, avail int) (plain, shown string) {
 		if hasCounts && counts.total > 0 {
 			filled = int(float64(counts.settled)/float64(counts.total)*float64(barW) + 0.5)
 		}
-		bp, bs := miniBar(filled, barW)
+		bp, bs := m.miniBarView(filled, barW)
 		plain += " " + bp
 		shown += " " + bs
 	}
@@ -1186,12 +1214,28 @@ func wrapText(s string, width int) string {
 // drawBox 手绘圆角边框盒子（带内嵌标题）。contentH > 0 时内容超出的行直接截掉；
 // contentH < 0 表示按内容自然高度。
 func drawBox(w int, title string, focused, enabled bool, content string, contentH int) string {
+	return drawBoxColor(w, title, focused, enabled, content, contentH, "")
+}
+
+// drawModalBox 画弹窗盒子：刚打开的几帧用高亮边框做扫光，之后回到常规配色。
+func (m model) drawModalBox(w int, title, content string, contentH int) string {
+	if m.modalIntro() {
+		return drawBoxColor(w, title, true, true, content, contentH, cAccentHi)
+	}
+	return drawBox(w, title, true, true, content, contentH)
+}
+
+// drawBoxColor 与 drawBox 相同；borderOverride 非空时用它画边框与标题。
+func drawBoxColor(w int, title string, focused, enabled bool, content string, contentH int, borderOverride string) string {
 	borderColor := cBorder
 	titleStyle := panelTitleIdleStyle
 	switch {
 	case !enabled:
 		borderColor = cBorderDim
 		titleStyle = descStyle
+	case borderOverride != "":
+		borderColor = borderOverride
+		titleStyle = panelTitleStyle
 	case focused:
 		borderColor = cAccent
 		titleStyle = panelTitleStyle
@@ -1288,7 +1332,7 @@ func (m model) footerGroups() []footerGroup {
 
 		var global []string
 		if m.running || m.pausedBatch != "" {
-			global = append(global, "a 新建")
+			global = append(global, "a 新建", "E 提取")
 			if m.pausedBatch != "" {
 				global = append(global, "esc 中止")
 			} else {
@@ -1296,7 +1340,7 @@ func (m model) footerGroups() []footerGroup {
 			}
 			global = append(global, "q 退出")
 		} else {
-			global = append(global, "a 新建", "p 预设", "? 帮助", "q 退出")
+			global = append(global, "a 新建", "E 提取", "p 预设", "? 帮助", "q 退出")
 		}
 		return []footerGroup{
 			{hints: []string{"↑/↓ 切换"}, level: footerNav},
@@ -1306,7 +1350,7 @@ func (m model) footerGroups() []footerGroup {
 	default:
 		return []footerGroup{
 			{hints: []string{"↑/↓ 选择任务"}, level: footerNav},
-			{hints: []string{"a 新建任务", "p 转码预设", "? 帮助", "q 退出"}, level: footerKeep},
+			{hints: []string{"a 新建任务", "E 提取任务", "p 转码预设", "? 帮助", "q 退出"}, level: footerKeep},
 		}
 	}
 }
@@ -1342,6 +1386,13 @@ func (m model) modalFooterGroups() []footerGroup {
 		}
 	case modalRename:
 		return []footerGroup{{hints: []string{"enter 保存", "esc 取消"}, level: footerKeep}}
+	case modalExtract:
+		return []footerGroup{
+			{hints: []string{"↑/↓ 切换", "space 勾选", "ctrl+r 探测", "ctrl+a 全选"}, level: footerNav},
+			{hints: []string{"ctrl+s 创建", "esc 取消"}, level: footerKeep},
+		}
+	case modalProbe:
+		return []footerGroup{{hints: []string{"↑/↓ 滚动", "esc 关闭"}, level: footerKeep}}
 	case modalPresetList:
 		return []footerGroup{
 			{hints: []string{"↑/↓ 选择"}, level: footerNav},

@@ -107,7 +107,7 @@ func TestRecordJSONShape(t *testing.T) {
 	assert.Equal(t, "pending", raw["status"])
 	assert.Equal(t, map[string]any{
 		"convert": true, "addSubtitle": false, "addFonts": false,
-		"extractAudio": false, "extractSubtitle": false,
+		"extractAudio": false, "extractSubtitle": false, "extractStreams": false,
 	}, raw["selection"])
 	assert.NotContains(t, raw, "startedAt", "未开始时不写时间字段")
 

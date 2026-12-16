@@ -227,6 +227,8 @@ func (m *model) runTaskKeys(key string) (bool, tea.Cmd) {
 		return m.renameFocused(row)
 	case "e":
 		return m.editFocused(row)
+	case "i":
+		return m.probeFocused(row)
 	case "c":
 		return m.cancelFocused(row), nil
 	case "d":
@@ -290,6 +292,11 @@ func (m *model) editFocused(row rosterRow) (bool, tea.Cmd) {
 	}
 	if b.Status == task.StatusRunning || b.Status == task.StatusPaused {
 		m.setStatus("× 任务正在执行或暂停中，无法编辑")
+		return true, nil
+	}
+	if b.Selection.ExtractStreams {
+		// 提取任务按探测结果逐条勾选，重新编辑要再探测一次；这里先说清楚，不打开转码表单。
+		m.setStatus("× 提取任务暂不支持编辑：按 d 删除后重新创建")
 		return true, nil
 	}
 	return true, m.openEditTaskModal(b)

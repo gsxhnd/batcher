@@ -90,6 +90,7 @@ type model struct {
 	createSeq    int
 	createCancel context.CancelFunc
 	createSel    command.Selection
+	probeSeq     int // 媒体信息弹窗的探测序号：过期结果直接丢弃
 
 	// 任务面板：左侧文件列表，右侧命令/日志
 	files      []fileItem
@@ -126,6 +127,13 @@ type model struct {
 	runID               int
 	logDirty            bool
 	logRefreshScheduled bool
+	frame               int // 执行中的动画帧计数；由 animTickMsg 推进，暂停时冻结
+
+	// 与执行无关的界面动画：弹窗扫光、探测中的旋转指示、批次完成的闪烁。
+	uiFrame   int  // 界面动画帧计数；只在有动画要跑时推进
+	uiTicking bool // 已经有一帧界面动画在路上
+	modalAge  int  // 当前弹窗打开后经过的帧数
+	flash     int  // 批次完成后状态胶囊闪烁的剩余帧数
 
 	// 任务队列
 	activeBatch string    // 正在执行或暂停中的批次 ID
@@ -168,7 +176,7 @@ func newProgressBar() progress.Model {
 		progress.WithScaled(true),
 	)
 	bar.EmptyColor = col(cKeyBg)
-	bar.PercentageStyle = lipgloss.NewStyle().Foreground(col(cText)).Bold(true)
+	bar.PercentageStyle = lipgloss.NewStyle().Foreground(col(cAccentHi)).Bold(true)
 	return bar
 }
 
@@ -301,7 +309,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.createCancel()
 			m.createCancel = nil
 		}
-		if m.modal == nil || m.modal.kind != modalTask {
+		if m.modal == nil || (m.modal.kind != modalTask && m.modal.kind != modalExtract) {
 			return m, nil
 		}
 		m.modal.info = ""
@@ -355,6 +363,39 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tickCmd(m.runID)
 		}
 		return m, nil
+
+	case animTickMsg:
+		// 动画 tick 常驻整个执行过程：暂停时冻结帧、恢复后接着转，
+		// 结束（eventing 归零）后不再重挂，空闲时零开销。
+		if m.eventing && msg.runID == m.runID {
+			if m.pausedBatch == "" {
+				m.frame++
+			}
+			return m, animTickCmd(m.runID)
+		}
+		return m, nil
+
+	case uiTickMsg:
+		// 界面动画只在需要时重挂：弹窗扫光结束、探测完成、闪烁结束后自然停止。
+		m.uiTicking = false
+		m.uiFrame++
+		if m.modal != nil && m.modalAge < modalIntroFrames {
+			m.modalAge++
+		}
+		if m.flash > 0 {
+			m.flash--
+		}
+		if md := m.modal; md != nil && md.kind == modalProbe && md.probing {
+			// 媒体信息弹窗的内容在视口里，旋转指示要跟着帧重新写入才会动。
+			m.resizeModal()
+		}
+		return m, m.startUIAnim()
+
+	case extractProbeMsg:
+		return m, m.applyExtractProbe(msg)
+
+	case mediaInfoMsg:
+		return m, m.applyMediaInfo(msg)
 
 	case logRefreshMsg:
 		if msg.runID == m.runID {
@@ -440,6 +481,8 @@ func (m *model) handleKey(key tea.KeyPressMsg) tea.Cmd {
 	switch s {
 	case "a":
 		return m.openTaskModal()
+	case "E":
+		return m.openExtractModal()
 	case "p":
 		m.openPresetList()
 		return nil
@@ -457,8 +500,11 @@ func (m *model) typingInField() bool {
 		return false
 	}
 	switch md.kind {
-	case modalTask, modalPreset, modalRename:
+	case modalTask, modalPreset, modalRename, modalExtract:
 	default:
+		return false
+	}
+	if md.extract != nil && md.extract.inList {
 		return false
 	}
 	if md.focus < 0 || md.focus >= len(md.fields) {
@@ -479,7 +525,7 @@ func (m *model) modalHoldsQuit() bool {
 		return false
 	}
 	switch md.kind {
-	case modalTask, modalPreset, modalRename, modalPresetList, modalHelp:
+	case modalTask, modalPreset, modalRename, modalPresetList, modalHelp, modalExtract, modalProbe:
 		return true
 	case modalConfirm:
 		return len(md.jobs) > 0 || md.returnTo == returnPresetList
@@ -514,6 +560,9 @@ func (m *model) stopCreate() {
 	if m.createCancel != nil {
 		m.createCancel()
 		m.createCancel = nil
+	}
+	if md := m.modal; md != nil && md.extract != nil {
+		md.extract.stop()
 	}
 }
 
@@ -2044,7 +2093,8 @@ func (m *model) applyBatchStart(batchID string) tea.Cmd {
 	m.refreshRunHeights()
 	m.syncLogPane()
 	m.logVp.GotoBottom()
-	return tickCmd(m.runID)
+	m.frame = 0
+	return tea.Batch(tickCmd(m.runID), animTickCmd(m.runID))
 }
 
 // applyBatchFinish 用队列快照对账文件状态与计数，再走统一收尾；
@@ -2083,7 +2133,15 @@ func (m *model) applyBatchFinish(e task.QueueEvent) tea.Cmd {
 			err = errors.New("主任务失败")
 		}
 	}
-	return m.handleDone(err)
+	cmd := m.handleDone(err)
+	if e.Type == task.QueueBatchDone {
+		// 正常完成时让状态胶囊闪几下，确认"这一批已经结束"。
+		m.flash = flashFrames
+		if anim := m.startUIAnim(); anim != nil {
+			cmd = tea.Batch(cmd, anim)
+		}
+	}
+	return cmd
 }
 
 func clamp(v, lo, hi int) int { return min(hi, max(lo, v)) }

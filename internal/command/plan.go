@@ -78,6 +78,7 @@ func (p *BatchPlan) Commands() [][]string {
 func (p *BatchPlan) Option() VideoBatchOption {
 	option := p.option
 	option.Subtitles = slices.Clone(p.option.Subtitles)
+	option.ExtractPicks = slices.Clone(p.option.ExtractPicks)
 	return option
 }
 
@@ -112,10 +113,12 @@ func newPlanner(opt *VideoBatchOption) (*planner, error) {
 	}
 	option := *opt
 	option.Subtitles = slices.Clone(opt.Subtitles)
+	option.ExtractPicks = slices.Clone(opt.ExtractPicks)
 	option.InputFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.InputFormat), "."))
 	option.OutputFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.OutputFormat), "."))
 	option.ExtractAudioFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.ExtractAudioFormat), "."))
 	option.ExtractSubFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.ExtractSubFormat), "."))
+	option.ExtractVideoFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.ExtractVideoFormat), "."))
 	for _, item := range []*string{&option.InputPath, &option.OutputPath, &option.FontsPath} {
 		if *item == "" {
 			continue

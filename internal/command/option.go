@@ -26,6 +26,10 @@ type VideoBatchOption struct {
 	// ExtractSubFormat 是提取纯字幕的输出后缀；留空时跟随源视频后缀。
 	// 字幕同样是流复制：ass 进不了 mp4、mov_text 进不了 mkv，跟随源容器最稳。
 	ExtractSubFormat string `json:"extractSubFormat,omitempty"`
+	// ExtractVideoFormat 是独立提取任务里视频流的输出后缀；留空时自动挑能装下该编码的容器。
+	ExtractVideoFormat string `json:"extractVideoFormat,omitempty"`
+	// ExtractPicks 是独立提取任务里逐条勾选要提取的流；由探测结果生成，执行时不再重扫。
+	ExtractPicks []ExtractPick `json:"extractPicks,omitempty"`
 	// RemoveExtracted 为真时，额外在输出目录生成一份去掉已提取轨道的新视频；
 	// 原视频文件始终不动。默认保留原轨道，只做提取。
 	RemoveExtracted bool `json:"removeExtracted,omitempty"`
@@ -45,6 +49,7 @@ func DefaultOption() VideoBatchOption {
 		InputSubTitle:      "Chinese",
 		ExtractAudioFormat: "m4a",
 		ExtractSubFormat:   "",    // 留空跟随源视频后缀
+		ExtractVideoFormat: "",    // 留空自动挑能装下该编码的容器
 		RemoveExtracted:    false, // 默认保留原视频里的轨道
 	}
 }

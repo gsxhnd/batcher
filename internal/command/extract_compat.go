@@ -66,6 +66,75 @@ var singleStreamSubtitleContainers = map[string]bool{
 	"srt": true, "ass": true, "ssa": true, "vtt": true, "webvtt": true, "sub": true,
 }
 
+// videoCodecContainers 记录每种视频编码能原样复制进哪些容器后缀。
+// 同样来自 ffmpeg 8.0.1 实测；mkv 放在第一位，作为自动挑选时的兜底容器。
+var videoCodecContainers = map[string][]string{
+	"h264":       {"mkv", "mp4", "mov"},
+	"hevc":       {"mkv", "mp4", "mov"},
+	"vp8":        {"mkv", "webm"},
+	"vp9":        {"mkv", "mp4", "webm"},
+	"mjpeg":      {"mkv", "mp4", "mov"},
+	"mpeg2video": {"mkv", "mp4", "mov"},
+	"prores":     {"mkv", "mov"},
+	"ffv1":       {"mkv", "mp4", "mov"},
+}
+
+// nativeSuffix 记录编码最贴合的原生容器后缀，自动挑选后缀时优先于表里的第一项。
+var nativeSuffix = map[string]string{
+	"flac": "flac", "mp3": "mp3", "opus": "opus", "aiff": "aiff",
+	"ass": "ass", "ssa": "ssa", "subrip": "srt", "srt": "srt", "webvtt": "vtt",
+}
+
+// codecTable 返回某一类流用的编码/容器兼容表；附件流不走容器复制，返回 nil。
+func codecTable(kind ffmpeg.StreamKind) map[string][]string {
+	switch kind {
+	case ffmpeg.StreamVideo:
+		return videoCodecContainers
+	case ffmpeg.StreamAudio:
+		return audioCodecContainers
+	case ffmpeg.StreamSubtitle:
+		return subtitleCodecContainers
+	default:
+		return nil
+	}
+}
+
+// streamKindName 返回流类型的中文名，用于标签与错误信息。
+func streamKindName(kind ffmpeg.StreamKind) string {
+	switch kind {
+	case ffmpeg.StreamVideo:
+		return "视频"
+	case ffmpeg.StreamAudio:
+		return "音频"
+	case ffmpeg.StreamSubtitle:
+		return "字幕"
+	case ffmpeg.StreamAttachment:
+		return "附件"
+	default:
+		return "未知"
+	}
+}
+
+// autoSuffix 为一条流自动挑一个装得下它的输出后缀：
+// 源文件后缀能用就用源后缀，其次是编码的原生容器，最后退回表里的第一项。
+// 表里没有该编码时不拦截，直接沿用源后缀，让 ffmpeg 自己报错。
+func autoSuffix(codec, sourceSuffix string, table map[string][]string) string {
+	if sourceSuffix == "" {
+		sourceSuffix = "mkv"
+	}
+	allowed, known := table[codec]
+	if !known {
+		return sourceSuffix
+	}
+	if slices.Contains(allowed, sourceSuffix) {
+		return sourceSuffix
+	}
+	if native, ok := nativeSuffix[codec]; ok && slices.Contains(allowed, native) {
+		return native
+	}
+	return allowed[0]
+}
+
 // streamsOfKind 返回探测结果里某一类流的编码列表，顺序与源文件一致。
 func streamsOfKind(streams []ffmpeg.Stream, kind ffmpeg.StreamKind) []string {
 	var codecs []string

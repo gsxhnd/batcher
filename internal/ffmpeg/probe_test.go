@@ -2,6 +2,7 @@ package ffmpeg
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,4 +50,75 @@ func TestParseStreamsMissingField(t *testing.T) {
 	streams, err := parseStreams([]byte(`{"programs": []}`))
 	require.NoError(t, err)
 	assert.Empty(t, streams)
+}
+
+// TestParseMediaInfo 解析完整探测输出：容器概览与逐条流的细节都要读出来，
+// 附件与数据流不能被过滤掉（提取任务靠它们逐条勾选）。
+func TestParseMediaInfo(t *testing.T) {
+	data := []byte(`{
+		"streams": [
+			{
+				"index": 0, "codec_type": "video", "codec_name": "H264",
+				"width": 1920, "height": 1080, "bit_rate": "800000",
+				"disposition": {"default": 1, "forced": 0},
+				"tags": {"language": "und", "title": "正片"}
+			},
+			{
+				"index": 1, "codec_type": "audio", "codec_name": "AAC",
+				"channels": 2, "sample_rate": "48000", "bit_rate": "128000",
+				"disposition": {"default": 0, "forced": 0},
+				"tags": {"language": "chi"}
+			},
+			{
+				"index": 2, "codec_type": "subtitle", "codec_name": "ASS",
+				"disposition": {"default": 0, "forced": 1}
+			},
+			{
+				"index": 3, "codec_type": "attachment", "codec_name": "TTF",
+				"tags": {"filename": "font.ttf"}
+			},
+			{"index": 4, "codec_type": "data", "codec_name": "bin_data"}
+		],
+		"format": {"format_name": "matroska,webm", "duration": "95.5", "size": "1048576", "bit_rate": "1000000"}
+	}`)
+	info, err := parseMediaInfo(data)
+	require.NoError(t, err)
+
+	assert.Equal(t, "matroska,webm", info.Format)
+	assert.Equal(t, int64(1048576), info.Size)
+	assert.Equal(t, int64(1000000), info.BitRate)
+	assert.Equal(t, 95500*time.Millisecond, info.Duration)
+
+	require.Len(t, info.Streams, 5, "附件与数据流都要保留")
+	assert.Equal(t, StreamInfo{
+		Index: 0, Kind: StreamVideo, Codec: "h264", Language: "und", Title: "正片",
+		Default: true, Width: 1920, Height: 1080, BitRate: 800000,
+	}, info.Streams[0])
+	assert.Equal(t, StreamInfo{
+		Index: 1, Kind: StreamAudio, Codec: "aac", Language: "chi",
+		Channels: 2, SampleRate: 48000, BitRate: 128000,
+	}, info.Streams[1])
+	assert.Equal(t, StreamInfo{Index: 2, Kind: StreamSubtitle, Codec: "ass", Forced: true}, info.Streams[2])
+	assert.Equal(t, StreamInfo{Index: 3, Kind: StreamAttachment, Codec: "ttf", FileName: "font.ttf"}, info.Streams[3])
+	assert.Equal(t, StreamInfo{Index: 4, Kind: StreamKind("data"), Codec: "bin_data"}, info.Streams[4])
+}
+
+// TestParseMediaInfoMissingFields 字段缺失或数值写坏时按 0 处理，不报错。
+func TestParseMediaInfoMissingFields(t *testing.T) {
+	info, err := parseMediaInfo([]byte(`{
+		"streams": [{"index": 0, "codec_type": "audio", "sample_rate": "N/A", "bit_rate": ""}],
+		"format": {"duration": "N/A", "size": "N/A"}
+	}`))
+	require.NoError(t, err)
+	assert.Zero(t, info.Duration)
+	assert.Zero(t, info.Size)
+	require.Len(t, info.Streams, 1)
+	assert.Zero(t, info.Streams[0].SampleRate)
+	assert.Zero(t, info.Streams[0].BitRate)
+}
+
+// TestParseMediaInfoRejectsGarbage ffprobe 失败时 stdout 可能留下半截内容，解析不了就报错。
+func TestParseMediaInfoRejectsGarbage(t *testing.T) {
+	_, err := parseMediaInfo([]byte("{\n[matroska] EBML header parsing failed\n"))
+	require.Error(t, err)
 }

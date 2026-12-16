@@ -10,6 +10,7 @@ var (
 	subtitleStyle     lipgloss.Style
 	taskTitleStyle    lipgloss.Style
 	titleMarkStyle    lipgloss.Style
+	spinnerStyle      lipgloss.Style // 执行中的旋转指示
 	selectedStyle     lipgloss.Style
 	selectedMark      lipgloss.Style
 	selectedRowStyle  lipgloss.Style
@@ -71,6 +72,12 @@ var (
 	statePauseStyle lipgloss.Style
 	stateIdleStyle  lipgloss.Style
 
+	// 动画用的亮档样式：只在执行脉动与完成闪烁的那几帧换上，文案与宽度都不变。
+	stepActivePulseStyle lipgloss.Style
+	stepOkFlashStyle     lipgloss.Style
+	stateRunPulseStyle   lipgloss.Style
+	stateOkFlashStyle    lipgloss.Style
+
 	// 顶栏队列概览。
 	overviewStyle    lipgloss.Style
 	overviewNumStyle lipgloss.Style
@@ -81,6 +88,7 @@ func buildStyles() {
 	subtitleStyle = lipgloss.NewStyle().Foreground(col(cTextDim)).Padding(0, 1)
 	taskTitleStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cAccentHi))
 	titleMarkStyle = lipgloss.NewStyle().Foreground(col(cAccent)).Bold(true)
+	spinnerStyle = lipgloss.NewStyle().Foreground(col(cAccentHi)).Bold(true)
 	selectedStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cAccentHi))
 	selectedMark = lipgloss.NewStyle().Foreground(col(cAccent)).Bold(true)
 	// selectedRowStyle 铺满侧栏一行的选中底色。只用于整行渲染，避免套在已有颜色上被重置。
@@ -149,11 +157,16 @@ func buildStyles() {
 	treeStyle = lipgloss.NewStyle().Foreground(col(cTreeLine))
 	trackStyle = lipgloss.NewStyle().Foreground(col(cTrackBg))
 	miniFillStyle = lipgloss.NewStyle().Foreground(col(cProgress))
-	stateRunStyle = lipgloss.NewStyle().Foreground(col(cAccentHi)).Background(col(cRunBg))
+	stateRunStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cAccentHi)).Background(col(cRunBg))
 	stateOkStyle = lipgloss.NewStyle().Foreground(col(cStepOk)).Background(col(cOkBg))
 	stateErrStyle = lipgloss.NewStyle().Foreground(col(cStepErr)).Background(col(cErrBg))
 	statePauseStyle = lipgloss.NewStyle().Foreground(col(cWarn)).Background(col(cKeyBg))
 	stateIdleStyle = lipgloss.NewStyle().Foreground(col(cPendingFg)).Background(col(cPendingBg))
+
+	stepActivePulseStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cOnColor)).Background(col(cAccent))
+	stepOkFlashStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cOnColor)).Background(col(cOk))
+	stateRunPulseStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cOnColor)).Background(col(cAccent))
+	stateOkFlashStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cOnColor)).Background(col(cOk))
 
 	// 顶栏队列概览：底色跟顶栏齐，否则会在标题栏里露出一段默认底色。
 	overviewStyle = lipgloss.NewStyle().Foreground(col(cTextDim)).Background(col(cHeaderBg))
