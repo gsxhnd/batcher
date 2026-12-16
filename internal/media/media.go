@@ -317,6 +317,12 @@ func pathKey(path string) (string, error) {
 	return abs, nil
 }
 
+// PathKey 返回路径的规范化比较键（符号链接解开、Windows 小写），
+// 供调用方把文件面板里的文件与任务记录的输入对齐。
+func PathKey(path string) (string, error) {
+	return pathKey(path)
+}
+
 // MakeDir 创建目录；路径已存在且为目录时直接成功。
 func MakeDir(fullPath string) error {
 	if fullPath == "" {
