@@ -26,6 +26,7 @@ const (
 	modalRename                      // 主任务重命名（单个名称字段）
 	modalExtract                     // 独立提取任务：先探测，再逐条勾选要提取的流
 	modalProbe                       // 媒体信息：ffprobe 读出的容器与流清单
+	modalWorkspace                   // 指定工作区目录（一个已存在的文件夹）
 )
 
 // modalReturn 是这个弹窗关闭后要回到的界面。只记在当前弹窗上，
@@ -276,6 +277,8 @@ func helpText() string {
 
 	row("a", "新建任务；执行中也可以创建，新任务排在当前任务之后")
 	row("E", "提取任务：先探测源文件，再逐条勾选要提取的流")
+	row("w", "在任务列表与工作区文件面板之间切换")
+	row("W", "指定工作区目录：一个已存在的文件夹，不创建")
 	row("i", "查看光标所在任务源文件的媒体信息（ffprobe）")
 	row("p", "转码预设管理")
 	row("?", "打开/关闭本帮助")
@@ -326,6 +329,16 @@ func helpText() string {
 	row("↑/↓", "在表单字段与流清单之间移动")
 	row("ctrl+s", "按勾选的流生成提取任务并进入入队确认")
 	row("提取范围", "视频流、音频、字幕、附件（字体等）都能逐条提取，只做流复制")
+
+	section("工作区")
+	row("W", "指定工作区目录：填一个已存在的文件夹路径，应用不代建目录")
+	row("tab", "按输入自动补全目录：单个候选补全到底，多个候选补全到公共前缀")
+	row("↑/↓", "在补全候选里选择；支持 ~ 开头的主目录路径")
+	row("w", "左栏在任务列表与文件面板之间切换")
+	row("文件面板", "列出工作区里的视频、字幕与字体文件，带任务状态标记")
+	row("↑/↓", "在文件之间移动；i 探测光标所在文件")
+	row("a / E", "在文件面板上打开时，表单按这个文件预填，只处理它一个")
+	row("自动刷新", "外部新增、删除、重命名文件后面板自动跟上；不做删除操作")
 	if version != "" || buildDate != "" || gitCommit != "" {
 		section("构建信息")
 		if version != "" {
@@ -362,6 +375,8 @@ func (m model) modalView() string {
 		return m.drawModalBox(w, md.title, m.presetListContent(), -1)
 	case modalTask:
 		return m.taskModalView()
+	case modalWorkspace:
+		return m.workspaceModalView()
 	case modalExtract:
 		return m.extractModalView()
 	case modalConfirm:
@@ -446,6 +461,8 @@ func (m *model) updateModal(msg tea.Msg) tea.Cmd {
 		return m.updateExtractModal(key, msg)
 	case modalProbe:
 		return m.updateProbeModal(key, msg)
+	case modalWorkspace:
+		return m.updateWorkspaceModal(key, msg)
 	}
 	if md.kind == modalTask && md.picking {
 		return m.updatePresetPick(key.String())
@@ -457,7 +474,7 @@ func (m *model) updateModal(msg tea.Msg) tea.Cmd {
 func (m *model) updateModalInput(msg tea.Msg) tea.Cmd {
 	md := m.modal
 	switch md.kind {
-	case modalPreset, modalTask, modalRename, modalExtract:
+	case modalPreset, modalTask, modalRename, modalExtract, modalWorkspace:
 	default:
 		return nil
 	}

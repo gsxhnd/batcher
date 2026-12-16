@@ -102,7 +102,21 @@ func (st *extractState) picks() []command.ExtractPick {
 
 // openExtractModal 打开独立提取任务弹窗：填源与输出 → ctrl+r 探测 → 勾选流 → ctrl+s 创建。
 func (m *model) openExtractModal() tea.Cmd {
+	return m.openExtractForm("")
+}
+
+// openExtractForm 打开提取任务弹窗。input 非空时按单个文件预填源参数（文件面板入口）；
+// 为空时用工作区目录当源占位（没有工作区则保持默认值）。
+func (m *model) openExtractForm(input string) tea.Cmd {
 	opt := command.DefaultOption()
+	if input != "" {
+		opt.InputPath = input
+		opt.InputFormat = strings.TrimPrefix(strings.ToLower(filepath.Ext(input)), ".")
+		opt.OutputPath = defaultOutputDir(filepath.Dir(input))
+	} else if m.wsDir != "" {
+		opt.InputPath = m.wsDir
+		opt.OutputPath = defaultOutputDir(m.wsDir)
+	}
 	fields := make([]field, 0, len(extractFieldDefs))
 	for _, def := range extractFieldDefs {
 		nf := newField(def)
@@ -112,9 +126,13 @@ func (m *model) openExtractModal() tea.Cmd {
 		case "input_format":
 			nf.useDefault(opt.InputFormat)
 		case "output_path":
-			nf.useDefault(defaultOutputDir(opt.InputPath))
+			nf.useDefault(opt.OutputPath)
 		case "batch_name":
-			nf.input.Placeholder = "留空则用源目录名"
+			if input != "" {
+				nf.useDefault(media.Stem(input))
+			} else {
+				nf.input.Placeholder = "留空则用源目录名"
+			}
 		case "extract_video_format", "extract_audio_format", "extract_sub_format":
 			nf.input.Placeholder = "留空自动挑选能装下该编码的容器"
 		}

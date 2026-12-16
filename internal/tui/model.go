@@ -16,6 +16,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/gsxhnd/batcher/internal/command"
 	"github.com/gsxhnd/batcher/internal/ffmpeg"
+	"github.com/gsxhnd/batcher/internal/media"
 	"github.com/gsxhnd/batcher/internal/presets"
 	"github.com/gsxhnd/batcher/internal/store"
 	"github.com/gsxhnd/batcher/internal/task"
@@ -25,7 +26,10 @@ import (
 // 主界面只剩任务面板：左侧任务列表 + 右侧命令/日志。
 type panel int
 
-const panelRun panel = iota
+const (
+	panelRun   panel = iota
+	panelFiles       // 左栏换成工作区文件面板
+)
 
 // 文件任务的执行状态（左侧列表标记用）。
 const (
@@ -134,6 +138,19 @@ type model struct {
 	uiTicking bool // 已经有一帧界面动画在路上
 	modalAge  int  // 当前弹窗打开后经过的帧数
 	flash     int  // 批次完成后状态胶囊闪烁的剩余帧数
+
+	// 工作区：用户指定的一个既有文件夹，文件面板浏览、探测与预填创建都以它为基准。
+	wsDir     string
+	wsFiles   []wsFile
+	wsStatus  map[string]wsStatus // 路径键 → 任务状态汇总
+	wsCursor  int
+	wsScanSeq int            // 扫描序号：过期结果直接丢弃
+	wsErr     string         // 工作区面板的错误提示（目录不存在、扫描失败）
+	wsWatch   *media.Watcher // 文件监听；目录有增删改时合并成一次重扫信号
+	wsEvCh    <-chan struct{}
+	// 指定工作区目录弹窗里的路径补全候选（只提示目录）。
+	wsSuggest    []string
+	wsSuggestIdx int
 
 	// 任务队列
 	activeBatch string    // 正在执行或暂停中的批次 ID
@@ -250,10 +267,21 @@ func (m *model) setFocus(p panel) {
 
 func (m model) Init() tea.Cmd {
 	// 从程序启动起就常驻监听队列事件通道；只有 queueEventMsg 消费后重挂下一轮。
-	if m.evCh == nil {
-		return nil
+	// 文件监听同理：启动时用一个 fsChangedMsg 踢一脚，由该分支扫描并挂上监听。
+	var cmds []tea.Cmd
+	if m.evCh != nil {
+		cmds = append(cmds, listenEvents(m.ctx, m.evCh))
 	}
-	return listenEvents(m.ctx, m.evCh)
+	if m.wsDir != "" {
+		cmds = append(cmds, func() tea.Msg { return fsChangedMsg{} })
+	}
+	switch len(cmds) {
+	case 0:
+		return nil
+	case 1:
+		return cmds[0]
+	}
+	return tea.Batch(cmds...)
 }
 
 // ---------- 消息 ----------
@@ -353,10 +381,22 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 无条件重挂监听：队列事件流不依赖执行状态（此前空闲或批次收尾时监听断链，
 		// 导致入队后界面永远看不到执行）。不变式：只有 Init 与本分支挂 listenEvents，
 		// 其他消息一律不得挂，保证任意时刻至多一个监听器在消费队列事件。
+		m.wsSyncStatus()
 		if m.evCh == nil {
 			return m, m.handleQueueEvent(msg.evt)
 		}
 		return m, tea.Batch(m.handleQueueEvent(msg.evt), listenEvents(m.ctx, m.evCh))
+
+	case wsScanMsg:
+		return m, m.applyWsScan(msg)
+
+	case fsChangedMsg:
+		// 文件监听链与队列事件链同构：只有 Init 与本分支挂 listenFS。
+		m.wsSyncStatus()
+		if m.wsEvCh == nil {
+			return m, m.scanWorkspace()
+		}
+		return m, tea.Batch(m.scanWorkspace(), listenFS(m.ctx, m.wsEvCh))
 
 	case tickMsg:
 		if m.eventing && msg.runID == m.runID {
@@ -480,15 +520,33 @@ func (m *model) handleKey(key tea.KeyPressMsg) tea.Cmd {
 
 	switch s {
 	case "a":
+		if m.focus == panelFiles {
+			return m.openTaskModalForFile()
+		}
 		return m.openTaskModal()
 	case "E":
+		if m.focus == panelFiles {
+			return m.openExtractModalForFile()
+		}
 		return m.openExtractModal()
+	case "w":
+		if m.focus == panelFiles {
+			m.setFocus(panelRun)
+		} else {
+			m.setFocus(panelFiles)
+		}
+		return nil
+	case "W":
+		return m.openWorkspaceModal()
 	case "p":
 		m.openPresetList()
 		return nil
 	case "?":
 		m.openHelpModal()
 		return nil
+	}
+	if m.focus == panelFiles {
+		return m.workspaceKeys(s)
 	}
 	return m.updateRunPanel(key)
 }
@@ -500,7 +558,7 @@ func (m *model) typingInField() bool {
 		return false
 	}
 	switch md.kind {
-	case modalTask, modalPreset, modalRename, modalExtract:
+	case modalTask, modalPreset, modalRename, modalExtract, modalWorkspace:
 	default:
 		return false
 	}
@@ -525,7 +583,7 @@ func (m *model) modalHoldsQuit() bool {
 		return false
 	}
 	switch md.kind {
-	case modalTask, modalPreset, modalRename, modalPresetList, modalHelp, modalExtract, modalProbe:
+	case modalTask, modalPreset, modalRename, modalPresetList, modalHelp, modalExtract, modalProbe, modalWorkspace:
 		return true
 	case modalConfirm:
 		return len(md.jobs) > 0 || md.returnTo == returnPresetList
@@ -1313,6 +1371,9 @@ func itemStateText(s task.Status) string {
 func (m model) quitCleanup() error {
 	if m.createCancel != nil {
 		m.createCancel()
+	}
+	if m.wsWatch != nil {
+		_ = m.wsWatch.Close()
 	}
 	var errs []error
 	if m.queue != nil {

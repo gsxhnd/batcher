@@ -17,8 +17,14 @@ import (
 )
 
 // openTaskModal 打开新建任务弹窗。转码、字幕、字体和路径都在这一个表单里，没有分步。
+// 有工作区时源目录占位换成工作区目录，不再从当前目录出发。
 func (m *model) openTaskModal() tea.Cmd {
-	return m.openTaskForm(command.DefaultOption(), command.Selection{}, "", "")
+	opt := command.DefaultOption()
+	if m.wsDir != "" {
+		opt.InputPath = m.wsDir
+		opt.OutputPath = defaultOutputDir(m.wsDir)
+	}
+	return m.openTaskForm(opt, command.Selection{}, "", "")
 }
 
 // openEditTaskModal 打开编辑主任务的表单：预填任务保存的配置、字幕组和队列名称。

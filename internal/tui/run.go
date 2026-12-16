@@ -51,6 +51,10 @@ func Run() error {
 	m.ctx = ctx
 	m.initQueue(make(chan tea.Msg, 256))
 	m.syncRosterFromStore()
+	if dir, err := db.WorkspaceDir(); err == nil && dir != "" {
+		// 恢复上次指定的工作区；首次扫描与文件监听由 Init 的 fsChangedMsg 踢起。
+		m.setWorkspace(dir)
+	}
 	if warns := db.Warnings(); len(warns) > 0 {
 		m.setStatus("× " + strings.Join(warns, "；"))
 	}

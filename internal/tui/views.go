@@ -134,10 +134,19 @@ func fitCells(line string, width int) string {
 // wideLayout 左侧任务列表 + 右侧任务详情。
 func (m model) wideLayout() string {
 	bodyH := m.bodyH() - 2
-	left := drawBox(m.leftW, m.taskListTitle(), true, true, m.filePane(bodyH), bodyH)
+	title, body := m.leftPane(bodyH)
+	left := drawBox(m.leftW, title, true, true, body, bodyH)
 	right := drawBox(m.rightW, "任务详情", true, true, m.taskDetail(), bodyH)
 	gutter := gutterColumn(max(lipgloss.Height(left), lipgloss.Height(right)))
 	return lipgloss.JoinHorizontal(lipgloss.Top, left, gutter, right)
+}
+
+// leftPane 是左栏内容：默认任务列表，w 切到工作区文件面板。
+func (m model) leftPane(bodyH int) (title, body string) {
+	if m.focus == panelFiles {
+		return m.wsPaneTitle(), m.workspacePane(bodyH)
+	}
+	return m.taskListTitle(), m.filePane(bodyH)
 }
 
 // gutterColumn 在左右面板之间留出一列间隔，避免两边框贴在一起。
@@ -155,11 +164,15 @@ func gutterColumn(h int) string {
 
 // narrowLayout 窄终端：任务列表在上，详情在下，合成一列。
 func (m model) narrowLayout() string {
-	body := m.taskDetail()
+	title, body := m.taskListTitle(), m.taskDetail()
 	if h := m.narrowFilePaneH(); h > 0 {
-		body = m.filePane(h) + "\n" + body
+		if m.focus == panelFiles {
+			title, body = m.wsPaneTitle(), m.workspacePane(h)+"\n"+m.taskDetail()
+		} else {
+			body = m.filePane(h) + "\n" + body
+		}
 	}
-	return drawBox(m.width, m.taskListTitle(), true, true, body, m.bodyH()-2)
+	return drawBox(m.width, title, true, true, body, m.bodyH()-2)
 }
 
 // rosterBatchCount 统计列表里的主任务行数（不含子任务行和次数行）。
@@ -1317,6 +1330,12 @@ func (m model) footerGroups() []footerGroup {
 			{hints: []string{"↑/↓ 滚动输出", "Tab 翻命令"}, level: footerNav},
 			{hints: []string{"esc 返回", "y 复制", "q 退出"}, level: footerKeep},
 		}
+	case m.focus == panelFiles:
+		return []footerGroup{
+			{hints: []string{"↑/↓ 选择文件"}, level: footerNav},
+			{hints: []string{"i 探测", "a 新建", "E 提取"}, level: footerOps},
+			{hints: []string{"w 任务列表", "W 工作区", "? 帮助", "q 退出"}, level: footerKeep},
+		}
 	case m.running || m.queueViewActive():
 		ops := []string{"r 重试"}
 		if m.canOverwriteFocused() {
@@ -1350,7 +1369,7 @@ func (m model) footerGroups() []footerGroup {
 	default:
 		return []footerGroup{
 			{hints: []string{"↑/↓ 选择任务"}, level: footerNav},
-			{hints: []string{"a 新建任务", "E 提取任务", "p 转码预设", "? 帮助", "q 退出"}, level: footerKeep},
+			{hints: []string{"a 新建任务", "E 提取任务", "w 文件面板", "p 转码预设", "? 帮助", "q 退出"}, level: footerKeep},
 		}
 	}
 }
@@ -1386,6 +1405,11 @@ func (m model) modalFooterGroups() []footerGroup {
 		}
 	case modalRename:
 		return []footerGroup{{hints: []string{"enter 保存", "esc 取消"}, level: footerKeep}}
+	case modalWorkspace:
+		return []footerGroup{
+			{hints: []string{"tab 补全", "↑/↓ 选择候选"}, level: footerNav},
+			{hints: []string{"enter 保存", "esc 取消"}, level: footerKeep},
+		}
 	case modalExtract:
 		return []footerGroup{
 			{hints: []string{"↑/↓ 切换", "space 勾选", "ctrl+r 探测", "ctrl+a 全选"}, level: footerNav},
