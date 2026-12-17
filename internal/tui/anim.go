@@ -8,7 +8,6 @@ import (
 
 	"charm.land/bubbles/v2/progress"
 	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
 )
 
 // anim.go 放执行期间的轻量动画：旋转指示器（spinner）。
@@ -125,7 +124,7 @@ func (m model) barView(ratio float64) string {
 	if !m.animatingRun() {
 		return m.bar.ViewAs(ratio)
 	}
-	ramp := lipgloss.Blend1D(8, col(cProgress), col(cAccentHi))
+	ramp := gradientRamp(8, progressStops()...)
 	phase := float64(m.frame%shimmerFrames) / shimmerFrames
 	bar := progress.New(
 		progress.WithColorFunc(func(total, current float64) color.Color {

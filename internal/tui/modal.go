@@ -27,6 +27,7 @@ const (
 	modalExtract                     // 独立提取任务：先探测，再逐条勾选要提取的流
 	modalProbe                       // 媒体信息：ffprobe 读出的容器与流清单
 	modalWorkspace                   // 指定工作区目录（一个已存在的文件夹）
+	modalTheme                       // 主题选择：↑/↓ 实时预览，enter 保存，esc 还原
 )
 
 // modalReturn 是这个弹窗关闭后要回到的界面。只记在当前弹窗上，
@@ -285,6 +286,7 @@ func helpText() string {
 	row("W", "指定工作区目录：一个已存在的文件夹，不创建")
 	row("i", "查看光标所在任务源文件的媒体信息（ffprobe）")
 	row("p", "转码预设管理")
+	row("t", "主题切换：↑/↓ 实时预览，enter 保存，esc 还原")
 	row("?", "打开/关闭本帮助")
 	row("q", "退出；创建任务或预设管理打开时先按 esc 关掉，执行中再确认一次")
 	row("esc", "关闭弹窗或返回；执行中取消当前任务，暂停中中止当前任务")
@@ -381,6 +383,8 @@ func (m model) modalView() string {
 		return m.drawModalBox(w, md.title+"（↑/↓ 滚动，esc 关闭）", md.vp.View(), -1)
 	case modalPresetList:
 		return m.drawModalBox(w, md.title, m.presetListContent(), -1)
+	case modalTheme:
+		return m.drawModalBox(w, md.title, m.themeListContent(), -1)
 	case modalTask:
 		return m.taskModalView()
 	case modalWorkspace:
@@ -465,6 +469,8 @@ func (m *model) updateModal(msg tea.Msg) tea.Cmd {
 		return m.updateConfirmModal(key, msg)
 	case modalPresetList:
 		return m.updatePresetList(key.String())
+	case modalTheme:
+		return m.updateThemeList(key.String())
 	case modalExtract:
 		return m.updateExtractModal(key, msg)
 	case modalProbe:

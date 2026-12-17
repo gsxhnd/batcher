@@ -938,6 +938,83 @@ func (m model) listedPreset() (int, bool) {
 	return 0, false
 }
 
+// openThemeModal 打开主题选择器。打开前的主题先记下，esc 取消时还原，
+// 上下键移动光标只预览不落库，enter 才保存。
+func (m *model) openThemeModal() {
+	m.themeBefore = currentTheme
+	m.themeCursor = themeIndex(currentTheme)
+	m.showModal(&modal{kind: modalTheme, title: "主题", focus: m.themeCursor})
+}
+
+// updateThemeList 处理主题选择器按键：上下键实时预览，enter 保存，esc 还原。
+func (m *model) updateThemeList(key string) tea.Cmd {
+	n := len(themes)
+	switch key {
+	case "esc":
+		if m.themeBefore != "" && m.themeBefore != currentTheme {
+			m.previewTheme(m.themeBefore)
+		}
+		m.modal = nil
+		return nil
+	case "up", "k":
+		if n > 0 {
+			m.themeCursor = (m.themeCursor - 1 + n) % n
+			m.previewTheme(themes[m.themeCursor].id)
+		}
+	case "down", "j":
+		if n > 0 {
+			m.themeCursor = (m.themeCursor + 1) % n
+			m.previewTheme(themes[m.themeCursor].id)
+		}
+	case "enter", "ctrl+s":
+		m.commitTheme()
+		m.modal = nil
+		return nil
+	}
+	if m.modal != nil && m.modal.kind == modalTheme {
+		m.modal.focus = m.themeCursor
+	}
+	return nil
+}
+
+// themeListContent 渲染主题列表：光标、选中标记、名称、说明与当前主题的配色预览块。
+func (m model) themeListContent() string {
+	cur := clamp(m.themeCursor, 0, len(themes)-1)
+	rows := make([]string, 0, len(themes))
+	for i, spec := range themes {
+		mark := "  "
+		if i == cur {
+			mark = "▸ "
+		}
+		label := spec.name
+		if spec.id == currentTheme {
+			label += "  " + checkedStyle.Render("● 使用中")
+		}
+		row := mark + label + "  " + descStyle.Render(spec.hint)
+		if i == cur {
+			row = selectedStyle.Render(row)
+		}
+		rows = append(rows, row)
+	}
+	var b strings.Builder
+	for _, line := range windowRows(rows, cur, len(rows)) {
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("\n  " + descStyle.Render("配色预览：") + " " + themeSwatches() + "\n")
+	b.WriteString("  " + descStyle.Render("↑/↓ 切换预览 · enter 保存 · esc 还原") + "\n")
+	return b.String()
+}
+
+// themeSwatches 用当前主题的色带渲染一排色块，直观展示强调色、进度色与状态色。
+func themeSwatches() string {
+	colors := []string{cAccent, cProgress, cProgMid, cProgHi, cBadgeBg, cOk, cWarn, cErr}
+	var b strings.Builder
+	for _, c := range colors {
+		b.WriteString(lipgloss.NewStyle().Background(col(c)).Render("  "))
+	}
+	return b.String()
+}
+
 func (m *model) notePresetList(msg string) {
 	m.setStatus(msg)
 	if m.modal != nil && m.modal.kind == modalPresetList {

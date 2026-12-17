@@ -201,7 +201,8 @@ func (m model) taskDetail() string {
 		return m.runBody()
 	}
 	var b strings.Builder
-	b.WriteString(titleLine("还没有任务") + "\n\n")
+	// 空状态首屏用渐变标题，进入程序的第一眼就有品牌色。
+	b.WriteString("  " + gradientText("还没有任务", "", brandStops()...) + "\n\n")
 	b.WriteString("  " + titleMarkStyle.Render("◈") + "  " +
 		descStyle.Render("一次编排，批量转码、封装字幕与字体内嵌") + "\n\n")
 	b.WriteString("  " +
@@ -220,7 +221,7 @@ func (m model) taskDetail() string {
 
 // header 顶部标题栏：左侧应用徽标，中间队列概览，右侧当前操作组合或执行状态。
 func (m model) header() string {
-	left := appBadgeStyle.Render("batcher" + badgeVersion())
+	left := brandMark()
 	right := m.headerStatus()
 	mid := m.headerOverview()
 	// 宽度不够时先让出概览，再截断右侧状态。
@@ -1265,9 +1266,15 @@ func drawBoxColor(w int, title string, focused, enabled bool, content string, co
 	innerW := max(w-2, 2)
 	var head string
 	if title != "" {
-		// 标题超长时截断，保证顶边不超宽（"─ " 与 " " 共占 4 列）。
-		title = truncateText(title, innerW-4)
-		head = "─ " + titleStyle.Render(title) + " "
+		// 标题前放一枚强调色色块，作为面板的身份标记；失焦时跟着边框变暗。
+		markColor := cAccent
+		if !enabled {
+			markColor = cBorderDim
+		}
+		mark := lipgloss.NewStyle().Foreground(col(markColor)).Render("▌")
+		// 标题超长时截断，保证顶边不超宽（"─ " 2 列 + "▌ " 2 列 + 尾部 " " 1 列，留 1 列余量）。
+		title = truncateText(title, innerW-6)
+		head = "─ " + mark + " " + titleStyle.Render(title) + " "
 	} else {
 		head = ""
 	}
@@ -1335,7 +1342,7 @@ func (m model) footerGroups() []footerGroup {
 		return []footerGroup{
 			{hints: []string{"↑/↓ 移动", "space 勾选", "ctrl+a 全选"}, level: footerNav},
 			{hints: []string{"a 创建", "E 提取", "i 探测"}, level: footerOps},
-			{hints: []string{"w 任务列表", "W 目录", "? 帮助", "q 退出"}, level: footerKeep},
+			{hints: []string{"w 任务列表", "W 目录", "t 主题", "? 帮助", "q 退出"}, level: footerKeep},
 		}
 	case m.running || m.queueViewActive():
 		ops := []string{"r 重试"}
@@ -1360,7 +1367,7 @@ func (m model) footerGroups() []footerGroup {
 			}
 			global = append(global, "q 退出")
 		} else {
-			global = append(global, "w 工作区", "p 预设", "? 帮助", "q 退出")
+			global = append(global, "w 工作区", "p 预设", "t 主题", "? 帮助", "q 退出")
 		}
 		return []footerGroup{
 			{hints: []string{"↑/↓ 切换"}, level: footerNav},
@@ -1370,7 +1377,7 @@ func (m model) footerGroups() []footerGroup {
 	default:
 		return []footerGroup{
 			{hints: []string{"↑/↓ 选择任务"}, level: footerNav},
-			{hints: []string{"w 工作区", "p 转码预设", "? 帮助", "q 退出"}, level: footerKeep},
+			{hints: []string{"w 工作区", "p 转码预设", "t 主题", "? 帮助", "q 退出"}, level: footerKeep},
 		}
 	}
 }
@@ -1406,6 +1413,11 @@ func (m model) modalFooterGroups() []footerGroup {
 		}
 	case modalRename:
 		return []footerGroup{{hints: []string{"enter 保存", "esc 取消"}, level: footerKeep}}
+	case modalTheme:
+		return []footerGroup{
+			{hints: []string{"↑/↓ 切换预览"}, level: footerNav},
+			{hints: []string{"enter 保存", "esc 还原"}, level: footerKeep},
+		}
 	case modalWorkspace:
 		return []footerGroup{
 			{hints: []string{"↑/↓ 选中填入", "tab 补全/进入"}, level: footerNav},
@@ -1484,6 +1496,9 @@ func shrinkFooterGroups(groups []footerGroup) ([]footerGroup, bool) {
 func renderFooterGroups(groups []footerGroup) []string {
 	desc := helpDescStyle.Background(col(cHeaderBg))
 	sep := helpSepStyle.Background(col(cHeaderBg))
+	// 键帽本身不带底色（否则字母会与底色糊在一起），底栏这里单独沿用底栏底色，
+	// 避免字母处露出终端默认背景形成色块断层。
+	key := helpKeyStyle.Background(col(cHeaderBg))
 	out := make([]string, 0, len(groups))
 	for _, g := range groups {
 		if len(g.hints) == 0 {
@@ -1496,7 +1511,7 @@ func renderFooterGroups(groups []footerGroup) []string {
 				keys = append(keys, desc.Render(h))
 				continue
 			}
-			keys = append(keys, helpKeyStyle.Render(k)+footerPadStyle.Render(" ")+desc.Render(v))
+			keys = append(keys, key.Render(k)+footerPadStyle.Render(" ")+desc.Render(v))
 		}
 		out = append(out, strings.Join(keys, sep.Render("  ·  ")))
 	}

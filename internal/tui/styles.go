@@ -127,7 +127,10 @@ func buildStyles() {
 
 	dividerStyle = lipgloss.NewStyle().Foreground(col(cBorder))
 	gutterStyle = lipgloss.NewStyle().Foreground(col(cBorderDim))
-	helpKeyStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cOnColor)).Background(col(cKeyBg)).Padding(0, 1)
+	// 快捷键字母不再铺按键帽底色：cOnColor 是给亮底元素用的反色文字，压在 cKeyBg
+	// 这种贴近背景的底色上会糊成一片（明暗两套主题都看不清）。改用主题强调色粗体，
+	// 沿用所在面板的底色，既保证对比度又跟随主题切换。
+	helpKeyStyle = lipgloss.NewStyle().Bold(true).Foreground(col(cAccentHi))
 	helpDescStyle = lipgloss.NewStyle().Foreground(col(cTextDim))
 	helpSepStyle = lipgloss.NewStyle().Foreground(col(cMuted))
 	footerPadStyle = lipgloss.NewStyle().Background(col(cHeaderBg))
@@ -173,4 +176,4 @@ func buildStyles() {
 	overviewNumStyle = lipgloss.NewStyle().Foreground(col(cText)).Bold(true).Background(col(cHeaderBg))
 }
 
-func init() { applyTheme(true) }
+func init() { applyTheme(themeOcean, true) }

@@ -32,6 +32,7 @@ var (
 	keyPresetList = []byte("list")
 	keyImported   = []byte("presetsImported")
 	keyWorkspace  = []byte("workspaceDir")
+	keyTheme      = []byte("theme")
 )
 
 // executablePath 返回当前进程可执行文件路径，测试中可替换。
@@ -377,6 +378,30 @@ func (db *DB) SetWorkspaceDir(dir string) error {
 	})
 	if err != nil {
 		return fmt.Errorf("写入工作区目录: %w", err)
+	}
+	return nil
+}
+
+// Theme 返回上次选中的主题标识；没有记录时返回空串，由界面决定默认主题。
+func (db *DB) Theme() (string, error) {
+	var id string
+	err := db.bolt.View(func(tx *bolt.Tx) error {
+		id = string(tx.Bucket(bucketMeta).Get(keyTheme))
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("读取主题: %w", err)
+	}
+	return id, nil
+}
+
+// SetTheme 记住用户选中的主题标识。标识的含义由界面解释，存储层不做校验。
+func (db *DB) SetTheme(id string) error {
+	err := db.bolt.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(bucketMeta).Put(keyTheme, []byte(id))
+	})
+	if err != nil {
+		return fmt.Errorf("写入主题: %w", err)
 	}
 	return nil
 }

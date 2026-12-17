@@ -55,6 +55,11 @@ func Run() error {
 		// 恢复上次指定的工作区；首次扫描与文件监听由 Init 的 fsChangedMsg 踢起。
 		m.setWorkspace(dir)
 	}
+	if id, err := db.Theme(); err == nil && id != "" {
+		// 恢复上次选中的主题；未知或失效的标识由 applyTheme 回落到默认主题。
+		applyTheme(themeID(id), themeDark)
+		m.refreshThemeComponents()
+	}
 	if warns := db.Warnings(); len(warns) > 0 {
 		m.setStatus("× " + strings.Join(warns, "；"))
 	}

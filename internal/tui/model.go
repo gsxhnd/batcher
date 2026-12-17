@@ -96,6 +96,10 @@ type model struct {
 	createSel    command.Selection
 	probeSeq     int // 媒体信息弹窗的探测序号：过期结果直接丢弃
 
+	// themeCursor  主题选择器光标；themeBefore 是打开选择器前的主题，esc 时还原。
+	themeCursor int
+	themeBefore themeID
+
 	// 任务面板：左侧文件列表，右侧命令/日志
 	files      []fileItem
 	fileCursor int  // 光标：0 = 全部汇总，1.. = 第 i 个源文件
@@ -191,7 +195,7 @@ func newModel() model {
 // newProgressBar 按当前配色建一条进度条。
 func newProgressBar() progress.Model {
 	bar := progress.New(
-		progress.WithColors(col(cProgress), col(cOk)),
+		progress.WithColors(progressStops()...),
 		progress.WithScaled(true),
 	)
 	bar.EmptyColor = col(cKeyBg)
@@ -201,17 +205,45 @@ func newProgressBar() progress.Model {
 
 // applyBackground 按终端背景明暗切换整套配色，并刷新已经建好的组件样式。
 // 包级样式由 applyTheme 重建；进度条和输入框是按颜色快照建的，需要单独换一遍。
+// 主题选择保持不变，只调整明暗基底。
 func (m *model) applyBackground(isDark bool) {
 	if isDark == themeDark {
 		return
 	}
-	applyTheme(isDark)
+	applyTheme(currentTheme, isDark)
+	m.refreshThemeComponents()
+}
+
+// refreshThemeComponents 在主题或明暗变化后刷新按颜色快照建好的组件。
+func (m *model) refreshThemeComponents() {
 	width := m.bar.Width()
 	m.bar = newProgressBar()
 	if width > 0 {
 		m.bar.SetWidth(width)
 	}
 	m.refreshFieldStyles()
+}
+
+// previewTheme 只切换内存中的主题并重建样式，不落库。选择器用 ↑/↓ 实时预览。
+func (m *model) previewTheme(id themeID) {
+	if _, ok := themeByID(id); !ok {
+		return
+	}
+	applyTheme(id, themeDark)
+	m.refreshThemeComponents()
+}
+
+// commitTheme 把当前主题写回数据库，让下次启动沿用选择。
+func (m *model) commitTheme() {
+	if m.db != nil {
+		if err := m.db.SetTheme(string(currentTheme)); err != nil {
+			m.setStatus("× 保存主题失败: " + err.Error())
+			return
+		}
+	}
+	if spec, ok := themeByID(currentTheme); ok {
+		m.setStatus("已切换主题：" + spec.name)
+	}
 }
 
 // refreshFieldStyles 让当前打开的弹窗（含入队确认背后保存的表单）用上新配色。
@@ -566,6 +598,9 @@ func (m *model) handleKey(key tea.KeyPressMsg) tea.Cmd {
 	case "p":
 		m.openPresetList()
 		return nil
+	case "t":
+		m.openThemeModal()
+		return nil
 	case "?":
 		m.openHelpModal()
 		return nil
@@ -608,7 +643,7 @@ func (m *model) modalHoldsQuit() bool {
 		return false
 	}
 	switch md.kind {
-	case modalTask, modalPreset, modalRename, modalPresetList, modalHelp, modalExtract, modalProbe, modalWorkspace:
+	case modalTask, modalPreset, modalRename, modalPresetList, modalHelp, modalExtract, modalProbe, modalWorkspace, modalTheme:
 		return true
 	case modalConfirm:
 		return len(md.jobs) > 0 || md.returnTo == returnPresetList
