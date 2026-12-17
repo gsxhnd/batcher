@@ -36,6 +36,8 @@ func TestExtractModalOpensFromMainScreen(t *testing.T) {
 	m.resizePanes()
 
 	press(&m, "E")
+	assert.Nil(t, m.modal, "任务列表不提取，提取在工作区里")
+	showExtractForm(&m)
 	require.NotNil(t, m.modal)
 	require.Equal(t, modalExtract, m.modal.kind)
 	keys := map[string]bool{}
@@ -55,7 +57,7 @@ func TestExtractModalRequiresProbeBeforeSave(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
-	press(&m, "E")
+	showExtractForm(&m)
 	require.NotNil(t, m.modal)
 
 	cmd := pressCmd(&m, "ctrl+s")
@@ -68,7 +70,7 @@ func TestExtractModalRejectsStaleProbe(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
-	press(&m, "E")
+	showExtractForm(&m)
 	applyProbe(t, &m, probeRows())
 	require.True(t, m.modal.extract.probed)
 
@@ -84,7 +86,7 @@ func TestExtractModalChecksStreamsAndSaves(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
-	press(&m, "E")
+	showExtractForm(&m)
 	applyProbe(t, &m, probeRows())
 
 	st := m.modal.extract
@@ -113,7 +115,7 @@ func TestExtractModalSaveWithoutChecks(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
-	press(&m, "E")
+	showExtractForm(&m)
 	applyProbe(t, &m, probeRows())
 
 	cmd := pressCmd(&m, "ctrl+s")
@@ -125,7 +127,7 @@ func TestExtractModalFocusMovesBetweenFieldsAndList(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
-	press(&m, "E")
+	showExtractForm(&m)
 	applyProbe(t, &m, probeRows())
 	st := m.modal.extract
 	require.True(t, st.inList)
@@ -145,7 +147,7 @@ func TestExtractModalEscStopsProbe(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
-	press(&m, "E")
+	showExtractForm(&m)
 	st := m.modal.extract
 	st.probing = true
 	seq := st.seq
@@ -160,7 +162,7 @@ func TestExtractModalDropsStaleProbeResult(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
-	press(&m, "E")
+	showExtractForm(&m)
 	st := m.modal.extract
 	st.seq = 5
 
@@ -176,7 +178,7 @@ func TestExtractModalViewKeepsRowWidths(t *testing.T) {
 	m := newModel()
 	m.width, m.height = 100, 30
 	m.resizePanes()
-	press(&m, "E")
+	showExtractForm(&m)
 	applyProbe(t, &m, probeRows())
 	m.modal.extract.notes = []string{"b.mkv 探测失败：不是媒体文件"}
 

@@ -79,6 +79,7 @@ func (p *BatchPlan) Option() VideoBatchOption {
 	option := p.option
 	option.Subtitles = slices.Clone(p.option.Subtitles)
 	option.ExtractPicks = slices.Clone(p.option.ExtractPicks)
+	option.Inputs = slices.Clone(p.option.Inputs)
 	return option
 }
 
@@ -111,14 +112,25 @@ func newPlanner(opt *VideoBatchOption) (*planner, error) {
 	} else if err != nil && !os.IsNotExist(err) {
 		return nil, fmt.Errorf("检查输出目录: %w", err)
 	}
+	inputs, err := cleanInputs(opt.Inputs)
+	if err != nil {
+		return nil, err
+	}
 	option := *opt
 	option.Subtitles = slices.Clone(opt.Subtitles)
 	option.ExtractPicks = slices.Clone(opt.ExtractPicks)
+	option.Inputs = inputs
 	option.InputFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.InputFormat), "."))
 	option.OutputFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.OutputFormat), "."))
 	option.ExtractAudioFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.ExtractAudioFormat), "."))
 	option.ExtractSubFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.ExtractSubFormat), "."))
 	option.ExtractVideoFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.ExtractVideoFormat), "."))
+	if option.InputFormat == "" && len(option.Inputs) > 0 {
+		option.InputFormat = strings.TrimPrefix(strings.ToLower(filepath.Ext(option.Inputs[0])), ".")
+	}
+	if option.InputPath == "" && len(option.Inputs) > 0 {
+		option.InputPath = filepath.Dir(option.Inputs[0])
+	}
 	for _, item := range []*string{&option.InputPath, &option.OutputPath, &option.FontsPath} {
 		if *item == "" {
 			continue
@@ -130,6 +142,30 @@ func newPlanner(opt *VideoBatchOption) (*planner, error) {
 		*item = abs
 	}
 	return &planner{option: &option}, nil
+}
+
+// cleanInputs 复制显式输入并转成绝对路径。空切片保持 nil，方便和“按目录扫描”区分。
+// 不改调用方的切片。
+func cleanInputs(inputs []string) ([]string, error) {
+	if len(inputs) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(inputs))
+	for _, item := range inputs {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		abs, err := filepath.Abs(item)
+		if err != nil {
+			return nil, fmt.Errorf("解析路径 %s: %w", item, err)
+		}
+		out = append(out, abs)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
 }
 
 // fontsParams 为字体目录下的每个字体生成 -attach 参数段。
@@ -250,7 +286,7 @@ func (p *planner) planJobs(ctx context.Context, sel Selection) ([]Job, []string,
 	if err := p.checkPlanInputs(sel); err != nil {
 		return nil, nil, err
 	}
-	videos, err := media.Videos(ctx, p.option.InputPath, p.option.OutputPath, p.option.InputFormat, p.option.Recursive)
+	videos, err := p.inputVideos(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -270,6 +306,43 @@ func (p *planner) planJobs(ctx context.Context, sel Selection) ([]Job, []string,
 		return nil, nil, err
 	}
 	return jobs, notes, nil
+}
+
+// inputVideos 决定这次要处理哪些视频。
+// 配置里写了 Inputs 时只认这份清单，目录里其他同后缀文件不会进来；
+// 否则按输入目录和后缀扫描。
+func (p *planner) inputVideos(ctx context.Context) ([]string, error) {
+	if len(p.option.Inputs) == 0 {
+		return media.Videos(ctx, p.option.InputPath, p.option.OutputPath, p.option.InputFormat, p.option.Recursive)
+	}
+	videos := make([]string, 0, len(p.option.Inputs))
+	for _, path := range p.option.Inputs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil, fmt.Errorf("输入文件不存在: %s", filepath.Base(path))
+			}
+			return nil, fmt.Errorf("检查输入文件 %s: %w", filepath.Base(path), err)
+		}
+		if info.IsDir() {
+			return nil, fmt.Errorf("输入不是文件: %s", filepath.Base(path))
+		}
+		videos = append(videos, path)
+	}
+	return videos, nil
+}
+
+// sourceFormat 是这个视频自己的后缀。去轨道和“字幕后缀留空”都跟随它，
+// 这样一次勾选多种后缀时不会被表单里的单个源后缀带偏。
+func (p *planner) sourceFormat(videoPath string) string {
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(videoPath)), ".")
+	if ext != "" {
+		return ext
+	}
+	return p.option.InputFormat
 }
 
 func (p *planner) checkPlanInputs(sel Selection) error {
@@ -477,7 +550,10 @@ func (p *planner) buildExtractJobs(
 		audioSuffix = p.option.ExtractAudioFormat
 	}
 	if sel.ExtractSubtitle {
-		subSuffix = p.extractSubFormat()
+		subSuffix = p.option.ExtractSubFormat
+		if subSuffix == "" {
+			subSuffix = p.sourceFormat(videoPath)
+		}
 	}
 
 	// 只有真的需要提取时才探测，避免为纯转码任务白起 ffprobe 进程。
@@ -530,7 +606,7 @@ func (p *planner) buildExtractJobs(
 		if hasSub {
 			cmd = append(cmd, "-map", "-0:s")
 		}
-		output := namer.Name(stem, p.option.InputFormat)
+		output := namer.Name(stem, p.sourceFormat(videoPath))
 		cmd = append(cmd, "-c", "copy", output)
 		jobs = append(jobs, Job{Input: videoPath, Output: output, Label: "去轨道", Args: cmd})
 	}

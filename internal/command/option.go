@@ -6,6 +6,9 @@ package command
 type VideoBatchOption struct {
 	InputPath   string `json:"inputPath"`
 	InputFormat string `json:"inputFormat"`
+	// Inputs 非空时只处理这些文件，不再按 InputPath 与 InputFormat 扫描目录。
+	// 工作区勾选文件创建任务时写入；按目录扫描的任务留空。
+	Inputs []string `json:"inputs,omitempty"`
 	// Recursive 为真时递归扫描输入目录的全部子目录（并排除独立的输出子目录）；
 	// 默认只扫描输入目录的第一层。
 	Recursive      bool   `json:"recursive,omitempty"`

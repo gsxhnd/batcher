@@ -256,6 +256,32 @@ func TestFormattedPreviewLines(t *testing.T) {
 	}
 }
 
+func TestBuildPlanExplicitInputsIgnoreSiblings(t *testing.T) {
+	fx := testutil.NewFixture(t)
+	opt := fixtureOption(fx)
+	only := fx.MP4s[0]
+	opt.Inputs = []string{only}
+	before := slices.Clone(opt.Inputs)
+
+	plan, err := BuildPlan(context.Background(), opt, buildSelection(true, false, false))
+	require.NoError(t, err)
+	require.Len(t, plan.Jobs, 1, "清单里只有一个文件时，同目录其他视频不能混进来")
+	abs, err := filepath.Abs(only)
+	require.NoError(t, err)
+	assert.Equal(t, abs, plan.Jobs[0].Input)
+	assert.Equal(t, before, opt.Inputs, "规划不改调用方的文件清单")
+
+	got := plan.Option()
+	require.Len(t, got.Inputs, 1)
+	got.Inputs[0] = "改副本"
+	assert.Equal(t, abs, plan.Option().Inputs[0], "快照里的文件清单是副本")
+
+	missing := *opt
+	missing.Inputs = []string{filepath.Join(fx.Root, "nope.mp4")}
+	_, err = BuildPlan(context.Background(), &missing, buildSelection(true, false, false))
+	assert.ErrorContains(t, err, "不存在")
+}
+
 func TestBuildPlanErrors(t *testing.T) {
 	fx := testutil.NewFixture(t)
 	_, err := BuildPlan(context.Background(), fixtureOption(fx), Selection{})

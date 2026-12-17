@@ -495,6 +495,8 @@ func copyBatch(src *Batch) *Batch {
 		cp.Items[i] = &item
 	}
 	cp.Option.Subtitles = slices.Clone(src.Option.Subtitles)
+	cp.Option.ExtractPicks = slices.Clone(src.Option.ExtractPicks)
+	cp.Option.Inputs = slices.Clone(src.Option.Inputs)
 	return &cp
 }
 

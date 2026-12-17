@@ -146,7 +146,7 @@ func TestToastShowsOverModal(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 120, 34
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	m.statusMsg = "× 生成任务失败: 目录不存在"
 	out := m.render()
@@ -171,7 +171,7 @@ func TestTaskModalHeaderStaysVisible(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 24 // 小窗口，勾选后字段一多就会滚动
-	press(&m, "a")
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 
 	assert.Contains(t, ansi.Strip(m.taskModalView()), "先勾选要做的事")

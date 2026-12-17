@@ -71,6 +71,10 @@ type modal struct {
 	editBatchID string
 	// extract 是独立提取任务弹窗的探测结果与勾选状态。
 	extract *extractState
+	// sourceFiles 是工作区勾选的视频。源路径还停在 sourceRoot 上时，规划只处理这些文件；
+	// 用户改了源路径就清空，改回按目录扫描。
+	sourceFiles []string
+	sourceRoot  string
 	// 媒体信息弹窗的状态：正在探测的源文件、探测结果与本次探测的序号。
 	probePath string
 	probing   bool
@@ -275,8 +279,8 @@ func helpText() string {
 			helpDescStyle.Render(v) + "\n")
 	}
 
-	row("a", "新建任务；执行中也可以创建，新任务排在当前任务之后")
-	row("E", "提取任务：先探测源文件，再逐条勾选要提取的流")
+	row("a", "在工作区用选中的视频创建任务；没勾选时用光标所在的那一个。执行中也可以创建")
+	row("E", "在工作区提取光标所在的视频；任务列表里不创建")
 	row("w", "在任务列表与工作区文件面板之间切换")
 	row("W", "指定工作区目录：一个已存在的文件夹，不创建")
 	row("i", "查看光标所在任务源文件的媒体信息（ffprobe）")
@@ -288,6 +292,7 @@ func helpText() string {
 	row("拖选", "按住鼠标拖选界面文字，松手后复制；输入框里可直接粘贴")
 
 	section("任务列表")
+	row("只查看", "这里不创建任务。按 w 到工作区，勾选文件后按 a")
 	row("↑/↓", "在主任务、子任务和每一次之间移动")
 	row("enter", "折叠/展开主任务或某一次；进入输出后 esc 返回")
 	row("y", "复制当前子任务的命令（主任务行=整个任务全部命令）")
@@ -305,7 +310,7 @@ func helpText() string {
 	row("pgup/pgdn/滚轮", "滚动命令和日志；Tab 切换命令/输出焦点")
 
 	section("新建任务")
-	row("a", "打开创建弹窗，所有参数在同一个弹窗里填写")
+	row("a", "在工作区打开创建弹窗，所有参数在同一个弹窗里填写")
 	row("space", "勾选转码、字幕、字体")
 	row("enter", "下一项；转码预设先展开列表，上下选择后再确认；最后一项先确认输入再创建")
 	row("ctrl+n / ctrl+d", "增加或删除一条字幕")
@@ -332,12 +337,15 @@ func helpText() string {
 
 	section("工作区")
 	row("W", "指定工作区目录：填一个已存在的文件夹路径，应用不代建目录")
-	row("tab", "按输入自动补全目录：单个候选补全到底，多个候选补全到公共前缀")
-	row("↑/↓", "在补全候选里选择；支持 ~ 开头的主目录路径")
+	row("↑/↓", "在目录候选里移动，选中的立即填进输入框；支持 ~ 开头的主目录路径")
+	row("tab", "先补全到候选们的公共前缀；补不动时进入选中目录并列出它的子目录")
 	row("w", "左栏在任务列表与文件面板之间切换")
-	row("文件面板", "列出工作区里的视频、字幕与字体文件，带任务状态标记")
+	row("文件面板", "列出工作区里的视频、字幕与字体文件，带任务状态标记和勾选框")
 	row("↑/↓", "在文件之间移动；i 探测光标所在文件")
-	row("a / E", "在文件面板上打开时，表单按这个文件预填，只处理它一个")
+	row("space", "勾选或取消光标所在文件，可以多选")
+	row("ctrl+a", "全选；已经全选时再按一次全部取消，回到单选")
+	row("a", "用勾选的视频创建任务；一个都没勾时，用光标所在的视频")
+	row("E", "提取光标所在的视频，一次一个")
 	row("自动刷新", "外部新增、删除、重命名文件后面板自动跟上；不做删除操作")
 	if version != "" || buildDate != "" || gitCommit != "" {
 		section("构建信息")
@@ -495,6 +503,10 @@ func (m *model) updateModalInput(msg tea.Msg) tea.Cmd {
 		m.syncTaskDefaults()
 	case modalExtract:
 		m.syncExtractDefaults()
+	case modalWorkspace:
+		// 任何输入（含粘贴）都重算目录候选；选中清掉，从头挑。
+		m.wsSuggestIdx = -1
+		m.refreshWsSuggest()
 	}
 	return cmd
 }

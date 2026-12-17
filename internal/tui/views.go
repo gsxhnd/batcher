@@ -205,8 +205,9 @@ func (m model) taskDetail() string {
 	b.WriteString("  " + titleMarkStyle.Render("◈") + "  " +
 		descStyle.Render("一次编排，批量转码、封装字幕与字体内嵌") + "\n\n")
 	b.WriteString("  " +
-		helpKeyStyle.Render("a") + " " + helpDescStyle.Render("新建任务") + "   " +
-		helpKeyStyle.Render("E") + " " + helpDescStyle.Render("提取任务") + "   " +
+		helpKeyStyle.Render("w") + " " + helpDescStyle.Render("工作区") + "   " +
+		helpKeyStyle.Render("space") + " " + helpDescStyle.Render("勾选") + "   " +
+		helpKeyStyle.Render("a") + " " + helpDescStyle.Render("创建") + "   " +
 		helpKeyStyle.Render("p") + " " + helpDescStyle.Render("转码预设") + "   " +
 		helpKeyStyle.Render("?") + " " + helpDescStyle.Render("快捷键") + "\n")
 	if m.statusMsg != "" && !isErrorNotice(m.statusMsg) {
@@ -300,7 +301,7 @@ func (m model) headerStatus() string {
 		}
 	default:
 		if n := m.rosterBatchCount(); n == 0 {
-			text = "按 a 创建任务"
+			text = "按 w 到工作区创建"
 		} else {
 			text = fmt.Sprintf("%d 个任务", n)
 			style = stepOkStyle
@@ -412,7 +413,7 @@ func (m model) runBody() string {
 		}
 		return m.statusBlock() + b.String()
 	}
-	b.WriteString("  " + descStyle.Render("队列为空。按 a 新建任务。") + "\n")
+	b.WriteString("  " + descStyle.Render("队列为空。按 w 到工作区，选中文件后按 a 创建。") + "\n")
 	return m.statusBlock() + b.String()
 }
 
@@ -928,7 +929,7 @@ func truncateText(s string, w int) string {
 // filePane 渲染左侧列表。只有真正入队后才显示批次与子任务；未入队时不列出文件。
 func (m model) filePane(h int) string {
 	if len(m.roster) == 0 {
-		return descStyle.Render("暂无任务，按 a 创建")
+		return descStyle.Render("暂无任务。按 w 到工作区创建")
 	}
 	start, end := windowBounds(len(m.roster), m.fileCursor, h)
 	rows := make([]string, 0, end-start)
@@ -1332,9 +1333,9 @@ func (m model) footerGroups() []footerGroup {
 		}
 	case m.focus == panelFiles:
 		return []footerGroup{
-			{hints: []string{"↑/↓ 选择文件"}, level: footerNav},
-			{hints: []string{"i 探测", "a 新建", "E 提取"}, level: footerOps},
-			{hints: []string{"w 任务列表", "W 工作区", "? 帮助", "q 退出"}, level: footerKeep},
+			{hints: []string{"↑/↓ 移动", "space 勾选", "ctrl+a 全选"}, level: footerNav},
+			{hints: []string{"a 创建", "E 提取", "i 探测"}, level: footerOps},
+			{hints: []string{"w 任务列表", "W 目录", "? 帮助", "q 退出"}, level: footerKeep},
 		}
 	case m.running || m.queueViewActive():
 		ops := []string{"r 重试"}
@@ -1351,7 +1352,7 @@ func (m model) footerGroups() []footerGroup {
 
 		var global []string
 		if m.running || m.pausedBatch != "" {
-			global = append(global, "a 新建", "E 提取")
+			global = append(global, "w 工作区")
 			if m.pausedBatch != "" {
 				global = append(global, "esc 中止")
 			} else {
@@ -1359,7 +1360,7 @@ func (m model) footerGroups() []footerGroup {
 			}
 			global = append(global, "q 退出")
 		} else {
-			global = append(global, "a 新建", "E 提取", "p 预设", "? 帮助", "q 退出")
+			global = append(global, "w 工作区", "p 预设", "? 帮助", "q 退出")
 		}
 		return []footerGroup{
 			{hints: []string{"↑/↓ 切换"}, level: footerNav},
@@ -1369,7 +1370,7 @@ func (m model) footerGroups() []footerGroup {
 	default:
 		return []footerGroup{
 			{hints: []string{"↑/↓ 选择任务"}, level: footerNav},
-			{hints: []string{"a 新建任务", "E 提取任务", "w 文件面板", "p 转码预设", "? 帮助", "q 退出"}, level: footerKeep},
+			{hints: []string{"w 工作区", "p 转码预设", "? 帮助", "q 退出"}, level: footerKeep},
 		}
 	}
 }
@@ -1407,7 +1408,7 @@ func (m model) modalFooterGroups() []footerGroup {
 		return []footerGroup{{hints: []string{"enter 保存", "esc 取消"}, level: footerKeep}}
 	case modalWorkspace:
 		return []footerGroup{
-			{hints: []string{"tab 补全", "↑/↓ 选择候选"}, level: footerNav},
+			{hints: []string{"↑/↓ 选中填入", "tab 补全/进入"}, level: footerNav},
 			{hints: []string{"enter 保存", "esc 取消"}, level: footerKeep},
 		}
 	case modalExtract:

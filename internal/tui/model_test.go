@@ -38,6 +38,16 @@ func press(m *model, s string) {
 	_ = pressCmd(m, s)
 }
 
+// showTaskForm 直接打开新建任务表单。任务列表上的 a 只查看状态，表单行为测试走这个入口。
+func showTaskForm(m *model) {
+	_ = m.openTaskModal()
+}
+
+// showExtractForm 直接打开提取任务表单。提取入口在工作区，不在任务列表。
+func showExtractForm(m *model) {
+	_ = m.openExtractModal()
+}
+
 func pressCmd(m *model, s string) tea.Cmd {
 	var key tea.KeyPressMsg
 	switch s {
@@ -75,6 +85,10 @@ func TestMainScreenOpensTaskAndPresetModals(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	press(&m, "a")
+	assert.Nil(t, m.modal, "任务列表只查看状态，不在这里创建")
+	assert.Contains(t, m.statusMsg, "工作区")
+
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 	require.Equal(t, modalTask, m.modal.kind)
 	keys := map[string]bool{}
@@ -104,7 +118,7 @@ func TestSubtitleGroupsCollapseUntilFocused(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 40
-	press(&m, "a")
+	showTaskForm(&m)
 	press(&m, "ctrl+n")
 	require.NotNil(t, m.modal)
 
@@ -138,7 +152,7 @@ func TestTaskModalStopsAtTheEnds(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 40
-	press(&m, "a")
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 
 	press(&m, "up")
@@ -165,7 +179,7 @@ func TestPresetOpensAList(t *testing.T) {
 		{Name: "H.264 通用", Args: "-c:v libx264 -crf 23"},
 		{Name: "H.265 通用", Args: "-c:v libx265 -crf 26"},
 	}
-	press(&m, "a")
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 	preset := -1
 	for i, f := range m.modal.fields {
@@ -230,7 +244,7 @@ func TestTaskModalHidesUncheckedSections(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 40
-	press(&m, "a")
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 
 	plain := taskModalText(&m)
@@ -254,7 +268,7 @@ func TestTaskModalHidesUncheckedSections(t *testing.T) {
 func TestTaskOutputFollowsInput(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
-	press(&m, "a")
+	showTaskForm(&m)
 	in, ok := findField(&m.modal.fields, "input_path")
 	require.True(t, ok)
 	out, ok := findField(&m.modal.fields, "output_path")
@@ -278,7 +292,7 @@ func TestTaskOutputFollowsInput(t *testing.T) {
 func TestTaskNameAndFontsDefaults(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
-	press(&m, "a")
+	showTaskForm(&m)
 	name, ok := findField(&m.modal.fields, "batch_name")
 	require.True(t, ok)
 	assert.Empty(t, name.Value(), "队列名称默认留空")
@@ -305,7 +319,7 @@ func TestCreateTaskRejectsEmptySelection(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	testQueue(t, &m)
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	press(&m, "ctrl+s")
 	require.NotNil(t, m.modal, "没勾选操作时弹窗保持打开")
@@ -318,7 +332,7 @@ func TestCreatePlanFailureShowsToast(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	m.modal.info = "正在扫描并生成任务…"
 	m.createSeq = 1
@@ -340,7 +354,7 @@ func TestTaskScanShowsPendingInfo(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	_, i := fieldByKey(m.modal.fields, "op_convert")
 	m.modal.fields[i].checked = true
@@ -538,7 +552,7 @@ func TestBuiltinCopyPresetFromPanelPresets(t *testing.T) {
 func TestModalSwallowsGlobalKeys(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	press(&m, "1")
 	require.Equal(t, modalTask, m.modal.kind, "数字键不应离开创建弹窗")
@@ -551,7 +565,7 @@ func TestTryStartRunValidation(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	testQueue(t, &m)
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	press(&m, "ctrl+s")
 	assert.Contains(t, m.statusMsg, "至少勾选", "校验失败用右上角 toast 提示")
@@ -590,8 +604,9 @@ func TestEnterTaskListDoesNotEnqueue(t *testing.T) {
 	press(&m, "x")
 	assert.Empty(t, m.queue.Copies(), "按 x 不入队")
 	press(&m, "a")
-	require.Equal(t, modalTask, m.modal.kind, "按 a 打开创建弹窗")
-	assert.Empty(t, m.queue.Copies(), "打开弹窗还不入队")
+	assert.Nil(t, m.modal, "任务列表里按 a 不创建")
+	assert.Contains(t, m.statusMsg, "工作区")
+	assert.Empty(t, m.queue.Copies(), "按 a 不入队")
 }
 
 func TestEscWithoutModalDoesNotQuitAndFocusKept(t *testing.T) {
@@ -616,10 +631,8 @@ func TestRunLockedFocusDuringExecution(t *testing.T) {
 	m.focus = panelRun
 	before := len(m.queue.Copies())
 	press(&m, "a")
-	require.Equal(t, modalTask, m.modal.kind, "执行中仍可打开创建弹窗")
-	assert.Equal(t, before, len(m.queue.Copies()), "打开弹窗还不入队")
-	press(&m, "esc")
-	assert.Nil(t, m.modal)
+	assert.Nil(t, m.modal, "执行中任务列表也不创建")
+	assert.Equal(t, before, len(m.queue.Copies()), "按 a 不入队")
 	m.enqueue(testPlanOut(t, "b.mkv"), command.Selection{Convert: true})
 	assert.Len(t, m.queue.Copies(), before+1, "执行中创建的主任务排在后面")
 	assert.Contains(t, m.statusMsg, "按 x 开始")
@@ -706,7 +719,7 @@ func TestQDoesNotQuitTaskOrPresetModal(t *testing.T) {
 	m := newModel()
 	m.width, m.height = 100, 30
 
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	cmd := pressCmd(&m, "q")
 	assert.Nil(t, cmd, "创建任务里按 q 不退出")
@@ -742,7 +755,7 @@ func TestQTypesIntoTextField(t *testing.T) {
 	m := newModel()
 	m.width, m.height = 100, 30
 	m.running = true
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	_, idx := fieldByKey(m.modal.fields, "input_path")
 	require.NotEqual(t, -1, idx)
@@ -996,7 +1009,7 @@ func TestEnqueueConfirmEscReturnsToTaskForm(t *testing.T) {
 	m := newModel()
 	m.width, m.height = 100, 30
 	testQueue(t, &m)
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	name, ok := findField(&m.modal.fields, "batch_name")
 	require.True(t, ok)
@@ -1552,7 +1565,7 @@ func TestRemoveSubtitleFieldsByFocus(t *testing.T) {
 		t.Helper()
 		isolatePresets(t)
 		m := newModel()
-		press(&m, "a")
+		showTaskForm(&m)
 		press(&m, "ctrl+n")
 		press(&m, "ctrl+n")
 		suffixes := []string{"a", "b", "c"}
@@ -1616,7 +1629,7 @@ func TestRemoveSubtitleFieldsByFocus(t *testing.T) {
 	t.Run("删除唯一组后跳过隐藏字体路径", func(t *testing.T) {
 		isolatePresets(t)
 		m := newModel()
-		press(&m, "a")
+		showTaskForm(&m)
 		m.modal.fields[1].checked = true // 展开字幕，保持字体操作未勾选
 		m.modal.focus = len(m.modal.fields) - 1
 		press(&m, "ctrl+d")

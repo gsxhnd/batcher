@@ -31,8 +31,9 @@ type wsFile struct {
 
 // wsStatus 是一个文件的任务状态汇总，按该文件全部子任务的最严重状态取。
 type wsStatus struct {
-	label     string // 执行中/等待/失败/…；空表示还没有任务
-	outExists bool   // 该文件相关任务的输出文件已经存在
+	status    task.Status // 最严重的子任务状态
+	known     bool        // 至少有一条子任务；零值状态和“还没有任务”要分开
+	outExists bool        // 该文件相关任务的输出文件已经存在
 }
 
 // wsScanMsg 是一次工作区扫描的结果。
@@ -44,7 +45,10 @@ type wsScanMsg struct {
 }
 
 // fsChangedMsg 是文件系统监听的“该重扫了”信号。独立于队列事件链。
-type fsChangedMsg struct{}
+// gen 是发出信号时的工作区代次，切换目录后旧信号直接丢掉，避免把监听挂到新通道上两次。
+type fsChangedMsg struct {
+	gen int
+}
 
 // workspaceFieldDefs 是指定工作区目录弹窗的字段。
 var workspaceFieldDefs = []fieldDef{
@@ -108,23 +112,14 @@ func wsFileKind(name string) string {
 	switch {
 	case ext == "":
 		return ""
-	case slicesContains(wsVideoExts, ext):
+	case slices.Contains(wsVideoExts, ext):
 		return "视频"
-	case slicesContains(wsSubtitleExts, ext):
+	case slices.Contains(wsSubtitleExts, ext):
 		return "字幕"
-	case slicesContains(media.FontExtensions, ext):
+	case slices.Contains(media.FontExtensions, ext):
 		return "字体"
 	}
 	return ""
-}
-
-func slicesContains(list []string, v string) bool {
-	for _, x := range list {
-		if x == v {
-			return true
-		}
-	}
-	return false
 }
 
 // applyWsScan 收下扫描结果；过期结果直接丢弃。
@@ -145,6 +140,7 @@ func (m *model) applyWsScan(msg wsScanMsg) tea.Cmd {
 	m.wsFiles = msg.files
 	m.wsErr = ""
 	m.wsCursor = clamp(m.wsCursor, 0, max(len(m.wsFiles)-1, 0))
+	m.pruneWsSelection()
 	m.wsSyncStatus()
 	return nil
 }
@@ -173,8 +169,9 @@ func (m *model) wsSyncStatus() {
 				continue
 			}
 			st := m.wsStatus[k]
-			if wsRank(it.Status) > wsRankLabel(st.label) {
-				st.label = itemStateText(it.Status)
+			if !st.known || wsRank(it.Status) > wsRank(st.status) {
+				st.status = it.Status
+				st.known = true
 			}
 			if !st.outExists && it.Output != "" {
 				if _, err := os.Stat(it.Output); err == nil {
@@ -186,14 +183,16 @@ func (m *model) wsSyncStatus() {
 	}
 }
 
-// batchSnapshots 是界面读任务状态用的批次列表：队列快照 + 库里的历史任务。
+// batchSnapshots 是界面读任务状态用的批次列表。
+// 与任务列表同一份合并规则：队列里的实时副本优先，库里同一条旧记录不再算第二次。
 func (m *model) batchSnapshots() []*task.Batch {
-	out := make([]*task.Batch, 0, len(m.liveBatches)+len(m.savedList))
+	live := make([]*task.Batch, 0, len(m.liveBatches))
 	for _, b := range m.liveBatches {
-		out = append(out, b)
+		if b != nil {
+			live = append(live, b)
+		}
 	}
-	out = append(out, m.savedList...)
-	return out
+	return m.rosterBatchesSnapshot(live)
 }
 
 // wsRank 是任务状态的严重程度，越大越优先显示。
@@ -213,21 +212,15 @@ func wsRank(s task.Status) int {
 	return 0
 }
 
-// wsRankLabel 把界面上的状态文字换算回严重程度。
-func wsRankLabel(label string) int {
-	switch label {
-	case "执行中":
-		return 5
-	case "等待":
-		return 4
-	case "失败":
-		return 3
-	case "已取消", "已中断":
-		return 2
-	case "已完成", "已跳过":
-		return 1
+// label 是文件面板用的状态词。还没有任务时为空，不把零值说成“等待”。
+func (st wsStatus) label() string {
+	if !st.known {
+		return ""
 	}
-	return 0
+	if st.status == task.StatusPaused {
+		return "已暂停"
+	}
+	return itemStateText(st.status)
 }
 
 // wsStatusOf 返回某条文件的状态；没有记录时为空状态。
@@ -246,25 +239,26 @@ func (m *model) openWorkspaceModal() tea.Cmd {
 	fields := make([]field, 0, 1)
 	for _, def := range workspaceFieldDefs {
 		nf := newField(def)
-		nf.input.SetValue(m.wsDir)
+		setWsInput(&nf, m.wsDir)
 		if nf.Value() == "" {
 			nf.input.Placeholder = "例如: /Users/me/movies（必须已存在）"
 		}
 		fields = append(fields, nf)
 	}
 	anim := m.showModal(&modal{kind: modalWorkspace, title: "指定工作区目录", fields: fields})
-	m.wsSuggestIdx = 0
+	m.wsSuggestIdx = -1
 	m.refreshWsSuggest()
 	return tea.Batch(focusField(m.modal.fields, 0), anim)
 }
 
 // updateWorkspaceModal 处理工作区目录弹窗的按键：
-// tab 补全目录，↑/↓ 在补全候选里选择，enter 保存，esc 取消。
+// ↑/↓ 选中候选并立即填进输入框，tab 补全/进入下一级，enter 保存，esc 取消。
 func (m *model) updateWorkspaceModal(key tea.KeyPressMsg, msg tea.Msg) tea.Cmd {
 	switch key.String() {
 	case "esc":
 		m.modal = nil
 		m.wsSuggest = nil
+		m.wsSuggestIdx = -1
 		return nil
 	case "enter", "ctrl+s":
 		return m.applyWorkspaceDir()
@@ -272,22 +266,29 @@ func (m *model) updateWorkspaceModal(key tea.KeyPressMsg, msg tea.Msg) tea.Cmd {
 		m.completeWsPath()
 		return nil
 	case "down":
-		if len(m.wsSuggest) > 0 {
-			m.wsSuggestIdx = (m.wsSuggestIdx + 1) % len(m.wsSuggest)
+		if n := len(m.wsSuggest); n > 0 {
+			if m.wsSuggestIdx < 0 {
+				m.wsSuggestIdx = 0
+			} else {
+				m.wsSuggestIdx = (m.wsSuggestIdx + 1) % n
+			}
+			m.applyWsSuggest()
 			return nil
 		}
 		return m.updateModalInput(msg)
 	case "up":
-		if len(m.wsSuggest) > 0 {
-			m.wsSuggestIdx = (m.wsSuggestIdx - 1 + len(m.wsSuggest)) % len(m.wsSuggest)
+		if n := len(m.wsSuggest); n > 0 {
+			if m.wsSuggestIdx < 0 {
+				m.wsSuggestIdx = n - 1
+			} else {
+				m.wsSuggestIdx = (m.wsSuggestIdx - 1 + n) % n
+			}
+			m.applyWsSuggest()
 			return nil
 		}
 		return m.updateModalInput(msg)
 	default:
-		cmd := m.updateModalInput(msg)
-		m.wsSuggestIdx = 0
-		m.refreshWsSuggest()
-		return cmd
+		return m.updateModalInput(msg)
 	}
 }
 
@@ -309,6 +310,11 @@ func (m *model) refreshWsSuggest() {
 		return
 	}
 	m.wsSuggest = wsPathSuggestions(f.Value())
+	if len(m.wsSuggest) == 0 {
+		m.wsSuggestIdx = -1
+		return
+	}
+	m.wsSuggestIdx = clamp(m.wsSuggestIdx, -1, len(m.wsSuggest)-1)
 }
 
 // wsPathSuggestions 列出与输入匹配的目录：输入所在目录必须已存在，
@@ -347,26 +353,51 @@ func wsPathSuggestions(input string) []string {
 	return out
 }
 
-// completeWsPath 用补全候选补全输入框：单个候选补全整个目录并带上分隔符，
-// 多个候选补全到公共前缀，然后按新内容接着列候选。
-func (m *model) completeWsPath() {
+// setWsInput 写入输入框并把光标放到末尾：SetValue 不动光标的话，
+// 补全之后接着打字会插到字符串中间，非常不跟手。
+func setWsInput(f *field, value string) {
+	f.input.SetValue(value)
+	f.input.CursorEnd()
+}
+
+// applyWsSuggest 把选中的候选立即填进输入框（兄弟列表不动），接着 ↑/↓ 继续挑。
+func (m *model) applyWsSuggest() {
+	if m.wsSuggestIdx < 0 || m.wsSuggestIdx >= len(m.wsSuggest) {
+		return
+	}
 	f, _ := fieldByKey(m.modal.fields, "workspace_dir")
 	if f == nil {
 		return
 	}
-	switch len(m.wsSuggest) {
-	case 0:
+	setWsInput(f, m.wsSuggest[m.wsSuggestIdx])
+}
+
+// completeWsPath 处理 tab：先补全到候选们的公共前缀；补不动了就接受选中项
+// （还没选就取第一个）并带上分隔符进入下一级目录。
+func (m *model) completeWsPath() {
+	f, _ := fieldByKey(m.modal.fields, "workspace_dir")
+	if f == nil || len(m.wsSuggest) == 0 {
 		return
-	case 1:
-		f.input.SetValue(m.wsSuggest[0] + string(filepath.Separator))
-	default:
+	}
+	input := strings.TrimSuffix(expandHome(strings.TrimSpace(f.Value())), string(filepath.Separator))
+	if len(m.wsSuggest) > 1 {
 		prefix := m.wsSuggest[0]
 		for _, s := range m.wsSuggest[1:] {
 			prefix = commonPrefix(prefix, s)
 		}
-		f.input.SetValue(prefix)
+		if len(prefix) > len(input) && strings.HasPrefix(prefix, input) {
+			setWsInput(f, prefix)
+			m.wsSuggestIdx = -1
+			m.refreshWsSuggest()
+			return
+		}
 	}
-	m.wsSuggestIdx = 0
+	sel := m.wsSuggestIdx
+	if sel < 0 || sel >= len(m.wsSuggest) {
+		sel = 0
+	}
+	setWsInput(f, m.wsSuggest[sel]+string(filepath.Separator))
+	m.wsSuggestIdx = -1
 	m.refreshWsSuggest()
 }
 
@@ -408,24 +439,38 @@ func (m model) workspaceModalView() string {
 		}
 	}
 	if len(m.wsSuggest) > 0 {
-		b.WriteString("  " + sectionTitleStyle.Render("目录补全") + "\n")
-		for i, s := range m.wsSuggest {
-			if i >= wsSuggestCount {
-				b.WriteString("  " + descStyle.Render(fmt.Sprintf("…另有 %d 个候选", len(m.wsSuggest)-wsSuggestCount)) + "\n")
-				break
-			}
-			text := truncateText(s, max(w-8, 8))
+		total := len(m.wsSuggest)
+		tag := fmt.Sprintf("共 %d 个", total)
+		if m.wsSuggestIdx >= 0 {
+			tag = fmt.Sprintf("%d/%d", m.wsSuggestIdx+1, total)
+		}
+		dirHint := truncateText(filepath.Dir(m.wsSuggest[0]), max(w-18, 8))
+		b.WriteString("  " + sectionTitleStyle.Render("目录补全") + " " +
+			descStyle.Render(tag+" · "+dirHint) + "\n")
+		start := 0
+		if total > wsSuggestCount {
+			start = clamp(m.wsSuggestIdx-wsSuggestCount+2, 0, total-wsSuggestCount)
+		}
+		if start > 0 {
+			b.WriteString("  " + descStyle.Render("  …") + "\n")
+		}
+		end := min(start+wsSuggestCount, total)
+		for i := start; i < end; i++ {
+			name := filepath.Base(m.wsSuggest[i]) + "/"
 			if i == m.wsSuggestIdx {
-				b.WriteString("  " + titleMarkStyle.Render("▌") + " " + normalStyle.Render(text) + "\n")
+				b.WriteString("  " + titleMarkStyle.Render("▌") + " " + normalStyle.Render(name) + "\n")
 				continue
 			}
-			b.WriteString("  " + descStyle.Render("· "+text) + "\n")
+			b.WriteString("  " + descStyle.Render("  "+name) + "\n")
+		}
+		if end < total {
+			b.WriteString("  " + descStyle.Render("  …") + "\n")
 		}
 	}
 	if md.err != "" {
 		b.WriteString("  " + errorStyle.Render("× "+md.err) + "\n")
 	}
-	b.WriteString("  " + descStyle.Render("enter 保存 · tab 补全 · ↑/↓ 选择候选 · esc 取消") + "\n")
+	b.WriteString("  " + descStyle.Render("↑/↓ 选中填入 · tab 补全/进入 · enter 保存 · esc 取消") + "\n")
 	return m.drawModalBox(w, md.title, b.String(), -1)
 }
 
@@ -445,6 +490,9 @@ func (m *model) applyWorkspaceDir() tea.Cmd {
 	info, err := os.Stat(dir)
 	if err != nil || !info.IsDir() {
 		md.err = "目录不存在或不是目录: " + dir
+		if len(m.wsSuggest) > 0 {
+			md.err += "（tab 或 ↑/↓ 从候选里选一个）"
+		}
 		return nil
 	}
 	if abs, err := filepath.Abs(dir); err == nil {
@@ -463,13 +511,18 @@ func (m *model) applyWorkspaceDir() tea.Cmd {
 	return cmd
 }
 
-// setWorkspace 切换工作区目录：重建文件监听并重扫。旧监听随 ctx 取消退出。
+// setWorkspace 切换工作区目录：换掉文件监听，并踢一脚让 fsChangedMsg 分支重扫、接上新通道。
+// 监听本身不在这里挂。旧监听随 Close 退出，它迟到的信号带的是旧代次，会被丢掉。
 func (m *model) setWorkspace(dir string) tea.Cmd {
 	m.wsDir = dir
 	m.wsCursor = 0
 	m.wsFiles = nil
 	m.wsErr = ""
 	m.wsStatus = nil
+	m.wsSelected = nil
+	m.wsWatchGen++
+	gen := m.wsWatchGen
+	m.wsEvCh = nil
 	if m.wsWatch != nil {
 		_ = m.wsWatch.Close()
 		m.wsWatch = nil
@@ -479,23 +532,20 @@ func (m *model) setWorkspace(dir string) tea.Cmd {
 	}
 	// 排除默认输出目录：转码在里面的临时文件会造成事件风暴。
 	w, err := media.NewWatcher(dir, filepath.Join(dir, "result"))
-	ctx := m.ctx
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	var watchCmd tea.Cmd
 	if err != nil {
 		m.setStatus("× 文件监听启动失败，改动需手动按 w 刷新: " + err.Error())
 	} else {
 		m.wsWatch = w
-		watchCmd = listenFS(ctx, w.Start(ctx))
 	}
-	return tea.Batch(m.scanWorkspace(), watchCmd)
+	return func() tea.Msg { return fsChangedMsg{gen: gen} }
 }
 
 // listenFS 把文件监听信号送进 Update 循环。
 // 不变量：只有 Init 与 fsChangedMsg 分支挂它，其他消息一律不得挂。
-func listenFS(ctx context.Context, ch <-chan struct{}) tea.Cmd {
+func listenFS(ctx context.Context, ch <-chan struct{}, gen int) tea.Cmd {
+	if ch == nil {
+		return nil
+	}
 	return func() tea.Msg {
 		select {
 		case <-ctx.Done():
@@ -504,7 +554,7 @@ func listenFS(ctx context.Context, ch <-chan struct{}) tea.Cmd {
 			if !ok {
 				return nil
 			}
-			return fsChangedMsg{}
+			return fsChangedMsg{gen: gen}
 		}
 	}
 }
@@ -519,7 +569,8 @@ func (m model) focusedWsFile() (wsFile, bool) {
 	return m.wsFiles[m.wsCursor], true
 }
 
-// workspaceKeys 处理文件面板的按键：移动光标、探测。
+// workspaceKeys 处理文件面板的按键：移动光标、勾选、探测。
+// 创建和提取在 handleKey 里，这里只处理文件面板自己的键。
 func (m *model) workspaceKeys(key string) tea.Cmd {
 	switch key {
 	case "up", "k":
@@ -534,6 +585,10 @@ func (m *model) workspaceKeys(key string) tea.Cmd {
 		m.wsCursor = 0
 	case "end":
 		m.wsCursor = max(len(m.wsFiles)-1, 0)
+	case " ", "space":
+		m.wsToggleSelect()
+	case "ctrl+a":
+		m.wsToggleSelectAll()
 	case "i":
 		if f, ok := m.focusedWsFile(); ok {
 			return m.openProbeModal(f.path)
@@ -543,10 +598,120 @@ func (m *model) workspaceKeys(key string) tea.Cmd {
 	return nil
 }
 
+// wsFileKey 是勾选表的键，和任务状态表用同一套路径身份。
+func wsFileKey(path string) (string, bool) {
+	k, err := media.PathKey(path)
+	if err != nil || k == "" {
+		return "", false
+	}
+	return k, true
+}
+
+// wsFileSelected 报告这个文件是否被勾上。
+func (m model) wsFileSelected(f wsFile) bool {
+	k, ok := wsFileKey(f.path)
+	return ok && m.wsSelected[k]
+}
+
+// wsToggleSelect 勾选或取消光标所在的文件。没勾任何文件时，创建用光标那一个（单选）。
+func (m *model) wsToggleSelect() {
+	f, ok := m.focusedWsFile()
+	if !ok {
+		return
+	}
+	k, ok := wsFileKey(f.path)
+	if !ok {
+		m.setStatus("× 这个文件的路径无法识别")
+		return
+	}
+	if m.wsSelected[k] {
+		delete(m.wsSelected, k)
+		return
+	}
+	if m.wsSelected == nil {
+		m.wsSelected = make(map[string]bool)
+	}
+	m.wsSelected[k] = true
+}
+
+// wsToggleSelectAll 全选；已经全选时再按一次清空，回到单选。
+func (m *model) wsToggleSelectAll() {
+	if len(m.wsFiles) == 0 {
+		return
+	}
+	if m.wsAllSelected() {
+		m.wsSelected = nil
+		return
+	}
+	m.wsSelected = make(map[string]bool, len(m.wsFiles))
+	for _, f := range m.wsFiles {
+		if k, ok := wsFileKey(f.path); ok {
+			m.wsSelected[k] = true
+		}
+	}
+}
+
+// wsAllSelected 表示当前列出的文件都已勾上。
+func (m model) wsAllSelected() bool {
+	if len(m.wsFiles) == 0 || len(m.wsSelected) < len(m.wsFiles) {
+		return false
+	}
+	for _, f := range m.wsFiles {
+		if !m.wsFileSelected(f) {
+			return false
+		}
+	}
+	return true
+}
+
+// pruneWsSelection 丢掉扫描之后已经不在列表里的勾选。
+func (m *model) pruneWsSelection() {
+	if len(m.wsSelected) == 0 {
+		return
+	}
+	keep := make(map[string]bool, len(m.wsSelected))
+	for _, f := range m.wsFiles {
+		if k, ok := wsFileKey(f.path); ok && m.wsSelected[k] {
+			keep[k] = true
+		}
+	}
+	m.wsSelected = keep
+}
+
+// wsVideosForTask 是这次创建要用的视频。
+// 一个都没勾时用光标所在文件（单选）；勾了就只用勾中的，并丢掉字幕和字体。
+// ok 为假表示光标处没有文件。
+func (m model) wsVideosForTask() (videos []wsFile, ok bool) {
+	var picked []wsFile
+	if len(m.wsSelected) == 0 {
+		f, exists := m.focusedWsFile()
+		if !exists {
+			return nil, false
+		}
+		picked = []wsFile{f}
+	} else {
+		for _, f := range m.wsFiles {
+			if m.wsFileSelected(f) {
+				picked = append(picked, f)
+			}
+		}
+	}
+	videos = make([]wsFile, 0, len(picked))
+	for _, f := range picked {
+		if f.kind == "视频" {
+			videos = append(videos, f)
+		}
+	}
+	return videos, true
+}
+
 // wsPaneTitle 是文件面板的标题，带上文件数量。
 func (m model) wsPaneTitle() string {
 	if m.wsDir == "" {
 		return "文件面板"
+	}
+	if n := len(m.wsSelected); n > 0 {
+		return fmt.Sprintf("文件（%d，已选 %d）", len(m.wsFiles), n)
 	}
 	return fmt.Sprintf("文件（%d）", len(m.wsFiles))
 }
@@ -591,15 +756,19 @@ func (m model) wsPaneLines(h int) []string {
 // wsRowLine 画文件面板的一行：状态点 + 类别 + 文件名 + 大小 + 输出已存在标记。
 func (m model) wsRowLine(f wsFile, focused bool) string {
 	st := m.wsStatusOf(f)
-	mark, markStyle := wsMark(st.label)
+	mark, markStyle := wsMark(st)
 	lead := "  "
 	if focused {
 		lead = titleMarkStyle.Render("▌") + " "
 	}
+	box := uncheckedStyle.Render("[ ]")
+	if m.wsFileSelected(f) {
+		box = checkedStyle.Render("[✔]")
+	}
 	boxW := m.wsBoxW()
 	sizeW := 9
-	nameW := max(boxW-sizeW-18, 8)
-	text := lead + markStyle.Render(mark) + " " +
+	nameW := max(boxW-sizeW-24, 8)
+	text := lead + box + " " + markStyle.Render(mark) + " " +
 		descStyle.Render(f.kind) + " " +
 		truncateText(f.name, nameW) +
 		lipgloss.NewStyle().Width(sizeW).Align(lipgloss.Right).Render(humanSize(f.size))
@@ -618,17 +787,20 @@ func (m model) wsBoxW() int {
 }
 
 // wsMark 是状态点：无任务一个点，失败一个叉，完成一个勾。
-func wsMark(label string) (string, lipgloss.Style) {
-	switch label {
-	case "执行中":
+func wsMark(st wsStatus) (string, lipgloss.Style) {
+	if !st.known {
+		return "·", descStyle
+	}
+	switch st.status {
+	case task.StatusRunning, task.StatusPaused:
 		return "◐", statusStyle
-	case "等待":
+	case task.StatusPending:
 		return "○", statusStyle
-	case "已完成", "已跳过":
+	case task.StatusDone, task.StatusSkipped:
 		return "✔", checkedStyle
-	case "失败":
+	case task.StatusFailed:
 		return "✘", errorStyle
-	case "已取消", "已中断":
+	case task.StatusCanceled, task.StatusInterrupted:
 		return "–", descStyle
 	}
 	return "·", descStyle
@@ -636,30 +808,66 @@ func wsMark(label string) (string, lipgloss.Style) {
 
 // ---------- 从文件面板创建任务 ----------
 
-// openTaskModalForFile 用光标所在文件预填新建任务表单：
-// 源路径就是这个文件本身（WalkFiles 支持单文件根），只会命中它。
-func (m *model) openTaskModalForFile() tea.Cmd {
+// openTaskFromWorkspace 用勾选的视频打开新建任务表单。
+// 一个都没勾时，光标所在的那一个视频就是单选。字幕和字体不会变成输入。
+func (m *model) openTaskFromWorkspace() tea.Cmd {
+	videos, ok := m.wsVideosForTask()
+	if !ok {
+		m.setStatus("× 光标处没有文件")
+		return nil
+	}
+	if len(videos) == 0 {
+		m.setStatus("× 请勾选视频。空格勾选，ctrl+a 全选；字幕和字体不能单独创建任务")
+		return nil
+	}
+	opt := command.DefaultOption()
+	opt.Inputs = make([]string, len(videos))
+	for i, f := range videos {
+		opt.Inputs[i] = f.path
+	}
+	opt.InputFormat = commonVideoExt(videos)
+	if len(videos) == 1 {
+		opt.InputPath = videos[0].path
+	} else if m.wsDir != "" {
+		opt.InputPath = m.wsDir
+	} else {
+		opt.InputPath = filepath.Dir(videos[0].path)
+	}
+	opt.OutputPath = defaultOutputDir(opt.InputPath)
+	return m.openTaskForm(opt, command.Selection{}, "", "")
+}
+
+// commonVideoExt 是这些视频共同的后缀；混在一起时用第一个，规划仍按每个文件自己的路径处理。
+func commonVideoExt(files []wsFile) string {
+	ext := ""
+	for _, f := range files {
+		e := strings.TrimPrefix(strings.ToLower(filepath.Ext(f.name)), ".")
+		if e == "" {
+			continue
+		}
+		if ext == "" {
+			ext = e
+			continue
+		}
+		if e != ext {
+			return strings.TrimPrefix(strings.ToLower(filepath.Ext(files[0].name)), ".")
+		}
+	}
+	if ext == "" {
+		return "mp4"
+	}
+	return ext
+}
+
+// openExtractModalForFile 用光标所在视频预填提取任务弹窗。提取一次只看一个文件。
+func (m *model) openExtractModalForFile() tea.Cmd {
 	f, ok := m.focusedWsFile()
 	if !ok {
 		m.setStatus("× 光标处没有文件")
 		return nil
 	}
-	opt := command.DefaultOption()
-	opt.InputPath = f.path
-	opt.InputFormat = strings.TrimPrefix(strings.ToLower(filepath.Ext(f.name)), ".")
-	opt.OutputPath = defaultOutputDir(filepath.Dir(f.path))
-	cmd := m.openTaskForm(opt, command.Selection{}, media.Stem(f.name), "")
-	if nf, _ := fieldByKey(m.modal.fields, "batch_name"); nf != nil {
-		nf.useDefault(media.Stem(f.name))
-	}
-	return cmd
-}
-
-// openExtractModalForFile 用光标所在文件预填提取任务弹窗。
-func (m *model) openExtractModalForFile() tea.Cmd {
-	f, ok := m.focusedWsFile()
-	if !ok {
-		m.setStatus("× 光标处没有文件")
+	if f.kind != "视频" {
+		m.setStatus("× 提取任务需要视频，把光标移到视频上")
 		return nil
 	}
 	return m.openExtractForm(f.path)

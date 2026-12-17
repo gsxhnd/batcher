@@ -140,8 +140,8 @@ func TestExecutionRequiresLatestPreview(t *testing.T) {
 	press(&m, "enter")
 	assert.Empty(t, m.queue.Copies(), "回车不入队")
 	press(&m, "a")
-	require.Equal(t, modalTask, m.modal.kind)
-	assert.Empty(t, m.queue.Copies(), "打开创建弹窗还不入队")
+	assert.Nil(t, m.modal, "任务列表里按 a 不创建")
+	assert.Empty(t, m.queue.Copies(), "按 a 不入队")
 	batch, err := m.queue.Enqueue(testPlanOut(t, "a.mkv"), command.Selection{Convert: true})
 	require.NoError(t, err)
 	require.Len(t, batch.Items, 1)
@@ -462,7 +462,7 @@ func TestProgressAndCoalescedLogRefresh(t *testing.T) {
 func TestOnlyOneDefaultSubtitle(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
-	press(&m, "a")
+	showTaskForm(&m)
 	require.Equal(t, modalTask, m.modal.kind)
 	m.modal.focus = 1
 	press(&m, "space")
@@ -796,11 +796,8 @@ func TestTaskPanelXDoesNotEnqueue(t *testing.T) {
 	assert.Nil(t, m.modal)
 
 	press(&m, "a")
-	require.Equal(t, modalTask, m.modal.kind)
-	assert.Empty(t, m.queue.Copies(), "打开创建弹窗还不入队")
-	press(&m, "esc")
-	assert.Nil(t, m.modal)
-	assert.Empty(t, m.queue.Copies(), "取消创建不入队")
+	assert.Nil(t, m.modal, "任务列表里按 a 不创建")
+	assert.Empty(t, m.queue.Copies(), "按 a 不入队")
 }
 
 func TestRunBodySplitsFixedAndOutput(t *testing.T) {

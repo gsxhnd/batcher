@@ -40,7 +40,7 @@ func TestAnimTickLifecycle(t *testing.T) {
 	require.NotNil(t, cmd, "暂停时仍重挂，恢复后无需重新初始化动画")
 
 	m.pausedBatch = ""
-	next, cmd = m.Update(animTickMsg{runID: 7})
+	next, _ = m.Update(animTickMsg{runID: 7})
 	m = next.(model)
 	assert.Equal(t, 2, m.frame, "恢复后接着转")
 
@@ -103,7 +103,7 @@ func TestUIAnimOnlyWhenNeeded(t *testing.T) {
 	assert.Nil(t, cmd, "没有动画要跑时不重挂")
 	assert.Equal(t, 1, m.uiFrame, "帧照常推进")
 
-	pressCmd(&m, "a")
+	_ = m.openTaskModal()
 	require.NotNil(t, m.modal)
 	assert.True(t, m.uiTicking, "打开弹窗时挂起扫光")
 	assert.Nil(t, m.startUIAnim(), "已经有一帧在路上时不重复挂")
@@ -152,7 +152,7 @@ func TestModalIntroKeepsBoxWidth(t *testing.T) {
 	m := newModel()
 	m.width, m.height = 100, 30
 	m.resizePanes()
-	pressCmd(&m, "a")
+	_ = m.openTaskModal()
 	require.NotNil(t, m.modal)
 
 	for age := 0; age <= modalIntroFrames; age++ {

@@ -22,8 +22,8 @@ import (
 	"github.com/gsxhnd/batcher/internal/task"
 )
 
-// panel 描述主界面里可以聚焦的面板。创建任务、预设管理等都在弹窗里，
-// 主界面只剩任务面板：左侧任务列表 + 右侧命令/日志。
+// panel 描述主界面里可以聚焦的面板。创建任务在工作区文件面板里完成，
+// 任务列表只查看和操作已有任务；预设管理等仍在弹窗里。
 type panel int
 
 const (
@@ -140,14 +140,16 @@ type model struct {
 	flash     int  // 批次完成后状态胶囊闪烁的剩余帧数
 
 	// 工作区：用户指定的一个既有文件夹，文件面板浏览、探测与预填创建都以它为基准。
-	wsDir     string
-	wsFiles   []wsFile
-	wsStatus  map[string]wsStatus // 路径键 → 任务状态汇总
-	wsCursor  int
-	wsScanSeq int            // 扫描序号：过期结果直接丢弃
-	wsErr     string         // 工作区面板的错误提示（目录不存在、扫描失败）
-	wsWatch   *media.Watcher // 文件监听；目录有增删改时合并成一次重扫信号
-	wsEvCh    <-chan struct{}
+	wsDir      string
+	wsFiles    []wsFile
+	wsStatus   map[string]wsStatus // 路径键 → 任务状态汇总
+	wsCursor   int
+	wsScanSeq  int             // 扫描序号：过期结果直接丢弃
+	wsErr      string          // 工作区面板的错误提示（目录不存在、扫描失败）
+	wsSelected map[string]bool // 路径键 → 已勾选。空表示单选：创建时用光标所在文件
+	wsWatch    *media.Watcher  // 文件监听；目录有增删改时合并成一次重扫信号
+	wsEvCh     <-chan struct{}
+	wsWatchGen int // 工作区代次。切换目录后，旧的 fsChangedMsg 不能再把监听挂上去
 	// 指定工作区目录弹窗里的路径补全候选（只提示目录）。
 	wsSuggest    []string
 	wsSuggestIdx int
@@ -273,7 +275,8 @@ func (m model) Init() tea.Cmd {
 		cmds = append(cmds, listenEvents(m.ctx, m.evCh))
 	}
 	if m.wsDir != "" {
-		cmds = append(cmds, func() tea.Msg { return fsChangedMsg{} })
+		gen := m.wsWatchGen
+		cmds = append(cmds, func() tea.Msg { return fsChangedMsg{gen: gen} })
 	}
 	switch len(cmds) {
 	case 0:
@@ -392,11 +395,31 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case fsChangedMsg:
 		// 文件监听链与队列事件链同构：只有 Init 与本分支挂 listenFS。
-		m.wsSyncStatus()
-		if m.wsEvCh == nil {
-			return m, m.scanWorkspace()
+		// 切换工作区时旧监听可能还交出一次信号，代次不对就丢掉，不能再挂一条。
+		if msg.gen != m.wsWatchGen {
+			return m, nil
 		}
-		return m, tea.Batch(m.scanWorkspace(), listenFS(m.ctx, m.wsEvCh))
+		m.wsSyncStatus()
+		if m.wsEvCh == nil && m.wsWatch != nil {
+			ctx := m.ctx
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			m.wsEvCh = m.wsWatch.Start(ctx)
+		}
+		scan := m.scanWorkspace()
+		var listen tea.Cmd
+		if m.wsEvCh != nil {
+			listen = listenFS(m.ctx, m.wsEvCh, m.wsWatchGen)
+		}
+		switch {
+		case scan != nil && listen != nil:
+			return m, tea.Batch(scan, listen)
+		case listen != nil:
+			return m, listen
+		default:
+			return m, scan
+		}
 
 	case tickMsg:
 		if m.eventing && msg.runID == m.runID {
@@ -521,14 +544,16 @@ func (m *model) handleKey(key tea.KeyPressMsg) tea.Cmd {
 	switch s {
 	case "a":
 		if m.focus == panelFiles {
-			return m.openTaskModalForFile()
+			return m.openTaskFromWorkspace()
 		}
-		return m.openTaskModal()
+		m.setStatus("任务列表只查看状态。按 w 到工作区，空格勾选，ctrl+a 全选，a 创建")
+		return nil
 	case "E":
 		if m.focus == panelFiles {
 			return m.openExtractModalForFile()
 		}
-		return m.openExtractModal()
+		m.setStatus("任务列表只查看状态。按 w 到工作区，把光标移到视频上按 E 提取")
+		return nil
 	case "w":
 		if m.focus == panelFiles {
 			m.setFocus(panelRun)

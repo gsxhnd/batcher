@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -79,7 +80,14 @@ func (m *model) openTaskForm(opt command.VideoBatchOption, sel command.Selection
 		applyTaskValues(fields, opt, sel, name)
 		subs = opt.Subtitles
 	}
-	md := &modal{kind: modalTask, title: title, fields: fields, editBatchID: editID}
+	md := &modal{
+		kind:        modalTask,
+		title:       title,
+		fields:      fields,
+		editBatchID: editID,
+		sourceFiles: slices.Clone(opt.Inputs),
+		sourceRoot:  strings.TrimSpace(opt.InputPath),
+	}
 	m.modal = md
 	if editID != "" {
 		for _, sub := range subs {
@@ -94,10 +102,14 @@ func (m *model) openTaskForm(opt command.VideoBatchOption, sel command.Selection
 }
 
 // defaultOutputDir 是未填写输出目录时的位置：源目录下的 result。
+// 源路径指向一个已存在的文件时，用它所在的目录，避免把 result 拼到文件名下面。
 func defaultOutputDir(input string) string {
 	input = strings.TrimSpace(input)
 	if input == "" {
 		input = "."
+	}
+	if info, err := os.Stat(input); err == nil && !info.IsDir() {
+		input = filepath.Dir(input)
 	}
 	return filepath.Join(input, "result")
 }
@@ -120,6 +132,9 @@ func (m *model) syncTaskDefaults() {
 			name = &md.fields[i]
 		}
 	}
+	if len(md.sourceFiles) > 0 && filepath.Clean(input) != filepath.Clean(md.sourceRoot) {
+		md.sourceFiles = nil
+	}
 	if output != nil && output.Value() == "" {
 		output.useDefault(defaultOutputDir(input))
 	}
@@ -134,11 +149,14 @@ func (m *model) syncTaskDefaults() {
 }
 
 // defaultBatchName 是未填写队列名称时显示的名称：源目录的文件夹名。
-// 源路径为空或指向根目录时返回空，让位给灰色的提示文字。
+// 源路径是一个已存在的文件时用去掉后缀的文件名。空路径或根目录返回空，让位给提示文字。
 func defaultBatchName(input string) string {
 	input = strings.TrimSpace(input)
 	if input == "" {
 		return ""
+	}
+	if info, err := os.Stat(input); err == nil && !info.IsDir() {
+		input = strings.TrimSuffix(input, filepath.Ext(input))
 	}
 	base := filepath.Base(input)
 	if base == "" || base == "." || base == string(filepath.Separator) {
@@ -327,6 +345,9 @@ func (m *model) collectTaskForm(md *modal) (command.Selection, command.VideoBatc
 		name = f.Value()
 	}
 	subs := readSubtitleGroups(md.fields, &sel, &opt)
+	if files := md.keptInputs(opt.InputPath); len(files) > 0 {
+		opt.Inputs = files
+	}
 	if !sel.Any() {
 		m.setStatus("× 请至少勾选一项操作")
 		return sel, opt, name, focusField(md.fields, 0), false
@@ -367,6 +388,17 @@ func (m *model) collectTaskForm(md *modal) (command.Selection, command.VideoBatc
 	}
 	opt.Subtitles = subs
 	return sel, opt, name, nil, true
+}
+
+// keptInputs 在源路径没被改掉时返回工作区勾选的文件。改过路径就返回 nil，改按目录扫描。
+func (md *modal) keptInputs(inputPath string) []string {
+	if md == nil || len(md.sourceFiles) == 0 {
+		return nil
+	}
+	if filepath.Clean(strings.TrimSpace(inputPath)) != filepath.Clean(md.sourceRoot) {
+		return nil
+	}
+	return slices.Clone(md.sourceFiles)
 }
 
 // applyTaskValues 把任务保存的参数回填到编辑表单：路径等需要默认值的字段同时保留
@@ -1176,11 +1208,24 @@ func (m model) taskModalHeader() []string {
 	if removeOn := taskOpChecked(md.fields, "remove_extracted"); removeOn && (audioOn || subExtractOn) {
 		summary += "；并在输出目录额外生成去掉该轨道的视频，原视频不动"
 	}
-	return []string{
+	lines := []string{
 		"  " + chip(convertOn, "转码") + " " + chip(subOn, "字幕") + " " + chip(fontOn, "字体") +
 			" " + chip(audioOn, "提取音频") + " " + chip(subExtractOn, "提取字幕") + "\n",
 		"  " + descStyle.Render(summary) + "\n",
 	}
+	if n := len(md.sourceFiles); n > 0 {
+		hint := fmt.Sprintf("只处理已选的 %d 个视频", n)
+		if n <= 3 {
+			names := make([]string, n)
+			for i, p := range md.sourceFiles {
+				names[i] = filepath.Base(p)
+			}
+			hint = "只处理 " + strings.Join(names, "、")
+		}
+		hint += "；改了源路径就改为按路径扫描"
+		lines = append(lines, "  "+descStyle.Render(hint)+"\n")
+	}
+	return lines
 }
 
 func (m model) taskModalLines(boxW int) []taskLine {

@@ -13,7 +13,7 @@ import (
 func TestTaskModalHasExtractFields(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
-	press(&m, "a")
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 
 	keys := map[string]bool{}
@@ -30,7 +30,7 @@ func TestExtractSectionHiddenUntilChecked(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 40
-	press(&m, "a")
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 
 	plain := taskModalText(&m)
@@ -57,7 +57,7 @@ func TestExtractSectionHiddenUntilChecked(t *testing.T) {
 func TestExtractFieldsUnreachableUntilChecked(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
-	press(&m, "a")
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 
 	for _, key := range []string{"extract_audio_format", "extract_sub_format", "remove_extracted"} {
@@ -78,7 +78,7 @@ func TestExtractFieldsUnreachableUntilChecked(t *testing.T) {
 func TestCollectExtractFormValues(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
-	press(&m, "a")
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 
 	set := func(key, v string) {
@@ -111,7 +111,7 @@ func TestCollectExtractFormValues(t *testing.T) {
 func TestUncheckedExtractOptionsAreCleared(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
-	press(&m, "a")
+	showTaskForm(&m)
 	require.NotNil(t, m.modal)
 
 	set := func(key, v string) {
