@@ -48,6 +48,28 @@ func expectNoSignal(t *testing.T, ch <-chan struct{}, d time.Duration, what stri
 	}
 }
 
+func TestWatchCloseUnblocks(t *testing.T) {
+	root := t.TempDir()
+	w, err := NewWatcher(root, "")
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch := w.Start(ctx)
+	require.NoError(t, w.Close())
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
+		case <-deadline:
+			t.Fatal("关闭监听后信号通道没有关上")
+		}
+	}
+}
+
 func TestWatchSignalsOnCreate(t *testing.T) {
 	setWatchDebounce(t, 20*time.Millisecond)
 	root := t.TempDir()

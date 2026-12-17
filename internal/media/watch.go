@@ -84,6 +84,8 @@ func (w *Watcher) Close() error {
 }
 
 func (w *Watcher) run(ctx context.Context) {
+	// 退出时关上信号通道，调用方的监听才能结束。否则切换工作区后旧的 listenFS 会一直堵着。
+	defer close(w.out)
 	timer := time.NewTimer(watchDebounce)
 	stopTimer(timer)
 	defer timer.Stop()
