@@ -30,6 +30,7 @@ type wsFile struct {
 	kind  string // 视频 / 字幕 / 字体
 	size  int64
 	mtime time.Time // 修改时间，自动探测缓存靠它识别文件变化
+	key   string    // 路径身份键（media.PathKey），扫描时算一次；渲染热路径不再逐行解析符号链接
 }
 
 // wsStatus 是一个文件的任务状态汇总，按该文件全部子任务的最严重状态取。
@@ -65,6 +66,7 @@ func (m *model) scanWorkspace() tea.Cmd {
 	if root == "" {
 		m.wsFiles = nil
 		m.wsStatus = nil
+		m.rebuildWsTree()
 		m.wsErr = ""
 		return nil
 	}
@@ -105,6 +107,8 @@ func scanWorkspaceFiles(ctx context.Context, root string) ([]wsFile, bool, error
 			f.size = st.Size()
 			f.mtime = st.ModTime()
 		}
+		// 路径身份键在扫描时算一次：渲染热路径逐行调 media.PathKey 会反复解析符号链接。
+		f.key, _ = media.PathKey(p)
 		files = append(files, f)
 	}
 	return files, false, nil
@@ -133,6 +137,7 @@ func (m *model) applyWsScan(msg wsScanMsg) tea.Cmd {
 		m.wsFiles = nil
 		m.wsStatus = nil
 		m.wsProbes = nil
+		m.rebuildWsTree()
 		m.wsErr = "工作区目录不存在，按 W 重新指定"
 		return nil
 	}
@@ -140,11 +145,13 @@ func (m *model) applyWsScan(msg wsScanMsg) tea.Cmd {
 		m.wsFiles = nil
 		m.wsStatus = nil
 		m.wsProbes = nil
+		m.rebuildWsTree()
 		m.wsErr = msg.err.Error()
 		return nil
 	}
 	m.wsFiles = msg.files
 	m.wsErr = ""
+	m.rebuildWsTree()
 	m.wsCursor = clamp(m.wsCursor, 0, max(len(m.wsTreeRows())-1, 0))
 	m.pruneWsSelection()
 	m.wsSyncStatus()
@@ -163,7 +170,7 @@ func (m *model) wsSyncStatus() {
 	}
 	keys := make(map[string]bool, len(m.wsFiles))
 	for _, f := range m.wsFiles {
-		if k, err := media.PathKey(f.path); err == nil {
+		if k, ok := wsFileKey(f); ok {
 			keys[k] = true
 		}
 	}
@@ -234,8 +241,8 @@ func (st wsStatus) label() string {
 
 // wsStatusOf 返回某条文件的状态；没有记录时为空状态。
 func (m model) wsStatusOf(f wsFile) wsStatus {
-	k, err := media.PathKey(f.path)
-	if err != nil {
+	k, ok := wsFileKey(f)
+	if !ok {
 		return wsStatus{}
 	}
 	return m.wsStatus[k]
@@ -522,6 +529,7 @@ func (m *model) setWorkspace(dir string) tea.Cmd {
 	m.wsDir = dir
 	m.wsCursor = 0
 	m.wsFiles = nil
+	m.rebuildWsTree()
 	m.wsErr = ""
 	m.wsStatus = nil
 	m.wsSelected = nil
@@ -647,11 +655,16 @@ func (m *model) wsToggleDir() {
 		m.wsOpen = make(map[string]bool)
 	}
 	m.wsOpen[r.key] = !m.wsOpen[r.key]
+	m.rebuildWsTree()
 }
 
 // wsFileKey 是勾选表的键，和任务状态表用同一套路径身份。
-func wsFileKey(path string) (string, bool) {
-	k, err := media.PathKey(path)
+// 扫描结果自带缓存键（f.key）；直接构造的条目退回现算。
+func wsFileKey(f wsFile) (string, bool) {
+	if f.key != "" {
+		return f.key, true
+	}
+	k, err := media.PathKey(f.path)
 	if err != nil || k == "" {
 		return "", false
 	}
@@ -660,7 +673,7 @@ func wsFileKey(path string) (string, bool) {
 
 // wsFileSelected 报告这个文件是否被勾上。
 func (m model) wsFileSelected(f wsFile) bool {
-	k, ok := wsFileKey(f.path)
+	k, ok := wsFileKey(f)
 	return ok && m.wsSelected[k]
 }
 
@@ -671,7 +684,7 @@ func (m *model) wsToggleSelect() {
 		m.setStatus("× 目录不参与勾选；按 enter 展开后勾选里面的文件")
 		return
 	}
-	k, ok := wsFileKey(f.path)
+	k, ok := wsFileKey(f)
 	if !ok {
 		m.setStatus("× 这个文件的路径无法识别")
 		return
@@ -697,7 +710,7 @@ func (m *model) wsToggleSelectAll() {
 	}
 	m.wsSelected = make(map[string]bool, len(m.wsFiles))
 	for _, f := range m.wsFiles {
-		if k, ok := wsFileKey(f.path); ok {
+		if k, ok := wsFileKey(f); ok {
 			m.wsSelected[k] = true
 		}
 	}
@@ -723,7 +736,7 @@ func (m *model) pruneWsSelection() {
 	}
 	keep := make(map[string]bool, len(m.wsSelected))
 	for _, f := range m.wsFiles {
-		if k, ok := wsFileKey(f.path); ok && m.wsSelected[k] {
+		if k, ok := wsFileKey(f); ok && m.wsSelected[k] {
 			keep[k] = true
 		}
 	}
@@ -831,7 +844,11 @@ type wsTreeNode struct {
 // wsTreeRows 把扁平的文件列表还原成目录树，再按展开状态拍平成带连接线的行。
 // 目录默认折叠，只显示目录行；展开后递归显示其下全部文件。
 // 保持扫描顺序（DFS 字典序），光标（行下标）沿树一条条走。
-func (m model) wsTreeRows() []wsTreeRow {
+// 结果按 (wsFiles, wsOpen) 缓存：按键与渲染每帧都要读它，反复重建目录树是纯浪费。
+func (m *model) wsTreeRows() []wsTreeRow {
+	if m.wsTree != nil {
+		return m.wsTree
+	}
 	root := &wsTreeNode{}
 	for i := range m.wsFiles {
 		f := &m.wsFiles[i]
@@ -850,7 +867,15 @@ func (m model) wsTreeRows() []wsTreeRow {
 	}
 	rows := make([]wsTreeRow, 0, len(m.wsFiles))
 	flattenWsRows(root, "", m.wsOpen, &rows)
+	m.wsTree = rows
 	return rows
+}
+
+// rebuildWsTree 在 wsFiles 或 wsOpen 变化后重建目录树缓存。
+// 渲染走值接收者拿的是拷贝，写不回缓存，所以要在 Update 的指针路径上预热。
+func (m *model) rebuildWsTree() {
+	m.wsTree = nil
+	m.wsTreeRows()
 }
 
 // childDir 找到或建出这个目录下的子目录节点，保持遇到的先后顺序。

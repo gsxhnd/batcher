@@ -104,6 +104,7 @@ type model struct {
 	// 工作区：用户指定的一个既有文件夹，文件面板浏览、探测与预填创建都以它为基准。
 	wsDir      string
 	wsFiles    []wsFile
+	wsTree     []wsTreeRow         // 目录树行缓存，wsFiles/wsOpen 变化时由 rebuildWsTree 重建
 	wsStatus   map[string]wsStatus // 路径键 → 任务状态汇总
 	wsCursor   int
 	wsScanSeq  seqGen          // 扫描序号：过期结果直接丢弃
@@ -326,7 +327,10 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// 无条件重挂监听：队列事件流不依赖执行状态（此前空闲或批次收尾时监听断链，
 		// 导致入队后界面永远看不到执行）。不变式：只有 Init 与本分支挂 listenEvents，
 		// 其他消息一律不得挂，保证任意时刻至多一个监听器在消费队列事件。
-		m.wsSyncStatus()
+		// ffmpeg 日志/进度是高频事件，不改任务状态，不值得为它们重算工作区状态。
+		if msg.evt.Type != task.QueueFFmpeg {
+			m.wsSyncStatus()
+		}
 		if m.evCh == nil {
 			return m, m.handleQueueEvent(msg.evt)
 		}
