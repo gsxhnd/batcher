@@ -81,6 +81,15 @@ var (
 	// 顶栏队列概览。
 	overviewStyle    lipgloss.Style
 	overviewNumStyle lipgloss.Style
+
+	// 媒体信息面板：概览的键值对齐列、流标题与按类型着色的流名。
+	infoKeyStyle    lipgloss.Style
+	infoValStyle    lipgloss.Style
+	infoIdxStyle    lipgloss.Style
+	infoVideoStyle  lipgloss.Style
+	infoAudioStyle  lipgloss.Style
+	infoSubStyle    lipgloss.Style
+	infoAttachStyle lipgloss.Style
 )
 
 // buildStyles 按当前配色重建全部样式。包初始化时由 applyTheme 调用一次。
@@ -174,6 +183,15 @@ func buildStyles() {
 	// 顶栏队列概览：底色跟顶栏齐，否则会在标题栏里露出一段默认底色。
 	overviewStyle = lipgloss.NewStyle().Foreground(col(cTextDim)).Background(col(cHeaderBg))
 	overviewNumStyle = lipgloss.NewStyle().Foreground(col(cText)).Bold(true).Background(col(cHeaderBg))
+
+	// 媒体信息面板：概览按固定宽度对齐键值，流名按类型着色一眼分清。
+	infoKeyStyle = lipgloss.NewStyle().Foreground(col(cLabel)).Width(6)
+	infoValStyle = lipgloss.NewStyle().Foreground(col(cText))
+	infoIdxStyle = lipgloss.NewStyle().Foreground(col(cTextDim))
+	infoVideoStyle = lipgloss.NewStyle().Foreground(col(cAccentHi)).Bold(true)
+	infoAudioStyle = lipgloss.NewStyle().Foreground(col(cInfo)).Bold(true)
+	infoSubStyle = lipgloss.NewStyle().Foreground(col(cWarn)).Bold(true)
+	infoAttachStyle = lipgloss.NewStyle().Foreground(col(cOk)).Bold(true)
 }
 
 func init() { applyTheme(themeOcean, true) }
