@@ -1050,22 +1050,111 @@ func (m *model) openExtractModalForFile() tea.Cmd {
 	return m.openExtractForm(files)
 }
 
+// wsInfoMaxFiles 是右栏一次最多展开几个文件的探测数据，超出的只报个数。
+const wsInfoMaxFiles = 3
+
+// wsFileInfo 是右栏「文件信息」的内容：勾选的文件逐个展开 probe 数据，
+// 一个都没勾时显示光标所在的那一个。光标停在目录行上且没勾选时给提示。
+func (m model) wsFileInfo() string {
+	targets := m.wsInfoTargets()
+	if len(targets) == 0 {
+		var b strings.Builder
+		b.WriteString("  " + descStyle.Render("把光标移到工作区文件上") + "\n")
+		b.WriteString("  " + descStyle.Render("这里显示它的 ffprobe 探测数据") + "\n")
+		return b.String()
+	}
+	var b strings.Builder
+	for i, f := range targets {
+		if i > 0 {
+			b.WriteString("  " + dividerStyle.Render(strings.Repeat("─", 24)) + "\n")
+		}
+		b.WriteString(m.wsFileInfoBlock(f))
+	}
+	if selected := m.wsSelectedCount(); selected > len(targets) {
+		b.WriteString("  " + descStyle.Render(fmt.Sprintf("…另有 %d 个勾选文件未展开", selected-len(targets))) + "\n")
+	}
+	return b.String()
+}
+
+// wsSelectedCount 是勾选文件的总数。
+func (m model) wsSelectedCount() int {
+	n := 0
+	for _, f := range m.wsFiles {
+		if m.wsFileSelected(f) {
+			n++
+		}
+	}
+	return n
+}
+
+// wsInfoTargets 是右栏要展开的文件：勾选的清单优先，其次光标所在的文件。
+func (m model) wsInfoTargets() []wsFile {
+	var out []wsFile
+	for _, f := range m.wsFiles {
+		if m.wsFileSelected(f) {
+			out = append(out, f)
+		}
+		if len(out) >= wsInfoMaxFiles {
+			return out
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if f, ok := m.focusedWsFile(); ok {
+		return []wsFile{f}
+	}
+	return nil
+}
+
+// wsFileInfoBlock 是一个文件的探测数据块：文件名、基本属性与逐条流。
+func (m model) wsFileInfoBlock(f wsFile) string {
+	var b strings.Builder
+	b.WriteString("  " + titleMarkStyle.Render("◈") + " " + normalStyle.Render(f.name) + "\n")
+	meta := f.kind + " · " + humanSize(f.size)
+	if !f.mtime.IsZero() {
+		meta += " · " + f.mtime.Format("2006-01-02 15:04")
+	}
+	b.WriteString("  " + descStyle.Render(meta) + "\n")
+	if f.kind == "字体" {
+		b.WriteString("  " + descStyle.Render("字体文件不做 ffprobe 探测") + "\n")
+		return b.String()
+	}
+	e, cached := m.wsProbes[f.path]
+	if !cached || e.size != f.size || !e.mtime.Equal(f.mtime) {
+		b.WriteString("  " + descStyle.Render("正在自动探测，稍候会填上") + "\n")
+		b.WriteString("  " + helpKeyStyle.Render("i") + " " + helpDescStyle.Render("立即打开媒体信息") + "\n")
+		return b.String()
+	}
+	if e.info == nil {
+		b.WriteString("  " + errorStyle.Render("× ffprobe 读不出媒体信息") + "\n")
+		return b.String()
+	}
+	for _, ln := range mediaInfoLines(*e.info) {
+		b.WriteString(ln + "\n")
+	}
+	return b.String()
+}
+
 // ---------- 自动探测 ----------
 
-// wsProbeEntry 是一条文件的自动探测摘要缓存；记下 size/mtime，文件变了才重新探测。
+// wsProbeEntry 是一条文件的自动探测缓存；记下 size/mtime，文件变了才重新探测。
+// info 是完整探测结果，供右栏文件信息面板展示；读不出媒体信息时为 nil。
 type wsProbeEntry struct {
 	summary string
+	info    *ffmpeg.MediaInfo
 	size    int64
 	mtime   time.Time
 }
 
-// wsProbeResult 是一个文件的探测结果。探测失败也记（summary 为空），
+// wsProbeResult 是一个文件的探测结果。探测失败也记（info/summary 为空），
 // 否则坏文件会在每次扫描后被反复重探。
 type wsProbeResult struct {
 	key     string
 	size    int64
 	mtime   time.Time
 	summary string
+	info    *ffmpeg.MediaInfo
 }
 
 // wsProbeMsg 是后台自动探测送回来的一批摘要。
@@ -1095,12 +1184,12 @@ func (m *model) pruneWsProbes() {
 	m.wsProbes = keep
 }
 
-// probeWsBatch 探测一批还没有有效摘要的视频文件，结果回来由 wsProbeMsg 续链。
-// 全部就绪或没有视频时返回 nil，探测链自然结束。
+// probeWsBatch 探测一批还没有有效摘要的视频/字幕文件，结果回来由 wsProbeMsg 续链。
+// 字体不做 ffprobe 探测。全部就绪或没有可探测文件时返回 nil，探测链自然结束。
 func (m *model) probeWsBatch(seq int) tea.Cmd {
 	var targets []wsFile
 	for _, f := range m.wsFiles {
-		if f.kind != "视频" {
+		if f.kind == "字体" {
 			continue
 		}
 		if e, ok := m.wsProbes[f.path]; ok && e.size == f.size && e.mtime.Equal(f.mtime) {
@@ -1124,23 +1213,25 @@ func (m *model) probeWsBatch(seq int) tea.Cmd {
 			if ctx.Err() != nil {
 				break
 			}
+			info, summary := wsProbeFile(ctx, f.path)
 			results = append(results, wsProbeResult{
 				key:     f.path,
 				size:    f.size,
 				mtime:   f.mtime,
-				summary: wsProbeSummary(ctx, f.path),
+				summary: summary,
+				info:    info,
 			})
 		}
 		return wsProbeMsg{seq: seq, results: results}
 	}
 }
 
-// wsProbeSummary 探测一个视频并拼出行内摘要（分辨率 · 时长）。
-// 探测失败或读不出信息时返回空，行内不显示任何东西。
-func wsProbeSummary(ctx context.Context, path string) string {
+// wsProbeFile 探测一个文件，返回完整探测结果与行内摘要（分辨率 · 时长）。
+// 探测失败或读不出信息时两者都为空，行内不显示任何东西。
+func wsProbeFile(ctx context.Context, path string) (*ffmpeg.MediaInfo, string) {
 	info, err := wsProbeFn(ctx, path)
 	if err != nil {
-		return ""
+		return nil, ""
 	}
 	var parts []string
 	for _, s := range info.Streams {
@@ -1152,5 +1243,5 @@ func wsProbeSummary(ctx context.Context, path string) string {
 	if info.Duration > 0 {
 		parts = append(parts, formatClock(info.Duration, false))
 	}
-	return strings.Join(parts, " · ")
+	return &info, strings.Join(parts, " · ")
 }

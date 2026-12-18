@@ -117,7 +117,7 @@ type model struct {
 	// 指定工作区目录弹窗里的路径补全候选（只提示目录）。
 	wsSuggest    []string
 	wsSuggestIdx int
-	// 自动探测：视频文件的行内摘要缓存（分辨率 · 时长），按 size/mtime 识别变化。
+	// 自动探测：视频/字幕文件的探测缓存（行内摘要 + 完整媒体信息），按 size/mtime 识别变化。
 	wsProbes   map[string]wsProbeEntry
 	wsProbeSeq seqGen
 
@@ -348,7 +348,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.wsProbes = make(map[string]wsProbeEntry, len(msg.results))
 		}
 		for _, r := range msg.results {
-			m.wsProbes[r.key] = wsProbeEntry{summary: r.summary, size: r.size, mtime: r.mtime}
+			m.wsProbes[r.key] = wsProbeEntry{summary: r.summary, info: r.info, size: r.size, mtime: r.mtime}
 		}
 		return m, m.probeWsBatch(msg.seq)
 

@@ -136,9 +136,19 @@ func (m model) wideLayout() string {
 	bodyH := m.bodyH() - 2
 	title, body := m.leftPane(bodyH)
 	left := drawBox(m.leftW, title, true, true, body, bodyH)
-	right := drawBox(m.rightW, "任务详情", true, true, m.taskDetail(), bodyH)
+	rTitle, rBody := m.rightPane()
+	right := drawBox(m.rightW, rTitle, true, true, rBody, bodyH)
 	gutter := gutterColumn(max(lipgloss.Height(left), lipgloss.Height(right)))
 	return lipgloss.JoinHorizontal(lipgloss.Top, left, gutter, right)
+}
+
+// rightPane 是右栏标题与主体：文件面板聚焦时显示光标所在文件的探测数据，
+// 其余情况显示任务详情。
+func (m model) rightPane() (title, body string) {
+	if m.focus == panelFiles {
+		return "文件信息", m.wsFileInfo()
+	}
+	return "任务详情", m.taskDetail()
 }
 
 // leftPane 是左栏内容：默认任务列表，w 切到工作区文件面板。
@@ -167,7 +177,8 @@ func (m model) narrowLayout() string {
 	title, body := m.taskListTitle(), m.taskDetail()
 	if h := m.narrowFilePaneH(); h > 0 {
 		if m.focus == panelFiles {
-			title, body = m.wsPaneTitle(), m.workspacePane(h)+"\n"+m.taskDetail()
+			_, detail := m.rightPane()
+			title, body = m.wsPaneTitle(), m.workspacePane(h)+"\n"+detail
 		} else {
 			body = m.filePane(h) + "\n" + body
 		}

@@ -701,7 +701,8 @@ func TestWorkspaceAutoProbeSummary(t *testing.T) {
 	assert.Contains(t, m.workspacePane(20), "01:23", "视频行内显示时长")
 	assert.Equal(t, 1, calls[filepath.Join(dir, "a.mkv")])
 	assert.Equal(t, 1, calls[filepath.Join(dir, "bad.mp4")], "坏文件只探一次，不反复重试")
-	assert.NotContains(t, calls, filepath.Join(dir, "b.chi.ass"), "字幕不探测")
+	assert.Equal(t, 1, calls[filepath.Join(dir, "b.chi.ass")], "字幕也探测，右栏文件信息要用")
+	assert.NotContains(t, calls, filepath.Join(dir, "c.ttf"), "字体不探测")
 
 	// 文件没变：重新扫描不再起探测。
 	next, probe = m.Update(m.scanWorkspace()().(wsScanMsg))
@@ -717,6 +718,108 @@ func TestWorkspaceAutoProbeSummary(t *testing.T) {
 	next, probe = m.Update(probe().(tea.Msg))
 	m = next.(model)
 	assert.Equal(t, 2, calls[filepath.Join(dir, "a.mkv")])
+}
+
+// TestWorkspaceInfoPaneShowsProbeData 文件面板聚焦时右栏显示光标文件的探测数据：
+// 探测好的文件直接给流清单，没探测的给提示，字体不探测。
+func TestWorkspaceInfoPaneShowsProbeData(t *testing.T) {
+	isolatePresets(t)
+	defer func(old func(context.Context, string) (ffmpeg.MediaInfo, error)) { wsProbeFn = old }(wsProbeFn)
+	wsProbeFn = func(_ context.Context, path string) (ffmpeg.MediaInfo, error) {
+		return ffmpeg.MediaInfo{
+			Format:   "matroska",
+			Duration: 83 * time.Second,
+			Streams: []ffmpeg.StreamInfo{
+				{Index: 0, Kind: ffmpeg.StreamVideo, Codec: "h264", Width: 1920, Height: 1080},
+				{Index: 1, Kind: ffmpeg.StreamAudio, Codec: "aac", Channels: 2, Language: "chi"},
+			},
+		}, nil
+	}
+	m := newModel()
+	m.width, m.height = 100, 30
+	m.resizePanes()
+	dir := wsFixture(t)
+	m.setWorkspace(dir)
+	press(&m, "w")
+	next, probe := m.Update(m.scanWorkspace()().(wsScanMsg))
+	m = next.(model)
+	for i := 0; probe != nil && i < 10; i++ {
+		next, probe = m.Update(probe().(tea.Msg))
+		m = next.(model)
+	}
+
+	// 光标在 a.mkv 上：右栏给出完整流清单。
+	_, body := m.rightPane()
+	assert.Contains(t, body, "a.mkv")
+	assert.Contains(t, body, "流清单")
+	assert.Contains(t, body, "h264")
+	assert.Contains(t, body, "1920x1080")
+
+	// 光标移到字体上：右栏说明字体不探测。
+	for i, f := range m.wsFiles {
+		if f.name == "c.ttf" {
+			m.wsCursor = i
+		}
+	}
+	_, body = m.rightPane()
+	assert.Contains(t, body, "c.ttf")
+	assert.Contains(t, body, "字体文件不做 ffprobe 探测")
+
+	// 光标停在目录行上、又没勾选时，右栏给出提示而不是残留旧内容。
+	m.wsCursor = 0
+	for m.wsCursor < len(m.wsTreeRows()) && !m.wsTreeRows()[m.wsCursor].dir {
+		m.wsCursor++
+	}
+	_, body = m.rightPane()
+	assert.Contains(t, body, "把光标移到工作区文件上")
+
+	// 勾选多个文件时，右栏逐个展开它们的探测数据。
+	m.wsSelected = map[string]bool{}
+	for _, f := range m.wsFiles {
+		if f.name == "a.mkv" || f.name == "b.chi.ass" {
+			k, _ := wsFileKey(f)
+			m.wsSelected[k] = true
+		}
+	}
+	_, body = m.rightPane()
+	assert.Contains(t, body, "a.mkv")
+	assert.Contains(t, body, "b.chi.ass")
+	assert.GreaterOrEqual(t, strings.Count(body, "流清单"), 2, "每个勾选文件各一份流清单")
+}
+
+// TestWorkspaceInfoPaneAfterProbe 文件信息面板在探测完成后自动填上，
+// 不需要用户再按一次什么键。
+func TestWorkspaceInfoPaneAfterProbe(t *testing.T) {
+	isolatePresets(t)
+	defer func(old func(context.Context, string) (ffmpeg.MediaInfo, error)) { wsProbeFn = old }(wsProbeFn)
+	wsProbeFn = func(_ context.Context, path string) (ffmpeg.MediaInfo, error) {
+		return ffmpeg.MediaInfo{
+			Format:   "matroska",
+			Duration: 83 * time.Second,
+			Streams:  []ffmpeg.StreamInfo{{Index: 0, Kind: ffmpeg.StreamVideo, Codec: "h264", Width: 1920, Height: 1080}},
+		}, nil
+	}
+	m := newModel()
+	m.width, m.height = 100, 30
+	m.resizePanes()
+	m.focus = panelFiles
+	dir := wsFixture(t)
+	m.setWorkspace(dir)
+
+	// 扫描结果刚回来、探测链还没跑完：右栏先提示稍候。
+	next, probe := m.Update(m.scanWorkspace()().(wsScanMsg))
+	m = next.(model)
+	_, body := m.rightPane()
+	assert.Contains(t, body, "稍候")
+
+	// 跑完探测链后右栏直接填上流清单。
+	for i := 0; probe != nil && i < 10; i++ {
+		next, probe = m.Update(probe().(tea.Msg))
+		m = next.(model)
+	}
+	_, body = m.rightPane()
+	assert.Contains(t, body, "流清单")
+	assert.NotContains(t, body, "稍候")
 }
 
 // TestWorkspaceTreeDisplay 文件面板按目录树显示递归的全部文件：
