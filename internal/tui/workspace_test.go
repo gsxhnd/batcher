@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -887,6 +888,45 @@ func TestWorkspaceTreeDisplay(t *testing.T) {
 	f, ok := m.focusedWsFile()
 	require.True(t, ok)
 	assert.Equal(t, "a.mkv", f.name)
+}
+
+// TestWorkspaceDeepNestFitsInBox 深层嵌套的目录树不能把行撑出盒子：
+// 每个逻辑行只占一行（不折行），树线过深时从左侧省略，文件名与大小列都保住。
+func TestWorkspaceDeepNestFitsInBox(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 100, 30
+	m.resizePanes()
+	dir := t.TempDir()
+	p := dir
+	for i := 0; i < 8; i++ {
+		p = filepath.Join(p, fmt.Sprintf("level-%d-directory", i))
+		require.NoError(t, os.MkdirAll(p, 0o755))
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(p, "deep-video-file.mkv"), []byte("x"), 0o644))
+	m.setWorkspace(dir)
+	applyScan(t, &m)
+	press(&m, "w")
+	m.wsOpen = map[string]bool{}
+	for i := 0; i < 8; i++ {
+		q := dir
+		for j := 0; j <= i; j++ {
+			q = filepath.Join(q, fmt.Sprintf("level-%d-directory", j))
+		}
+		m.wsOpen[q] = true
+	}
+	m.rebuildWsTree()
+
+	inner := m.wsBoxW()
+	for i, ln := range m.wsPaneLines(20) {
+		assert.NotContains(t, ln, "\n", "第 %d 行折行了：一个逻辑行只能占一行", i)
+		assert.LessOrEqual(t, lipgloss.Width(ln), inner, "第 %d 行超宽", i)
+	}
+	// 深层文件行仍要看得见文件名与大小。
+	pane := m.workspacePane(20)
+	assert.Contains(t, pane, "deep-vi", "文件名保住")
+	assert.Contains(t, pane, "1 B", "大小列保住")
+	assert.Contains(t, pane, "…", "树线过深时从左侧省略")
 }
 
 func indexLine(lines []string, want string) int {

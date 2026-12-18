@@ -914,6 +914,7 @@ func flattenWsRows(node *wsTreeNode, prefix string, open map[string]bool, rows *
 }
 
 // wsDirRowLine 画目录行：展开/折叠标记 + 目录名；光标行加高亮标记。
+// 目录名单行截断（labelStyle 的 Width 会折行，这里不能用），树线太深时从左侧省略。
 func (m model) wsDirRowLine(r wsTreeRow, focused bool) string {
 	lead := "  "
 	if focused {
@@ -923,7 +924,23 @@ func (m model) wsDirRowLine(r wsTreeRow, focused bool) string {
 	if m.wsOpen[r.key] {
 		mark = "▾"
 	}
-	return lead + gutterStyle.Render(r.prefix) + descStyle.Render(mark+" ") + labelStyle.Render(r.name)
+	prefix := fitTreePrefix(r.prefix, max(m.wsBoxW()-10, 4))
+	name := truncateText(r.name, max(m.wsBoxW()-lipgloss.Width(prefix)-4, 4))
+	return lead + treeStyle.Render(prefix) + descStyle.Render(mark+" ") + labelTrimStyle.Render(name)
+}
+
+// fitTreePrefix 把树形连接线压进预算宽度：太深时从左侧省略成「…└」，
+// 保住行尾的文件名与大小列，不让整行溢出。
+func fitTreePrefix(prefix string, budget int) string {
+	if w := lipgloss.Width(prefix); w <= budget {
+		return prefix
+	}
+	if budget <= 1 {
+		return truncateText(prefix, budget)
+	}
+	// prefix 由全角宽 1 的树线字符（│ ├ └ 与空格）组成，按字符截尾即可。
+	runes := []rune(prefix)
+	return "…" + string(runes[len(runes)-(budget-1):])
 }
 
 // wsRowLine 画文件面板的一行：树形连接线 + 状态点 + 类别 + 文件名 + 大小 + 输出已存在标记。
@@ -946,13 +963,30 @@ func (m model) wsRowLine(r wsTreeRow, focused bool) string {
 	if summary != "" {
 		sumW = lipgloss.Width(summary) + 1
 	}
+	// 固定开销：缩进 2 + 复选框 3 + 空格与状态点 3 + 类别 4 + 空格 1；
+	// 有「输出已存在」标记时再预留它的宽度，标记才不会被截断。
+	outW := 0
+	if st.outExists {
+		outW = 13
+	}
+	// 树线先压进预算（深嵌套从左侧省略成「…└」），再按剩余给文件名定宽。
 	prefixW := lipgloss.Width(r.prefix)
-	nameW := max(boxW-sizeW-24-sumW-prefixW, 8)
-	text := lead + gutterStyle.Render(r.prefix) + box + " " + markStyle.Render(mark) + " " +
-		descStyle.Render(f.kind) + " " +
-		truncateText(f.name, nameW)
+	maxPrefix := max(boxW-sizeW-13-sumW-outW-8, 4)
+	prefix := fitTreePrefix(r.prefix, maxPrefix)
+	prefixW = lipgloss.Width(prefix)
+	nameW := max(boxW-sizeW-13-prefixW-sumW-outW, 8)
+	// 文件名补齐到固定宽度；放不下时只保证名字完整，
+	// 大小列可能随缩进右移，但绝不吃掉文件名。
+	name := fitCells(truncateText(f.name, nameW), nameW)
+	text := lead + treeStyle.Render(prefix) + box + " " + markStyle.Render(mark) + " " +
+		descStyle.Render(f.kind) + " " + name
 	if summary != "" {
-		text += " " + descStyle.Render(summary)
+		text += fitCells(" "+descStyle.Render(summary), sumW)
+	} else {
+		text += strings.Repeat(" ", sumW)
+	}
+	if pad := boxW - sizeW - outW - lipgloss.Width(text); pad > 0 {
+		text += strings.Repeat(" ", pad)
 	}
 	text += lipgloss.NewStyle().Width(sizeW).Align(lipgloss.Right).Render(humanSize(f.size))
 	if st.outExists {

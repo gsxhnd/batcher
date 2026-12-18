@@ -19,24 +19,27 @@ var (
 	codeStyle         lipgloss.Style
 	labelStyle        lipgloss.Style
 	labelFocusedStyle lipgloss.Style
-	checkedStyle      lipgloss.Style
-	uncheckedStyle    lipgloss.Style
-	errorStyle        lipgloss.Style
-	errorToastStyle   lipgloss.Style
-	dragSelectStyle   lipgloss.Style
-	statusStyle       lipgloss.Style
-	appBadgeStyle     lipgloss.Style
-	headerBarStyle    lipgloss.Style
-	stepActiveStyle   lipgloss.Style
-	stepTodoStyle     lipgloss.Style
-	stepOkStyle       lipgloss.Style
-	stepErrStyle      lipgloss.Style
-	dividerStyle      lipgloss.Style
-	gutterStyle       lipgloss.Style
-	helpKeyStyle      lipgloss.Style
-	helpDescStyle     lipgloss.Style
-	helpSepStyle      lipgloss.Style
-	footerPadStyle    lipgloss.Style
+	// labelTrimStyle 与 labelStyle 同色但不带 Width：Width 会把超宽文本折行，
+	// 文件面板这类单行渲染只能截断，不能折行。
+	labelTrimStyle  lipgloss.Style
+	checkedStyle    lipgloss.Style
+	uncheckedStyle  lipgloss.Style
+	errorStyle      lipgloss.Style
+	errorToastStyle lipgloss.Style
+	dragSelectStyle lipgloss.Style
+	statusStyle     lipgloss.Style
+	appBadgeStyle   lipgloss.Style
+	headerBarStyle  lipgloss.Style
+	stepActiveStyle lipgloss.Style
+	stepTodoStyle   lipgloss.Style
+	stepOkStyle     lipgloss.Style
+	stepErrStyle    lipgloss.Style
+	dividerStyle    lipgloss.Style
+	gutterStyle     lipgloss.Style
+	helpKeyStyle    lipgloss.Style
+	helpDescStyle   lipgloss.Style
+	helpSepStyle    lipgloss.Style
+	footerPadStyle  lipgloss.Style
 
 	sectionTitleStyle   lipgloss.Style
 	panelTitleStyle     lipgloss.Style
@@ -108,6 +111,7 @@ func buildStyles() {
 	codeStyle = lipgloss.NewStyle().Foreground(col(cWarn))
 	labelStyle = lipgloss.NewStyle().Foreground(col(cLabel)).Width(16)
 	labelFocusedStyle = lipgloss.NewStyle().Foreground(col(cAccentHi)).Bold(true).Width(16)
+	labelTrimStyle = lipgloss.NewStyle().Foreground(col(cLabel))
 
 	checkedStyle = lipgloss.NewStyle().Foreground(col(cOk)).Bold(true)
 	uncheckedStyle = lipgloss.NewStyle().Foreground(col(cMuted))

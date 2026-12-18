@@ -784,7 +784,7 @@ func (m model) bodyH() int {
 // sideW 左侧面板栏宽度，rightW 右侧内容区宽度。
 func (m *model) resizePanes() {
 	const gutter = 1
-	sideW := 34
+	sideW := 38
 	// 保证右侧内容区至少 46 列，窄终端时压缩左侧。左右之间留一列间隔。
 	if right := m.width - sideW - gutter; right < 46 {
 		sideW = max(24, m.width-46-gutter)
