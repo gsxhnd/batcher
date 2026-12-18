@@ -94,19 +94,30 @@ func parseStreams(data []byte) ([]Stream, error) {
 // StreamInfo 描述媒体文件里一条流的完整信息，用于界面展示与逐流提取。
 // Index 是 ffprobe 报告的绝对流序号，-map 0:<Index> 直接引用它。
 type StreamInfo struct {
-	Index      int
-	Kind       StreamKind
-	Codec      string
-	Language   string
-	Title      string
-	Default    bool
-	Forced     bool
-	Width      int
-	Height     int
-	Channels   int
-	SampleRate int
-	BitRate    int64
-	FileName   string // 附件流的原始文件名
+	Index    int
+	Kind     StreamKind
+	Codec    string
+	Profile  string // 编码档位，如 High、LC
+	Language string
+	Title    string
+	Default  bool
+	Forced   bool
+
+	// 视频
+	Width       int
+	Height      int
+	FrameRate   float64 // 帧率（fps），解析不出时为 0
+	PixelFormat string  // 像素格式，如 yuv420p
+	BitDepth    int     // 位深（bits_per_raw_sample）
+
+	// 音频
+	Channels      int
+	ChannelLayout string // 声道布局，如 stereo
+	SampleRate    int
+	SampleFormat  string // 采样格式，如 fltp
+
+	BitRate  int64
+	FileName string // 附件流的原始文件名
 }
 
 // MediaInfo 是 ffprobe 对单个媒体文件的完整探测结果。
@@ -141,15 +152,22 @@ func Probe(ctx context.Context, path string) (MediaInfo, error) {
 func parseMediaInfo(data []byte) (MediaInfo, error) {
 	var probe struct {
 		Streams []struct {
-			Index       int    `json:"index"`
-			CodecType   string `json:"codec_type"`
-			CodecName   string `json:"codec_name"`
-			Width       int    `json:"width"`
-			Height      int    `json:"height"`
-			Channels    int    `json:"channels"`
-			SampleRate  string `json:"sample_rate"`
-			BitRate     string `json:"bit_rate"`
-			Disposition struct {
+			Index         int    `json:"index"`
+			CodecType     string `json:"codec_type"`
+			CodecName     string `json:"codec_name"`
+			Profile       string `json:"profile"`
+			Width         int    `json:"width"`
+			Height        int    `json:"height"`
+			RFrameRate    string `json:"r_frame_rate"`
+			AvgFrameRate  string `json:"avg_frame_rate"`
+			PixFmt        string `json:"pix_fmt"`
+			Channels      int    `json:"channels"`
+			ChannelLayout string `json:"channel_layout"`
+			SampleRate    string `json:"sample_rate"`
+			SampleFmt     string `json:"sample_fmt"`
+			BitRate       string `json:"bit_rate"`
+			BitsPerRaw    string `json:"bits_per_raw_sample"`
+			Disposition   struct {
 				Default int `json:"default"`
 				Forced  int `json:"forced"`
 			} `json:"disposition"`
@@ -176,16 +194,22 @@ func parseMediaInfo(data []byte) (MediaInfo, error) {
 	info.Streams = make([]StreamInfo, 0, len(probe.Streams))
 	for _, s := range probe.Streams {
 		stream := StreamInfo{
-			Index:      s.Index,
-			Kind:       StreamKind(s.CodecType),
-			Codec:      strings.ToLower(s.CodecName),
-			Width:      s.Width,
-			Height:     s.Height,
-			Channels:   s.Channels,
-			SampleRate: int(parseInt64(s.SampleRate)),
-			BitRate:    parseInt64(s.BitRate),
-			Default:    s.Disposition.Default != 0,
-			Forced:     s.Disposition.Forced != 0,
+			Index:         s.Index,
+			Kind:          StreamKind(s.CodecType),
+			Codec:         strings.ToLower(s.CodecName),
+			Profile:       strings.TrimSpace(s.Profile),
+			Width:         s.Width,
+			Height:        s.Height,
+			FrameRate:     parseFrameRate(s.RFrameRate, s.AvgFrameRate),
+			PixelFormat:   strings.TrimSpace(s.PixFmt),
+			BitDepth:      int(parseInt64(s.BitsPerRaw)),
+			Channels:      s.Channels,
+			ChannelLayout: strings.TrimSpace(s.ChannelLayout),
+			SampleRate:    int(parseInt64(s.SampleRate)),
+			SampleFormat:  strings.TrimSpace(s.SampleFmt),
+			BitRate:       parseInt64(s.BitRate),
+			Default:       s.Disposition.Default != 0,
+			Forced:        s.Disposition.Forced != 0,
 		}
 		if s.Tags != nil {
 			stream.Language = s.Tags["language"]
@@ -195,6 +219,32 @@ func parseMediaInfo(data []byte) (MediaInfo, error) {
 		info.Streams = append(info.Streams, stream)
 	}
 	return info, nil
+}
+
+// parseFrameRate 读帧率：优先 r_frame_rate，无效（0/0）时退回 avg_frame_rate。
+// 两者都读不出时返回 0。
+func parseFrameRate(r, avg string) float64 {
+	if v := parseRational(r); v > 0 {
+		return v
+	}
+	return parseRational(avg)
+}
+
+// parseRational 解析 ffprobe 的 "30000/1001" 这类有理数，直接给数值时按浮点读。
+func parseRational(s string) float64 {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0
+	}
+	if num, den, ok := strings.Cut(s, "/"); ok {
+		a := parseFloat(num)
+		b := parseFloat(den)
+		if a <= 0 || b <= 0 {
+			return 0
+		}
+		return a / b
+	}
+	return parseFloat(s)
 }
 
 // parseInt64 读取 ffprobe 里以字符串给出的数值字段，解析不了时返回 0。

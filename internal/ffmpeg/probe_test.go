@@ -58,14 +58,17 @@ func TestParseMediaInfo(t *testing.T) {
 	data := []byte(`{
 		"streams": [
 			{
-				"index": 0, "codec_type": "video", "codec_name": "H264",
+				"index": 0, "codec_type": "video", "codec_name": "H264", "profile": "High",
 				"width": 1920, "height": 1080, "bit_rate": "800000",
+				"r_frame_rate": "30000/1001", "avg_frame_rate": "25/1", "pix_fmt": "yuv420p",
+				"bits_per_raw_sample": "8",
 				"disposition": {"default": 1, "forced": 0},
 				"tags": {"language": "und", "title": "正片"}
 			},
 			{
-				"index": 1, "codec_type": "audio", "codec_name": "AAC",
-				"channels": 2, "sample_rate": "48000", "bit_rate": "128000",
+				"index": 1, "codec_type": "audio", "codec_name": "AAC", "profile": "LC",
+				"channels": 2, "channel_layout": "stereo", "sample_rate": "48000",
+				"sample_fmt": "fltp", "bit_rate": "128000",
 				"disposition": {"default": 0, "forced": 0},
 				"tags": {"language": "chi"}
 			},
@@ -91,12 +94,13 @@ func TestParseMediaInfo(t *testing.T) {
 
 	require.Len(t, info.Streams, 5, "附件与数据流都要保留")
 	assert.Equal(t, StreamInfo{
-		Index: 0, Kind: StreamVideo, Codec: "h264", Language: "und", Title: "正片",
+		Index: 0, Kind: StreamVideo, Codec: "h264", Profile: "High", Language: "und", Title: "正片",
 		Default: true, Width: 1920, Height: 1080, BitRate: 800000,
+		FrameRate: 30000.0 / 1001.0, PixelFormat: "yuv420p", BitDepth: 8,
 	}, info.Streams[0])
 	assert.Equal(t, StreamInfo{
-		Index: 1, Kind: StreamAudio, Codec: "aac", Language: "chi",
-		Channels: 2, SampleRate: 48000, BitRate: 128000,
+		Index: 1, Kind: StreamAudio, Codec: "aac", Profile: "LC", Language: "chi",
+		Channels: 2, ChannelLayout: "stereo", SampleRate: 48000, SampleFormat: "fltp", BitRate: 128000,
 	}, info.Streams[1])
 	assert.Equal(t, StreamInfo{Index: 2, Kind: StreamSubtitle, Codec: "ass", Forced: true}, info.Streams[2])
 	assert.Equal(t, StreamInfo{Index: 3, Kind: StreamAttachment, Codec: "ttf", FileName: "font.ttf"}, info.Streams[3])
@@ -106,7 +110,8 @@ func TestParseMediaInfo(t *testing.T) {
 // TestParseMediaInfoMissingFields 字段缺失或数值写坏时按 0 处理，不报错。
 func TestParseMediaInfoMissingFields(t *testing.T) {
 	info, err := parseMediaInfo([]byte(`{
-		"streams": [{"index": 0, "codec_type": "audio", "sample_rate": "N/A", "bit_rate": ""}],
+		"streams": [{"index": 0, "codec_type": "audio", "sample_rate": "N/A", "bit_rate": "",
+			"r_frame_rate": "0/0", "avg_frame_rate": "N/A"}],
 		"format": {"duration": "N/A", "size": "N/A"}
 	}`))
 	require.NoError(t, err)
@@ -115,6 +120,15 @@ func TestParseMediaInfoMissingFields(t *testing.T) {
 	require.Len(t, info.Streams, 1)
 	assert.Zero(t, info.Streams[0].SampleRate)
 	assert.Zero(t, info.Streams[0].BitRate)
+	assert.Zero(t, info.Streams[0].FrameRate, "0/0 与 N/A 都读不出帧率")
+}
+
+// TestParseFrameRate 帧率优先 r_frame_rate，无效时退回 avg_frame_rate。
+func TestParseFrameRate(t *testing.T) {
+	assert.InDelta(t, 29.97, parseFrameRate("30000/1001", "25/1"), 0.01)
+	assert.InDelta(t, 25.0, parseFrameRate("0/0", "25/1"), 0.001)
+	assert.Zero(t, parseFrameRate("", ""))
+	assert.InDelta(t, 24.0, parseFrameRate("24", ""), 0.001)
 }
 
 // TestParseMediaInfoRejectsGarbage ffprobe 失败时 stdout 可能留下半截内容，解析不了就报错。
