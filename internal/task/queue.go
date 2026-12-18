@@ -470,6 +470,7 @@ func (q *Queue) completeDiscard(b *Batch) bool {
 	return true
 }
 
+// copyBatch 返回批次的深拷贝：子任务与配置切片都走各自的 Clone，不共享引用。
 func copyBatch(src *Batch) *Batch {
 	if src == nil {
 		return nil
@@ -477,26 +478,9 @@ func copyBatch(src *Batch) *Batch {
 	cp := *src
 	cp.Items = make([]*Item, len(src.Items))
 	for i, it := range src.Items {
-		if it == nil {
-			continue
-		}
-		item := *it
-		if it.StderrTail != nil {
-			item.StderrTail = make([]string, len(it.StderrTail))
-			copy(item.StderrTail, it.StderrTail)
-		}
-		if it.AttemptLogs != nil {
-			item.AttemptLogs = make([][]string, len(it.AttemptLogs))
-			for i, lines := range it.AttemptLogs {
-				item.AttemptLogs[i] = slices.Clone(lines)
-			}
-		}
-		item.PlanArgs = slices.Clone(it.PlanArgs)
-		cp.Items[i] = &item
+		cp.Items[i] = it.Clone()
 	}
-	cp.Option.Subtitles = slices.Clone(src.Option.Subtitles)
-	cp.Option.ExtractPicks = slices.Clone(src.Option.ExtractPicks)
-	cp.Option.Inputs = slices.Clone(src.Option.Inputs)
+	cp.Option = src.Option.Clone()
 	return &cp
 }
 

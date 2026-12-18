@@ -74,6 +74,24 @@ type Item struct {
 	AttemptLogs [][]string `json:"attemptLogs,omitempty"`
 }
 
+// Clone 返回子任务的深拷贝，切片字段与原对象互不影响。
+// 新增切片字段时只需改这一处。
+func (it *Item) Clone() *Item {
+	if it == nil {
+		return nil
+	}
+	out := *it
+	out.PlanArgs = slices.Clone(it.PlanArgs)
+	out.StderrTail = slices.Clone(it.StderrTail)
+	if it.AttemptLogs != nil {
+		out.AttemptLogs = make([][]string, len(it.AttemptLogs))
+		for i, lines := range it.AttemptLogs {
+			out.AttemptLogs[i] = slices.Clone(lines)
+		}
+	}
+	return &out
+}
+
 // IsOutputExists 判断错误是不是「输出文件已经存在」。
 // ffmpeg 遇到 -n 且目标已存在时会打印这条错误，但退出码仍是 0。
 func IsOutputExists(msg string) bool {

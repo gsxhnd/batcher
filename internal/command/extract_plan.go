@@ -133,7 +133,7 @@ func (p *planner) extractSuffix(kind ffmpeg.StreamKind, codec, input string) (st
 	}
 	table := codecTable(kind)
 	if want == "" {
-		return autoSuffix(codec, sourceSuffix(input), table), nil
+		return autoSuffix(codec, media.Ext(input), table), nil
 	}
 	if problem := codecSuffixProblem(codec, want, table); problem != "" {
 		return "", fmt.Errorf("%s 的%s%s", filepath.Base(input), streamKindName(kind), problem)
@@ -141,14 +141,9 @@ func (p *planner) extractSuffix(kind ffmpeg.StreamKind, codec, input string) (st
 	return want, nil
 }
 
-// sourceSuffix 返回源文件的后缀（不含点，小写）。
-func sourceSuffix(path string) string {
-	return strings.ToLower(strings.TrimPrefix(filepath.Ext(path), "."))
-}
-
 // attachmentSuffix 从附件原始文件名里取后缀；取不到时退回 bin。
 func attachmentSuffix(name string) string {
-	suffix := sourceSuffix(name)
+	suffix := media.Ext(name)
 	if suffix == "" || len(suffix) > 16 || strings.ContainsAny(suffix, "/\\\x00") {
 		return "bin"
 	}

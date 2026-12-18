@@ -205,6 +205,11 @@ func Stem(path string) string {
 	return name
 }
 
+// Ext 返回路径后缀（不含点，小写）；没有后缀时返回空串。
+func Ext(path string) string {
+	return strings.TrimPrefix(strings.ToLower(filepath.Ext(path)), ".")
+}
+
 // OutputPaths 为每个输入视频生成输出文件路径，同名输入追加 -1、-2 ... 后缀以避免覆盖。
 func OutputPaths(inputs []string, outputDir, format string) map[string]string {
 	namer := NewOutputNamer(outputDir)

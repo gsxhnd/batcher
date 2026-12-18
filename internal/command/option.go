@@ -2,6 +2,8 @@
 // 不创建目录、不写文件，也不启动外部进程。
 package command
 
+import "slices"
+
 // VideoBatchOption 描述一次批量处理所需的全部参数。
 type VideoBatchOption struct {
 	InputPath   string `json:"inputPath"`
@@ -36,6 +38,16 @@ type VideoBatchOption struct {
 	// RemoveExtracted 为真时，额外在输出目录生成一份去掉已提取轨道的新视频；
 	// 原视频文件始终不动。默认保留原轨道，只做提取。
 	RemoveExtracted bool `json:"removeExtracted,omitempty"`
+}
+
+// Clone 返回配置的深拷贝，切片字段与原配置互不影响。
+// 保存快照、跨 goroutine 传递前都应走这里，新增切片字段时只需改这一处。
+func (o VideoBatchOption) Clone() VideoBatchOption {
+	out := o
+	out.Subtitles = slices.Clone(o.Subtitles)
+	out.ExtractPicks = slices.Clone(o.ExtractPicks)
+	out.Inputs = slices.Clone(o.Inputs)
+	return out
 }
 
 // DefaultOption 返回各字段的默认值，TUI 表单初始值来自这里。

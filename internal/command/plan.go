@@ -76,11 +76,7 @@ func (p *BatchPlan) Commands() [][]string {
 
 // Option 返回规划时使用的配置副本。
 func (p *BatchPlan) Option() VideoBatchOption {
-	option := p.option
-	option.Subtitles = slices.Clone(p.option.Subtitles)
-	option.ExtractPicks = slices.Clone(p.option.ExtractPicks)
-	option.Inputs = slices.Clone(p.option.Inputs)
-	return option
+	return p.option.Clone()
 }
 
 // Check 校验任务的输入输出路径；checkExisting 为真时，已存在的输出文件视为错误。
@@ -116,9 +112,7 @@ func newPlanner(opt *VideoBatchOption) (*planner, error) {
 	if err != nil {
 		return nil, err
 	}
-	option := *opt
-	option.Subtitles = slices.Clone(opt.Subtitles)
-	option.ExtractPicks = slices.Clone(opt.ExtractPicks)
+	option := opt.Clone()
 	option.Inputs = inputs
 	option.InputFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.InputFormat), "."))
 	option.OutputFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.OutputFormat), "."))
@@ -126,7 +120,7 @@ func newPlanner(opt *VideoBatchOption) (*planner, error) {
 	option.ExtractSubFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.ExtractSubFormat), "."))
 	option.ExtractVideoFormat = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(opt.ExtractVideoFormat), "."))
 	if option.InputFormat == "" && len(option.Inputs) > 0 {
-		option.InputFormat = strings.TrimPrefix(strings.ToLower(filepath.Ext(option.Inputs[0])), ".")
+		option.InputFormat = media.Ext(option.Inputs[0])
 	}
 	if option.InputPath == "" && len(option.Inputs) > 0 {
 		option.InputPath = filepath.Dir(option.Inputs[0])
@@ -338,7 +332,7 @@ func (p *planner) inputVideos(ctx context.Context) ([]string, error) {
 // sourceFormat 是这个视频自己的后缀。去轨道和“字幕后缀留空”都跟随它，
 // 这样一次勾选多种后缀时不会被表单里的单个源后缀带偏。
 func (p *planner) sourceFormat(videoPath string) string {
-	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(videoPath)), ".")
+	ext := media.Ext(videoPath)
 	if ext != "" {
 		return ext
 	}
@@ -367,7 +361,7 @@ func (p *planner) checkPlanInputs(sel Selection) error {
 		suffixes = append(suffixes, p.option.ExtractAudioFormat)
 	}
 	if sel.ExtractSubtitle {
-		suffixes = append(suffixes, p.extractSubFormat())
+		suffixes = append(suffixes, p.extractSubSuffix(""))
 	}
 	for _, suffix := range suffixes {
 		if strings.ContainsAny(suffix, "/\\\x00") || strings.Trim(suffix, ".") == "" {
@@ -386,14 +380,15 @@ func (p *planner) needsMainJob(sel Selection) bool {
 	return sel.Convert || sel.AddSubtitle || sel.AddFonts
 }
 
-// extractSubFormat 返回提取字幕的输出后缀；留空时跟随源视频后缀。
+// extractSubSuffix 返回提取字幕的输出后缀；留空时跟随源视频后缀。
 // 字幕是流复制：ass 进不了 mp4、mov_text 进不了 mkv，跟随源容器最稳。
 // 纯字幕容器（ass/srt）只装得下一条字幕流，跟随源容器才能带上全部字幕。
-func (p *planner) extractSubFormat() string {
+// videoPath 为空时退回表单的源后缀，供规划前的后缀校验使用。
+func (p *planner) extractSubSuffix(videoPath string) string {
 	if p.option.ExtractSubFormat != "" {
 		return p.option.ExtractSubFormat
 	}
-	return p.option.InputFormat
+	return p.sourceFormat(videoPath)
 }
 
 func (p *planner) planExtras(ctx context.Context, sel Selection) (fontsParams, advance []string, subs []subtitleInput, err error) {
@@ -550,10 +545,7 @@ func (p *planner) buildExtractJobs(
 		audioSuffix = p.option.ExtractAudioFormat
 	}
 	if sel.ExtractSubtitle {
-		subSuffix = p.option.ExtractSubFormat
-		if subSuffix == "" {
-			subSuffix = p.sourceFormat(videoPath)
-		}
+		subSuffix = p.extractSubSuffix(videoPath)
 	}
 
 	// 只有真的需要提取时才探测，避免为纯转码任务白起 ffprobe 进程。

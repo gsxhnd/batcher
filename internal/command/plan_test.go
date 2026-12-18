@@ -465,3 +465,18 @@ func BenchmarkBuildPlanManyVideos(b *testing.B) {
 		}
 	}
 }
+
+func TestVideoBatchOptionClone(t *testing.T) {
+	opt := VideoBatchOption{
+		Inputs:       []string{"a.mkv"},
+		Subtitles:    []SubtitleOption{{Suffix: "ass"}},
+		ExtractPicks: []ExtractPick{{Input: "a.mkv", Index: 1}},
+	}
+	got := opt.Clone()
+	got.Inputs[0] = "改"
+	got.Subtitles[0].Suffix = "srt"
+	got.ExtractPicks[0].Index = 2
+	assert.Equal(t, "a.mkv", opt.Inputs[0])
+	assert.Equal(t, "ass", opt.Subtitles[0].Suffix)
+	assert.Equal(t, 1, opt.ExtractPicks[0].Index, "副本的切片与原配置互不影响")
+}
