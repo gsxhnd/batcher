@@ -7,10 +7,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/gsxhnd/batcher/internal/command"
+	"github.com/gsxhnd/batcher/internal/ffmpeg"
 	"github.com/gsxhnd/batcher/internal/media"
 	"github.com/gsxhnd/batcher/internal/task"
 )
@@ -23,10 +25,11 @@ var (
 
 // wsFile 是文件面板里的一行：工作区内的一条视频、字幕或字体文件。
 type wsFile struct {
-	path string
-	name string
-	kind string // 视频 / 字幕 / 字体
-	size int64
+	path  string
+	name  string
+	kind  string // 视频 / 字幕 / 字体
+	size  int64
+	mtime time.Time // 修改时间，自动探测缓存靠它识别文件变化
 }
 
 // wsStatus 是一个文件的任务状态汇总，按该文件全部子任务的最严重状态取。
@@ -57,11 +60,11 @@ var workspaceFieldDefs = []fieldDef{
 
 // scanWorkspace 异步扫描工作区，结果按 wsScanSeq 防过期。
 func (m *model) scanWorkspace() tea.Cmd {
-	m.wsScanSeq++
-	seq := m.wsScanSeq
+	seq := m.wsScanSeq.begin()
 	root := m.wsDir
 	if root == "" {
 		m.wsFiles = nil
+		m.wsStatus = nil
 		m.wsErr = ""
 		return nil
 	}
@@ -100,6 +103,7 @@ func scanWorkspaceFiles(ctx context.Context, root string) ([]wsFile, bool, error
 		f := wsFile{path: p, name: filepath.Base(p), kind: wsFileKind(p)}
 		if st, err := os.Stat(p); err == nil {
 			f.size = st.Size()
+			f.mtime = st.ModTime()
 		}
 		files = append(files, f)
 	}
@@ -110,8 +114,6 @@ func scanWorkspaceFiles(ctx context.Context, root string) ([]wsFile, bool, error
 func wsFileKind(name string) string {
 	ext := strings.ToLower(filepath.Ext(name))
 	switch {
-	case ext == "":
-		return ""
 	case slices.Contains(wsVideoExts, ext):
 		return "视频"
 	case slices.Contains(wsSubtitleExts, ext):
@@ -122,27 +124,34 @@ func wsFileKind(name string) string {
 	return ""
 }
 
-// applyWsScan 收下扫描结果；过期结果直接丢弃。
+// applyWsScan 收下扫描结果；过期结果直接丢弃。成功后接着踢一脚自动探测。
 func (m *model) applyWsScan(msg wsScanMsg) tea.Cmd {
-	if msg.seq != m.wsScanSeq {
+	if m.wsScanSeq.stale(msg.seq) {
 		return nil
 	}
 	if msg.gone {
 		m.wsFiles = nil
+		m.wsStatus = nil
+		m.wsProbes = nil
 		m.wsErr = "工作区目录不存在，按 W 重新指定"
 		return nil
 	}
 	if msg.err != nil {
 		m.wsFiles = nil
+		m.wsStatus = nil
+		m.wsProbes = nil
 		m.wsErr = msg.err.Error()
 		return nil
 	}
 	m.wsFiles = msg.files
 	m.wsErr = ""
-	m.wsCursor = clamp(m.wsCursor, 0, max(len(m.wsFiles)-1, 0))
+	m.wsCursor = clamp(m.wsCursor, 0, max(len(m.wsTreeRows())-1, 0))
 	m.pruneWsSelection()
 	m.wsSyncStatus()
-	return nil
+	m.pruneWsProbes()
+	// 新一轮扫描作废上一条探测链，由本轮重新接上。
+	seq := m.wsProbeSeq.begin()
+	return m.probeWsBatch(seq)
 }
 
 // wsSyncStatus 把队列与库里任务的执行状态对齐到工作区文件。
@@ -447,14 +456,10 @@ func (m model) workspaceModalView() string {
 		dirHint := truncateText(filepath.Dir(m.wsSuggest[0]), max(w-18, 8))
 		b.WriteString("  " + sectionTitleStyle.Render("目录补全") + " " +
 			descStyle.Render(tag+" · "+dirHint) + "\n")
-		start := 0
-		if total > wsSuggestCount {
-			start = clamp(m.wsSuggestIdx-wsSuggestCount+2, 0, total-wsSuggestCount)
-		}
+		start, end := windowAround(m.wsSuggestIdx, total, wsSuggestCount, wsSuggestCount-2)
 		if start > 0 {
 			b.WriteString("  " + descStyle.Render("  …") + "\n")
 		}
-		end := min(start+wsSuggestCount, total)
 		for i := start; i < end; i++ {
 			name := filepath.Base(m.wsSuggest[i]) + "/"
 			if i == m.wsSuggestIdx {
@@ -561,30 +566,60 @@ func listenFS(ctx context.Context, ch <-chan struct{}, gen int) tea.Cmd {
 
 // ---------- 文件面板 ----------
 
-// focusedWsFile 返回光标所在的工作区文件。
+// focusedWsFile 返回光标所在的工作区文件；光标停在目录行上时返回 false。
 func (m model) focusedWsFile() (wsFile, bool) {
-	if m.wsCursor < 0 || m.wsCursor >= len(m.wsFiles) {
+	rows := m.wsTreeRows()
+	if m.wsCursor < 0 || m.wsCursor >= len(rows) || rows[m.wsCursor].dir {
 		return wsFile{}, false
 	}
-	return m.wsFiles[m.wsCursor], true
+	return rows[m.wsCursor].file, true
 }
 
-// workspaceKeys 处理文件面板的按键：移动光标、勾选、探测。
+// wsRowAt 把屏幕格子换算成文件面板的行下标，几何与 rosterRowAt 一致：
+// 宽布局只认左栏，窄布局只认顶部区块，行都从第 2 行开始。返回 false 表示点击不在文件行上。
+func (m model) wsRowAt(x, y int) (int, bool) {
+	if m.modal != nil || len(m.wsFiles) == 0 || m.width == 0 {
+		return 0, false
+	}
+	h := m.bodyH() - 2
+	if m.width < narrowWidth {
+		if m.narrowFilePaneH() <= 0 {
+			return 0, false
+		}
+		h = m.narrowFilePaneH()
+	} else if x < 0 || x >= m.leftW {
+		return 0, false
+	}
+	if h <= 0 || y < 2 || y >= 2+h {
+		return 0, false
+	}
+	start, end := windowBounds(len(m.wsTreeRows()), m.wsCursor, h)
+	idx := start + (y - 2)
+	if idx >= end {
+		return 0, false
+	}
+	return idx, true
+}
+
+// workspaceKeys 处理文件面板的按键：移动光标、展开折叠、勾选、探测。
 // 创建和提取在 handleKey 里，这里只处理文件面板自己的键。
 func (m *model) workspaceKeys(key string) tea.Cmd {
+	rows := len(m.wsTreeRows())
 	switch key {
 	case "up", "k":
-		m.wsCursor = clamp(m.wsCursor-1, 0, max(len(m.wsFiles)-1, 0))
+		m.wsCursor = clamp(m.wsCursor-1, 0, max(rows-1, 0))
 	case "down", "j":
-		m.wsCursor = clamp(m.wsCursor+1, 0, max(len(m.wsFiles)-1, 0))
+		m.wsCursor = clamp(m.wsCursor+1, 0, max(rows-1, 0))
 	case "pgup":
-		m.wsCursor = clamp(m.wsCursor-10, 0, max(len(m.wsFiles)-1, 0))
+		m.wsCursor = clamp(m.wsCursor-10, 0, max(rows-1, 0))
 	case "pgdown", "pgdn":
-		m.wsCursor = clamp(m.wsCursor+10, 0, max(len(m.wsFiles)-1, 0))
+		m.wsCursor = clamp(m.wsCursor+10, 0, max(rows-1, 0))
 	case "home":
 		m.wsCursor = 0
 	case "end":
-		m.wsCursor = max(len(m.wsFiles)-1, 0)
+		m.wsCursor = max(rows-1, 0)
+	case "enter":
+		m.wsToggleDir()
 	case " ", "space":
 		m.wsToggleSelect()
 	case "ctrl+a":
@@ -596,6 +631,22 @@ func (m *model) workspaceKeys(key string) tea.Cmd {
 		m.setStatus("× 光标处没有可探测的文件")
 	}
 	return nil
+}
+
+// wsToggleDir 展开或折叠光标所在的目录；光标不在目录行上时不动。
+func (m *model) wsToggleDir() {
+	rows := m.wsTreeRows()
+	if m.wsCursor < 0 || m.wsCursor >= len(rows) {
+		return
+	}
+	r := rows[m.wsCursor]
+	if !r.dir {
+		return
+	}
+	if m.wsOpen == nil {
+		m.wsOpen = make(map[string]bool)
+	}
+	m.wsOpen[r.key] = !m.wsOpen[r.key]
 }
 
 // wsFileKey 是勾选表的键，和任务状态表用同一套路径身份。
@@ -617,6 +668,7 @@ func (m model) wsFileSelected(f wsFile) bool {
 func (m *model) wsToggleSelect() {
 	f, ok := m.focusedWsFile()
 	if !ok {
+		m.setStatus("× 目录不参与勾选；按 enter 展开后勾选里面的文件")
 		return
 	}
 	k, ok := wsFileKey(f.path)
@@ -746,15 +798,112 @@ func (m model) wsPaneLines(h int) []string {
 			"  " + descStyle.Render(m.wsDir),
 		}
 	}
-	rows := make([]string, 0, len(m.wsFiles))
-	for i, f := range m.wsFiles {
-		rows = append(rows, m.wsRowLine(f, i == m.wsCursor))
+	rows := m.wsTreeRows()
+	cur := clamp(m.wsCursor, 0, max(len(rows)-1, 0))
+	lines := make([]string, 0, len(rows))
+	for i, r := range rows {
+		if r.dir {
+			lines = append(lines, m.wsDirRowLine(r, i == cur))
+			continue
+		}
+		lines = append(lines, m.wsRowLine(r, i == cur))
 	}
-	return windowRows(rows, m.wsCursor, max(h, 1))
+	return windowRows(lines, cur, max(h, 1))
 }
 
-// wsRowLine 画文件面板的一行：状态点 + 类别 + 文件名 + 大小 + 输出已存在标记。
-func (m model) wsRowLine(f wsFile, focused bool) string {
+// wsTreeRow 是文件面板里的一行：目录行或文件行。光标在两种行上都能停。
+type wsTreeRow struct {
+	dir    bool   // 目录行：enter 展开/折叠子树，不参与勾选
+	prefix string // 树形连接线，含缩进（与任务列表同款 ├ └ │）
+	name   string // 目录行是目录名（带 /），文件行显示用文件名
+	key    string // 目录行的绝对路径，展开状态的键
+	file   wsFile // 文件行的内容
+}
+
+// wsTreeNode 构建目录树用的节点：目录节点有 children，文件节点是叶子。
+type wsTreeNode struct {
+	name     string
+	abs      string // 目录节点的绝对路径
+	children []*wsTreeNode
+	file     *wsFile
+}
+
+// wsTreeRows 把扁平的文件列表还原成目录树，再按展开状态拍平成带连接线的行。
+// 目录默认折叠，只显示目录行；展开后递归显示其下全部文件。
+// 保持扫描顺序（DFS 字典序），光标（行下标）沿树一条条走。
+func (m model) wsTreeRows() []wsTreeRow {
+	root := &wsTreeNode{}
+	for i := range m.wsFiles {
+		f := &m.wsFiles[i]
+		rel, err := filepath.Rel(m.wsDir, f.path)
+		if err != nil {
+			rel = f.name
+		}
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		node := root
+		dirAbs := m.wsDir
+		for _, dir := range parts[:len(parts)-1] {
+			dirAbs = filepath.Join(dirAbs, dir)
+			node = node.childDir(dir, dirAbs)
+		}
+		node.children = append(node.children, &wsTreeNode{name: f.name, file: f})
+	}
+	rows := make([]wsTreeRow, 0, len(m.wsFiles))
+	flattenWsRows(root, "", m.wsOpen, &rows)
+	return rows
+}
+
+// childDir 找到或建出这个目录下的子目录节点，保持遇到的先后顺序。
+func (n *wsTreeNode) childDir(name, abs string) *wsTreeNode {
+	for _, c := range n.children {
+		if c.file == nil && c.name == name {
+			return c
+		}
+	}
+	c := &wsTreeNode{name: name, abs: abs}
+	n.children = append(n.children, c)
+	return c
+}
+
+// flattenWsRows 深度优先拍平目录树，给每行带上树形连接线。
+// 目录默认折叠（不在 open 里即折叠）：折叠的目录只留一行，子树不进结果。
+func flattenWsRows(node *wsTreeNode, prefix string, open map[string]bool, rows *[]wsTreeRow) {
+	for i, child := range node.children {
+		connector, cont := "├ ", "│ "
+		if i == len(node.children)-1 {
+			connector, cont = "└ ", "  "
+		}
+		if child.file != nil {
+			*rows = append(*rows, wsTreeRow{
+				prefix: prefix + connector,
+				name:   child.name,
+				file:   *child.file,
+			})
+			continue
+		}
+		*rows = append(*rows, wsTreeRow{dir: true, prefix: prefix + connector, name: child.name + "/", key: child.abs})
+		if open[child.abs] {
+			flattenWsRows(child, prefix+cont, open, rows)
+		}
+	}
+}
+
+// wsDirRowLine 画目录行：展开/折叠标记 + 目录名；光标行加高亮标记。
+func (m model) wsDirRowLine(r wsTreeRow, focused bool) string {
+	lead := "  "
+	if focused {
+		lead = titleMarkStyle.Render("▌") + " "
+	}
+	mark := "▸"
+	if m.wsOpen[r.key] {
+		mark = "▾"
+	}
+	return lead + gutterStyle.Render(r.prefix) + descStyle.Render(mark+" ") + labelStyle.Render(r.name)
+}
+
+// wsRowLine 画文件面板的一行：树形连接线 + 状态点 + 类别 + 文件名 + 大小 + 输出已存在标记。
+func (m model) wsRowLine(r wsTreeRow, focused bool) string {
+	f := r.file
 	st := m.wsStatusOf(f)
 	mark, markStyle := wsMark(st)
 	lead := "  "
@@ -767,11 +916,20 @@ func (m model) wsRowLine(f wsFile, focused bool) string {
 	}
 	boxW := m.wsBoxW()
 	sizeW := 9
-	nameW := max(boxW-sizeW-24, 8)
-	text := lead + box + " " + markStyle.Render(mark) + " " +
+	summary := m.wsProbes[f.path].summary
+	sumW := 0
+	if summary != "" {
+		sumW = lipgloss.Width(summary) + 1
+	}
+	prefixW := lipgloss.Width(r.prefix)
+	nameW := max(boxW-sizeW-24-sumW-prefixW, 8)
+	text := lead + gutterStyle.Render(r.prefix) + box + " " + markStyle.Render(mark) + " " +
 		descStyle.Render(f.kind) + " " +
-		truncateText(f.name, nameW) +
-		lipgloss.NewStyle().Width(sizeW).Align(lipgloss.Right).Render(humanSize(f.size))
+		truncateText(f.name, nameW)
+	if summary != "" {
+		text += " " + descStyle.Render(summary)
+	}
+	text += lipgloss.NewStyle().Width(sizeW).Align(lipgloss.Right).Render(humanSize(f.size))
 	if st.outExists {
 		text += " " + statusStyle.Render("输出已存在")
 	}
@@ -837,26 +995,15 @@ func (m *model) openTaskFromWorkspace() tea.Cmd {
 	return m.openTaskForm(opt, command.Selection{}, "", "")
 }
 
-// commonVideoExt 是这些视频共同的后缀；混在一起时用第一个，规划仍按每个文件自己的路径处理。
+// commonVideoExt 是这批视频的源后缀预填值：取第一个文件自己的后缀，取不到退回 mp4。
+// 一次勾选多种后缀时也用它填表单；规划按每个文件自己的路径处理，不被这个值带偏。
 func commonVideoExt(files []wsFile) string {
-	ext := ""
-	for _, f := range files {
-		e := strings.TrimPrefix(strings.ToLower(filepath.Ext(f.name)), ".")
-		if e == "" {
-			continue
-		}
-		if ext == "" {
-			ext = e
-			continue
-		}
-		if e != ext {
-			return strings.TrimPrefix(strings.ToLower(filepath.Ext(files[0].name)), ".")
+	if len(files) > 0 {
+		if e := media.Ext(files[0].name); e != "" {
+			return e
 		}
 	}
-	if ext == "" {
-		return "mp4"
-	}
-	return ext
+	return "mp4"
 }
 
 // openExtractModalForFile 用光标所在视频预填提取任务弹窗。提取一次只看一个文件。
@@ -871,4 +1018,109 @@ func (m *model) openExtractModalForFile() tea.Cmd {
 		return nil
 	}
 	return m.openExtractForm(f.path)
+}
+
+// ---------- 自动探测 ----------
+
+// wsProbeEntry 是一条文件的自动探测摘要缓存；记下 size/mtime，文件变了才重新探测。
+type wsProbeEntry struct {
+	summary string
+	size    int64
+	mtime   time.Time
+}
+
+// wsProbeResult 是一个文件的探测结果。探测失败也记（summary 为空），
+// 否则坏文件会在每次扫描后被反复重探。
+type wsProbeResult struct {
+	key     string
+	size    int64
+	mtime   time.Time
+	summary string
+}
+
+// wsProbeMsg 是后台自动探测送回来的一批摘要。
+type wsProbeMsg struct {
+	seq     int
+	results []wsProbeResult
+}
+
+// wsProbeFn 是自动探测用的实现，测试里替换成假探测。
+var wsProbeFn = ffmpeg.Probe
+
+// wsProbeBatch 是后台一轮探测的文件数：串行链每轮干一小批，逐行点亮摘要，
+// 又不至于为几百个文件一次起几百个 ffprobe 进程。
+const wsProbeBatch = 3
+
+// pruneWsProbes 丢掉已经不在列表里的文件的探测缓存，避免缓存无限增长。
+func (m *model) pruneWsProbes() {
+	if len(m.wsProbes) == 0 {
+		return
+	}
+	keep := make(map[string]wsProbeEntry, len(m.wsFiles))
+	for _, f := range m.wsFiles {
+		if e, ok := m.wsProbes[f.path]; ok {
+			keep[f.path] = e
+		}
+	}
+	m.wsProbes = keep
+}
+
+// probeWsBatch 探测一批还没有有效摘要的视频文件，结果回来由 wsProbeMsg 续链。
+// 全部就绪或没有视频时返回 nil，探测链自然结束。
+func (m *model) probeWsBatch(seq int) tea.Cmd {
+	var targets []wsFile
+	for _, f := range m.wsFiles {
+		if f.kind != "视频" {
+			continue
+		}
+		if e, ok := m.wsProbes[f.path]; ok && e.size == f.size && e.mtime.Equal(f.mtime) {
+			continue
+		}
+		targets = append(targets, f)
+		if len(targets) >= wsProbeBatch {
+			break
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return func() tea.Msg {
+		results := make([]wsProbeResult, 0, len(targets))
+		for _, f := range targets {
+			if ctx.Err() != nil {
+				break
+			}
+			results = append(results, wsProbeResult{
+				key:     f.path,
+				size:    f.size,
+				mtime:   f.mtime,
+				summary: wsProbeSummary(ctx, f.path),
+			})
+		}
+		return wsProbeMsg{seq: seq, results: results}
+	}
+}
+
+// wsProbeSummary 探测一个视频并拼出行内摘要（分辨率 · 时长）。
+// 探测失败或读不出信息时返回空，行内不显示任何东西。
+func wsProbeSummary(ctx context.Context, path string) string {
+	info, err := wsProbeFn(ctx, path)
+	if err != nil {
+		return ""
+	}
+	var parts []string
+	for _, s := range info.Streams {
+		if s.Kind == ffmpeg.StreamVideo && s.Width > 0 && s.Height > 0 {
+			parts = append(parts, fmt.Sprintf("%dx%d", s.Width, s.Height))
+			break
+		}
+	}
+	if info.Duration > 0 {
+		parts = append(parts, formatClock(info.Duration, false))
+	}
+	return strings.Join(parts, " · ")
 }

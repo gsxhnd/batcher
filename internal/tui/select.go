@@ -53,7 +53,11 @@ func (m *model) handleMouseClick(msg tea.MouseClickMsg) tea.Cmd {
 }
 
 // openRosterDetailAt 响应右键点击：点任务行把光标跳过去并进入详情输出。
+// 文件面板没有任务详情，右键不动作。
 func (m *model) openRosterDetailAt(x, y int) {
+	if m.focus == panelFiles {
+		return
+	}
 	if idx, ok := m.rosterRowAt(x, y); ok {
 		m.setFocus(panelRun)
 		m.jumpToRosterRow(idx)
@@ -62,8 +66,15 @@ func (m *model) openRosterDetailAt(x, y int) {
 }
 
 // leftClickAt 处理左键单击：点任务行跳到该行并回到列表；点详情区时退出输出查看。
+// 文件面板里点行只移动文件面板的光标，不牵动背后的任务列表。
 func (m *model) leftClickAt(x, y int) {
 	if m.modal != nil {
+		return
+	}
+	if m.focus == panelFiles {
+		if idx, ok := m.wsRowAt(x, y); ok {
+			m.wsCursor = idx
+		}
 		return
 	}
 	if idx, ok := m.rosterRowAt(x, y); ok {

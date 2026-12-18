@@ -80,7 +80,6 @@ type modal struct {
 	probePath string
 	probing   bool
 	media     *ffmpeg.MediaInfo
-	seq       int
 }
 
 // animating 报告这个弹窗里是否还有需要界面动画的进行中状态。
@@ -342,12 +341,14 @@ func helpText() string {
 	row("↑/↓", "在目录候选里移动，选中的立即填进输入框；支持 ~ 开头的主目录路径")
 	row("tab", "先补全到候选们的公共前缀；补不动时进入选中目录并列出它的子目录")
 	row("w", "左栏在任务列表与文件面板之间切换")
-	row("文件面板", "列出工作区里的视频、字幕与字体文件，带任务状态标记和勾选框")
-	row("↑/↓", "在文件之间移动；i 探测光标所在文件")
+	row("文件面板", "按目录树列出工作区递归的全部视频、字幕与字体文件，带任务状态标记和勾选框")
+	row("↑/↓", "在目录与文件之间移动；i 探测光标所在文件")
+	row("enter", "展开/折叠光标所在目录（默认折叠）")
 	row("space", "勾选或取消光标所在文件，可以多选")
 	row("ctrl+a", "全选；已经全选时再按一次全部取消，回到单选")
 	row("a", "用勾选的视频创建任务；一个都没勾时，用光标所在的视频")
 	row("E", "提取光标所在的视频，一次一个")
+	row("自动探测", "视频文件扫描后自动 ffprobe，行内显示分辨率与时长；i 看完整媒体信息")
 	row("自动刷新", "外部新增、删除、重命名文件后面板自动跟上；不做删除操作")
 	if version != "" || buildDate != "" || gitCommit != "" {
 		section("构建信息")
@@ -502,6 +503,7 @@ func (m *model) updateModalInput(msg tea.Msg) tea.Cmd {
 	if f.def.kind == fieldBool || f.def.kind == fieldChoice {
 		return nil
 	}
+	before := f.input.Value()
 	var cmd tea.Cmd
 	f.input, cmd = f.input.Update(msg)
 	switch md.kind {
@@ -510,9 +512,12 @@ func (m *model) updateModalInput(msg tea.Msg) tea.Cmd {
 	case modalExtract:
 		m.syncExtractDefaults()
 	case modalWorkspace:
-		// 任何输入（含粘贴）都重算目录候选；选中清掉，从头挑。
-		m.wsSuggestIdx = -1
-		m.refreshWsSuggest()
+		// 只有输入内容真的变了（含粘贴）才重算目录候选并清掉选中；
+		// 光标移动等不动文字的消息保留当前选中，否则 ↑/↓ 选到一半会被冲掉。
+		if f.input.Value() != before {
+			m.wsSuggestIdx = -1
+			m.refreshWsSuggest()
+		}
 	}
 	return cmd
 }

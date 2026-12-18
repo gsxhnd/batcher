@@ -37,7 +37,7 @@ func TestProbeModalShowsMediaInfo(t *testing.T) {
 	require.Equal(t, modalProbe, m.modal.kind)
 	assert.Contains(t, m.probeContent(), "正在用 ffprobe 探测")
 
-	next, _ := m.Update(mediaInfoMsg{seq: m.probeSeq, info: sampleMediaInfo()})
+	next, _ := m.Update(mediaInfoMsg{seq: int(m.probeSeq), info: sampleMediaInfo()})
 	m = next.(model)
 	require.NotNil(t, m.modal.media)
 
@@ -58,7 +58,7 @@ func TestProbeModalReportsError(t *testing.T) {
 	m.resizePanes()
 	m.openProbeModal("/v/a.mkv")
 
-	next, _ := m.Update(mediaInfoMsg{seq: m.probeSeq, err: errors.New("不是媒体文件")})
+	next, _ := m.Update(mediaInfoMsg{seq: int(m.probeSeq), err: errors.New("不是媒体文件")})
 	m = next.(model)
 	assert.False(t, m.modal.probing)
 	assert.Nil(t, m.modal.media)
@@ -71,7 +71,7 @@ func TestProbeModalDropsStaleResult(t *testing.T) {
 	m.width, m.height = 100, 30
 	m.resizePanes()
 	m.openProbeModal("/v/a.mkv")
-	seq := m.probeSeq
+	seq := int(m.probeSeq)
 
 	next, cmd := m.Update(mediaInfoMsg{seq: seq - 1, info: sampleMediaInfo()})
 	m = next.(model)

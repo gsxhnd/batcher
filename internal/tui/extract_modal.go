@@ -41,7 +41,7 @@ type extractState struct {
 	inList  bool     // 焦点在流清单里，而不是表单字段上
 	probed  bool     // 已完成一次探测
 	probing bool     // 探测进行中
-	seq     int      // 探测序号：过期结果直接丢弃
+	seq     seqGen   // 探测序号：过期结果直接丢弃
 	cancel  context.CancelFunc
 	srcKey  string // 探测时的源参数；改动后必须重新探测
 }
@@ -56,7 +56,7 @@ type extractProbeMsg struct {
 
 // stop 取消还在进行的探测，并让它的结果作废。
 func (st *extractState) stop() {
-	st.seq++
+	st.seq.begin()
 	st.probing = false
 	if st.cancel != nil {
 		st.cancel()
@@ -100,18 +100,14 @@ func (st *extractState) picks() []command.ExtractPick {
 	return out
 }
 
-// openExtractModal 打开独立提取任务弹窗：填源与输出 → ctrl+r 探测 → 勾选流 → ctrl+s 创建。
-func (m *model) openExtractModal() tea.Cmd {
-	return m.openExtractForm("")
-}
-
-// openExtractForm 打开提取任务弹窗。input 非空时按单个文件预填源参数（文件面板入口）；
-// 为空时用工作区目录当源占位（没有工作区则保持默认值）。
+// openExtractForm 打开提取任务弹窗：填源与输出 → ctrl+r 探测 → 勾选流 → ctrl+s 创建。
+// input 非空时按单个文件预填源参数（文件面板入口）；为空时用工作区目录当源占位
+// （没有工作区则保持默认值）。
 func (m *model) openExtractForm(input string) tea.Cmd {
 	opt := command.DefaultOption()
 	if input != "" {
 		opt.InputPath = input
-		opt.InputFormat = strings.TrimPrefix(strings.ToLower(filepath.Ext(input)), ".")
+		opt.InputFormat = media.Ext(input)
 		opt.OutputPath = defaultOutputDir(filepath.Dir(input))
 	} else if m.wsDir != "" {
 		opt.InputPath = m.wsDir
@@ -284,8 +280,7 @@ func (m *model) startExtractProbe() tea.Cmd {
 	}
 	opt := m.collectExtractOption()
 	st.stop()
-	st.seq++
-	seq := st.seq
+	seq := st.seq.begin()
 	parent := m.ctx
 	if parent == nil {
 		parent = context.Background()
@@ -350,7 +345,7 @@ func probeExtractRows(ctx context.Context, opt command.VideoBatchOption) ([]extr
 // applyExtractProbe 收下探测结果；过期或弹窗已关闭的结果直接丢弃。
 func (m *model) applyExtractProbe(msg extractProbeMsg) tea.Cmd {
 	md := m.modal
-	if md == nil || md.kind != modalExtract || md.extract == nil || msg.seq != md.extract.seq {
+	if md == nil || md.kind != modalExtract || md.extract == nil || md.extract.seq.stale(msg.seq) {
 		return nil
 	}
 	st := md.extract
@@ -432,8 +427,7 @@ func (m *model) startExtractScan(opt command.VideoBatchOption, name string) tea.
 	sel := command.Selection{ExtractStreams: true}
 	m.createSel = sel
 	m.creating = true
-	m.createSeq++
-	seq := m.createSeq
+	seq := m.createSeq.begin()
 	if m.createCancel != nil {
 		m.createCancel()
 	}

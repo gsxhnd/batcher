@@ -45,7 +45,7 @@ func showTaskForm(m *model) {
 
 // showExtractForm 直接打开提取任务表单。提取入口在工作区，不在任务列表。
 func showExtractForm(m *model) {
-	_ = m.openExtractModal()
+	_ = m.openExtractForm("")
 }
 
 func pressCmd(m *model, s string) tea.Cmd {
@@ -1469,7 +1469,7 @@ func TestSavedTaskRemainsAfterRestart(t *testing.T) {
 
 	require.NotEmpty(t, again.roster)
 	// 状态和完成数不再写进标题，由列表行的状态胶囊渲染。
-	assert.Equal(t, "等待", batchRowStateText(again.roster[0].state))
+	assert.Equal(t, "等待", fileStateText(again.roster[0].state))
 	assert.Contains(t, ansi.Strip(again.rosterRowView(0, again.roster[0])), "等待")
 }
 
@@ -1540,12 +1540,8 @@ func taskModalText(m *model) string {
 }
 
 func findField(fields *[]field, key string) (*field, bool) {
-	for i := range *fields {
-		if (*fields)[i].def.key == key {
-			return &(*fields)[i], true
-		}
-	}
-	return nil, false
+	f, _ := fieldByKey(*fields, key)
+	return f, f != nil
 }
 
 // ctrl+d 删除光标所在的整组字幕（后缀/语言/标题/默认四个字段）：

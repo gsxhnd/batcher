@@ -329,6 +329,16 @@ func windowBounds(n, cur, h int) (start, end int) {
 	return start, end
 }
 
+// windowAround 在 total 行里开一个 size 行的滚动窗口，让 cursor 停在距窗口顶部
+// bias 行处；光标贴近头尾时窗口夹住不越界。返回 [start, end)。
+func windowAround(cursor, total, size, bias int) (start, end int) {
+	if total == 0 || size <= 0 {
+		return 0, 0
+	}
+	start = clamp(cursor-bias, 0, max(total-size, 0))
+	return start, min(start+size, total)
+}
+
 // windowRows 在固定行数 h 中返回一个让 rows[cur] 始终可见的滚动窗口。
 // rows 各元素不带换行。
 func windowRows(rows []string, cur int, h int) []string {
@@ -1057,7 +1067,7 @@ func miniBar(filled, width int) (plain, styled string) {
 
 // batchStatePill 返回主任务行末尾的状态胶囊。
 func batchStatePill(state string) (plain, styled string) {
-	text := batchRowStateText(state)
+	text := fileStateText(state)
 	plain = " " + text + " "
 	switch state {
 	case fileRunning:
@@ -1070,24 +1080,6 @@ func batchStatePill(state string) (plain, styled string) {
 		return plain, stateErrStyle.Render(plain)
 	default:
 		return plain, stateIdleStyle.Render(plain)
-	}
-}
-
-// batchRowStateText 是主任务行胶囊里的短状态词。
-func batchRowStateText(state string) string {
-	switch state {
-	case fileRunning:
-		return "执行中"
-	case filePaused:
-		return "已暂停"
-	case fileDone:
-		return "已完成"
-	case fileFailed:
-		return "失败"
-	case fileCanceled:
-		return "已取消"
-	default:
-		return "等待"
 	}
 }
 

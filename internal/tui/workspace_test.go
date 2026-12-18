@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/gsxhnd/batcher/internal/ffmpeg"
 	"github.com/gsxhnd/batcher/internal/task"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -540,4 +544,205 @@ func TestFSChainScansOnSignal(t *testing.T) {
 		names[f.name] = true
 	}
 	assert.True(t, names["new.mkv"], "监听信号触发的扫描要能列出新文件")
+}
+
+// TestWorkspaceClickMovesCursorOnly 点文件面板的行只移动文件面板光标，
+// 不牵动背后的任务列表；右键在文件面板不进入任务详情。
+func TestWorkspaceClickMovesCursorOnly(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 100, 30
+	m.resizePanes()
+	dir := wsFixture(t)
+	m.setWorkspace(dir)
+	applyScan(t, &m)
+	press(&m, "w")
+
+	// 行从 y=2 开始：点 y=3 就是第 2 个文件。
+	next, _ := m.Update(tea.MouseClickMsg{X: 2, Y: 3, Button: tea.MouseLeft})
+	m = next.(model)
+	next, _ = m.Update(tea.MouseReleaseMsg{X: 2, Y: 3, Button: tea.MouseLeft})
+	m = next.(model)
+	assert.Equal(t, 1, m.wsCursor)
+	assert.Equal(t, 0, m.fileCursor, "文件面板的点击不应牵动任务列表光标")
+
+	next, _ = m.Update(tea.MouseClickMsg{X: 2, Y: 3, Button: tea.MouseRight})
+	m = next.(model)
+	assert.False(t, m.outputFocus, "文件面板右键不进入任务详情")
+	assert.Equal(t, 1, m.wsCursor)
+}
+
+// TestCommonVideoExt 源后缀预填取第一个文件的后缀，取不到退回 mp4。
+func TestCommonVideoExt(t *testing.T) {
+	assert.Equal(t, "mkv", commonVideoExt([]wsFile{{name: "a.mkv"}, {name: "b.mp4"}}),
+		"混合后缀取第一个文件的后缀")
+	assert.Equal(t, "mkv", commonVideoExt([]wsFile{{name: "A.MKV"}}))
+	assert.Equal(t, "mp4", commonVideoExt(nil), "取不到后缀时退回 mp4")
+}
+
+// TestWorkspaceSuggestKeepsSelection 按 ↑/↓ 选中候选后，按键抬起事件（kitty 键盘协议）
+// 或光标移动都不能把选中冲掉；再按一次 ↓ 要能继续选到下一个候选。
+func TestWorkspaceSuggestKeepsSelection(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	press(&m, "W")
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "testdata", "1"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "testdata", "2"), 0o755))
+	f, _ := fieldByKey(m.modal.fields, "workspace_dir")
+	for _, r := range filepath.Join(dir, "testdata") + string(filepath.Separator) {
+		press(&m, string(r))
+	}
+	require.Len(t, m.wsSuggest, 2)
+
+	next, _ := m.Update(tea.KeyPressMsg{Code: tea.KeyDown})
+	m = next.(model)
+	assert.Equal(t, 0, m.wsSuggestIdx)
+	require.Equal(t, filepath.Join(dir, "testdata", "1"), f.Value())
+
+	next, _ = m.Update(tea.KeyReleaseMsg{Code: tea.KeyDown})
+	m = next.(model)
+	assert.Len(t, m.wsSuggest, 2, "按键抬起不能重算候选")
+	assert.Equal(t, 0, m.wsSuggestIdx, "按键抬起不能清掉选中")
+
+	press(&m, "left")
+	assert.Equal(t, 0, m.wsSuggestIdx, "移动光标不动文字，选中保留")
+
+	press(&m, "down")
+	assert.Equal(t, 1, m.wsSuggestIdx, "继续往下选到 2")
+	assert.Equal(t, filepath.Join(dir, "testdata", "2"), f.Value())
+
+	// 真的改了输入才重算并清掉选中。
+	next, _ = m.Update(tea.KeyPressMsg{Code: tea.KeyBackspace})
+	m = next.(model)
+	assert.Equal(t, -1, m.wsSuggestIdx, "输入变化后选中清掉，从头挑")
+}
+
+// TestWorkspaceAutoProbeSummary 扫描后自动探测视频，行内显示分辨率与时长；
+// 结果按 size/mtime 缓存：没变的文件不重探，变了才重探，坏文件也只探一次。
+func TestWorkspaceAutoProbeSummary(t *testing.T) {
+	isolatePresets(t)
+	defer func(old func(context.Context, string) (ffmpeg.MediaInfo, error)) { wsProbeFn = old }(wsProbeFn)
+	calls := map[string]int{}
+	wsProbeFn = func(_ context.Context, path string) (ffmpeg.MediaInfo, error) {
+		calls[path]++
+		if strings.HasSuffix(path, "bad.mp4") {
+			return ffmpeg.MediaInfo{}, errors.New("不是媒体")
+		}
+		return ffmpeg.MediaInfo{
+			Duration: 83 * time.Second,
+			Streams:  []ffmpeg.StreamInfo{{Kind: ffmpeg.StreamVideo, Width: 1920, Height: 1080}},
+		}, nil
+	}
+	m := newModel()
+	m.width, m.height = 100, 30
+	m.resizePanes()
+	dir := wsFixture(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "bad.mp4"), []byte("x"), 0o644))
+	m.setWorkspace(dir)
+
+	// 跑完扫描触发的探测链。
+	scan := m.scanWorkspace()
+	next, probe := m.Update(scan().(wsScanMsg))
+	m = next.(model)
+	for i := 0; probe != nil && i < 10; i++ {
+		next, probe = m.Update(probe().(tea.Msg))
+		m = next.(model)
+	}
+	assert.Contains(t, m.workspacePane(20), "1920x1080", "视频行内显示分辨率")
+	assert.Contains(t, m.workspacePane(20), "01:23", "视频行内显示时长")
+	assert.Equal(t, 1, calls[filepath.Join(dir, "a.mkv")])
+	assert.Equal(t, 1, calls[filepath.Join(dir, "bad.mp4")], "坏文件只探一次，不反复重试")
+	assert.NotContains(t, calls, filepath.Join(dir, "b.chi.ass"), "字幕不探测")
+
+	// 文件没变：重新扫描不再起探测。
+	next, probe = m.Update(m.scanWorkspace()().(wsScanMsg))
+	m = next.(model)
+	assert.Nil(t, probe, "缓存命中时探测链直接结束")
+	assert.Equal(t, 1, calls[filepath.Join(dir, "a.mkv")])
+
+	// 文件变了（追加内容）：重新扫描后重探。
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "a.mkv"), []byte("xxxx"), 0o644))
+	next, probe = m.Update(m.scanWorkspace()().(wsScanMsg))
+	m = next.(model)
+	require.NotNil(t, probe, "文件变化后要重新探测")
+	next, probe = m.Update(probe().(tea.Msg))
+	m = next.(model)
+	assert.Equal(t, 2, calls[filepath.Join(dir, "a.mkv")])
+}
+
+// TestWorkspaceTreeDisplay 文件面板按目录树显示递归的全部文件：
+// 目录默认折叠，enter 展开/折叠；目录行分组、树形连接线标出层级。
+func TestWorkspaceTreeDisplay(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 100, 30
+	m.resizePanes()
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "1", "sub"), 0o755))
+	for _, name := range []string{"1/a.mkv", "1/sub/b.mkv", "z.mkv"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte("x"), 0o644))
+	}
+	m.setWorkspace(dir)
+	applyScan(t, &m)
+	require.Len(t, m.wsFiles, 3)
+	press(&m, "w")
+
+	// 默认折叠：只见目录行和根下的文件。
+	pane := m.workspacePane(20)
+	assert.Contains(t, pane, "1/")
+	assert.Contains(t, pane, "z.mkv")
+	assert.NotContains(t, pane, "a.mkv", "默认折叠不显示子目录内容")
+	assert.NotContains(t, pane, "b.mkv")
+
+	// 光标停在目录行上，enter 展开第一层。
+	_, ok := m.focusedWsFile()
+	assert.False(t, ok, "光标在目录行上没有对应文件")
+	press(&m, "enter")
+	pane = m.workspacePane(20)
+	assert.Contains(t, pane, "a.mkv")
+	assert.Contains(t, pane, "sub/")
+	assert.NotContains(t, pane, "b.mkv", "嵌套目录同样默认折叠")
+
+	// 走到 sub/ 行再展开，b.mkv 出现且行序正确。
+	press(&m, "down") // a.mkv
+	press(&m, "down") // sub/
+	rows := m.wsTreeRows()
+	require.Equal(t, "sub/", rows[m.wsCursor].name)
+	press(&m, "enter")
+	pane = m.workspacePane(20)
+	lines := strings.Split(pane, "\n")
+	idx1 := indexLine(lines, "1/")
+	idxA := indexLine(lines, "a.mkv")
+	idxSub := indexLine(lines, "sub/")
+	idxB := indexLine(lines, "b.mkv")
+	idxZ := indexLine(lines, "z.mkv")
+	require.True(t, idx1 >= 0 && idxA > idx1 && idxSub > idxA && idxB > idxSub && idxZ > idxB,
+		"行序应为 1/ → a.mkv → sub/ → b.mkv → z.mkv")
+
+	// 回到 1/ 折叠，整个子树收起，根下的文件不受影响。
+	press(&m, "home")
+	rows = m.wsTreeRows()
+	require.Equal(t, "1/", rows[m.wsCursor].name)
+	press(&m, "enter")
+	pane = m.workspacePane(20)
+	assert.NotContains(t, pane, "a.mkv")
+	assert.NotContains(t, pane, "b.mkv")
+	assert.Contains(t, pane, "z.mkv")
+
+	// 重新展开后文件行仍可导航。
+	press(&m, "enter")
+	press(&m, "down")
+	f, ok := m.focusedWsFile()
+	require.True(t, ok)
+	assert.Equal(t, "a.mkv", f.name)
+}
+
+func indexLine(lines []string, want string) int {
+	for i, ln := range lines {
+		if strings.Contains(ansi.Strip(ln), want) {
+			return i
+		}
+	}
+	return -1
 }

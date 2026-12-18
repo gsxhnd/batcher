@@ -43,9 +43,8 @@ func (m *model) probeFocused(row rosterRow) (bool, tea.Cmd) {
 
 // openProbeModal 打开媒体信息弹窗并开始探测。
 func (m *model) openProbeModal(path string) tea.Cmd {
-	m.probeSeq++
-	seq := m.probeSeq
-	anim := m.showModal(&modal{kind: modalProbe, title: "媒体信息", probePath: path, probing: true, seq: seq})
+	seq := m.probeSeq.begin()
+	anim := m.showModal(&modal{kind: modalProbe, title: "媒体信息", probePath: path, probing: true})
 	m.resizeModal()
 	parent := m.ctx
 	if parent == nil {
@@ -62,7 +61,7 @@ func (m *model) openProbeModal(path string) tea.Cmd {
 // applyMediaInfo 收下探测结果；弹窗已关闭或已经换成另一次探测时直接丢弃。
 func (m *model) applyMediaInfo(msg mediaInfoMsg) tea.Cmd {
 	md := m.modal
-	if md == nil || md.kind != modalProbe || md.seq != msg.seq {
+	if md == nil || md.kind != modalProbe || m.probeSeq.stale(msg.seq) {
 		return nil
 	}
 	md.probing = false

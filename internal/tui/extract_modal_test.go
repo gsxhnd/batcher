@@ -23,9 +23,9 @@ func probeRows() []extractRow {
 func applyProbe(t *testing.T, m *model, rows []extractRow) {
 	t.Helper()
 	st := m.modal.extract
-	st.seq++
+	seq := st.seq.begin()
 	st.srcKey = extractSourceKey(m.modal.fields)
-	next, _ := m.Update(extractProbeMsg{seq: st.seq, rows: rows})
+	next, _ := m.Update(extractProbeMsg{seq: seq, rows: rows})
 	*m = next.(model)
 }
 
@@ -150,11 +150,11 @@ func TestExtractModalEscStopsProbe(t *testing.T) {
 	showExtractForm(&m)
 	st := m.modal.extract
 	st.probing = true
-	seq := st.seq
+	seq := int(st.seq)
 
 	press(&m, "esc")
 	assert.Nil(t, m.modal)
-	assert.Greater(t, st.seq, seq, "关闭时让还在路上的探测结果作废")
+	assert.Greater(t, int(st.seq), seq, "关闭时让还在路上的探测结果作废")
 	assert.False(t, st.probing)
 }
 

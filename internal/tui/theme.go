@@ -2,7 +2,10 @@ package tui
 
 import (
 	"image/color"
+	"strings"
 
+	"charm.land/bubbles/v2/progress"
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 )
 
@@ -316,96 +319,49 @@ var (
 
 // overlayPalette 把主题的强调色覆盖到明暗基底上。空字符串表示沿用基底，
 // 这样主题只需声明自己想改的几项，正文/边框/底色始终跟着终端背景走。
+// 可覆盖的字段集中列在下面一张表里，新增可换色字段时只改这一处。
 func overlayPalette(base, over palette) palette {
-	if over.accent != "" {
-		base.accent = over.accent
-	}
-	if over.accentHi != "" {
-		base.accentHi = over.accentHi
-	}
-	if over.progress != "" {
-		base.progress = over.progress
-	}
-	if over.progMid != "" {
-		base.progMid = over.progMid
-	}
-	if over.progHi != "" {
-		base.progHi = over.progHi
-	}
-	if over.label != "" {
-		base.label = over.label
-	}
-	if over.info != "" {
-		base.info = over.info
-	}
-	if over.ok != "" {
-		base.ok = over.ok
-	}
-	if over.err != "" {
-		base.err = over.err
-	}
-	if over.warn != "" {
-		base.warn = over.warn
-	}
-	if over.stepOk != "" {
-		base.stepOk = over.stepOk
-	}
-	if over.stepErr != "" {
-		base.stepErr = over.stepErr
-	}
-	if over.badgeBg != "" {
-		base.badgeBg = over.badgeBg
-	}
-	if over.okBg != "" {
-		base.okBg = over.okBg
-	}
-	if over.errBg != "" {
-		base.errBg = over.errBg
-	}
-	if over.runBg != "" {
-		base.runBg = over.runBg
-	}
-	if over.selectBg != "" {
-		base.selectBg = over.selectBg
-	}
-	if over.cmdProg != "" {
-		base.cmdProg = over.cmdProg
-	}
-	if over.cmdFlag != "" {
-		base.cmdFlag = over.cmdFlag
-	}
-	if over.cmdInput != "" {
-		base.cmdInput = over.cmdInput
-	}
-	if over.cmdCodec != "" {
-		base.cmdCodec = over.cmdCodec
-	}
-	if over.cmdFilter != "" {
-		base.cmdFilter = over.cmdFilter
-	}
-	if over.cmdMeta != "" {
-		base.cmdMeta = over.cmdMeta
-	}
-	if over.cmdOutput != "" {
-		base.cmdOutput = over.cmdOutput
+	for _, f := range []struct{ dst, src *string }{
+		{&base.accent, &over.accent},
+		{&base.accentHi, &over.accentHi},
+		{&base.progress, &over.progress},
+		{&base.progMid, &over.progMid},
+		{&base.progHi, &over.progHi},
+		{&base.label, &over.label},
+		{&base.info, &over.info},
+		{&base.ok, &over.ok},
+		{&base.err, &over.err},
+		{&base.warn, &over.warn},
+		{&base.stepOk, &over.stepOk},
+		{&base.stepErr, &over.stepErr},
+		{&base.badgeBg, &over.badgeBg},
+		{&base.okBg, &over.okBg},
+		{&base.errBg, &over.errBg},
+		{&base.runBg, &over.runBg},
+		{&base.selectBg, &over.selectBg},
+		{&base.cmdProg, &over.cmdProg},
+		{&base.cmdFlag, &over.cmdFlag},
+		{&base.cmdInput, &over.cmdInput},
+		{&base.cmdCodec, &over.cmdCodec},
+		{&base.cmdFilter, &over.cmdFilter},
+		{&base.cmdMeta, &over.cmdMeta},
+		{&base.cmdOutput, &over.cmdOutput},
+	} {
+		if *f.src != "" {
+			*f.dst = *f.src
+		}
 	}
 	return base
 }
 
 // paletteFor 按主题与终端背景算出最终配色，不改全局状态。
 func paletteFor(id themeID, isDark bool) palette {
-	base := darkPalette
-	over := themeSpec{}
-	if !isDark {
-		base = lightPalette
-	}
-	if spec, ok := themeByID(id); ok {
-		over = spec
-	}
+	spec, _ := themeByID(id)
+	base, over := lightPalette, spec.light
 	if isDark {
-		return overlayPalette(base, over.dark)
+		base, over = darkPalette, spec.dark
 	}
-	return overlayPalette(base, over.light)
+	return overlayPalette(base, over)
 }
 
 // applyTheme 应用指定主题，并重建全部样式。
@@ -436,3 +392,150 @@ func applyTheme(id themeID, isDark bool) {
 
 // col 把一个颜色字符串包成 lipgloss 颜色。
 func col(s string) color.Color { return lipgloss.Color(s) }
+
+// ---------- 组件随主题刷新 ----------
+
+// newProgressBar 按当前配色建一条进度条。
+func newProgressBar() progress.Model {
+	bar := progress.New(
+		progress.WithColors(progressStops()...),
+		progress.WithScaled(true),
+	)
+	bar.EmptyColor = col(cKeyBg)
+	bar.PercentageStyle = lipgloss.NewStyle().Foreground(col(cAccentHi)).Bold(true)
+	return bar
+}
+
+// applyBackground 按终端背景明暗切换整套配色，并刷新已经建好的组件样式。
+// 包级样式由 applyTheme 重建；进度条和输入框是按颜色快照建的，需要单独换一遍。
+// 主题选择保持不变，只调整明暗基底。
+func (m *model) applyBackground(isDark bool) {
+	if isDark == themeDark {
+		return
+	}
+	applyTheme(currentTheme, isDark)
+	m.refreshThemeComponents()
+}
+
+// refreshThemeComponents 在主题或明暗变化后刷新按颜色快照建好的组件。
+func (m *model) refreshThemeComponents() {
+	width := m.bar.Width()
+	m.bar = newProgressBar()
+	if width > 0 {
+		m.bar.SetWidth(width)
+	}
+	m.refreshFieldStyles()
+}
+
+// previewTheme 只切换内存中的主题并重建样式，不落库。选择器用 ↑/↓ 实时预览。
+func (m *model) previewTheme(id themeID) {
+	if _, ok := themeByID(id); !ok {
+		return
+	}
+	applyTheme(id, themeDark)
+	m.refreshThemeComponents()
+}
+
+// commitTheme 把当前主题写回数据库，让下次启动沿用选择。
+func (m *model) commitTheme() {
+	if m.db != nil {
+		if err := m.db.SetTheme(string(currentTheme)); err != nil {
+			m.setStatus("× 保存主题失败: " + err.Error())
+			return
+		}
+	}
+	if spec, ok := themeByID(currentTheme); ok {
+		m.setStatus("已切换主题：" + spec.name)
+	}
+}
+
+// refreshFieldStyles 让当前打开的弹窗（含入队确认背后保存的表单）用上新配色。
+func (m *model) refreshFieldStyles() {
+	for _, md := range []*modal{m.modal, m.modalTaskForm()} {
+		if md == nil {
+			continue
+		}
+		for i := range md.fields {
+			md.fields[i].input.SetStyles(fieldInputStyles())
+		}
+	}
+}
+
+// ---------- 主题选择弹窗 ----------
+
+// openThemeModal 打开主题选择器。打开前的主题先记下，esc 取消时还原，
+// 上下键移动光标只预览不落库，enter 才保存。
+func (m *model) openThemeModal() {
+	m.themeBefore = currentTheme
+	m.themeCursor = themeIndex(currentTheme)
+	m.showModal(&modal{kind: modalTheme, title: "主题", focus: m.themeCursor})
+}
+
+// updateThemeList 处理主题选择器按键：上下键实时预览，enter 保存，esc 还原。
+func (m *model) updateThemeList(key string) tea.Cmd {
+	n := len(themes)
+	switch key {
+	case "esc":
+		if m.themeBefore != currentTheme {
+			m.previewTheme(m.themeBefore)
+		}
+		m.modal = nil
+		return nil
+	case "up", "k":
+		if n > 0 {
+			m.themeCursor = (m.themeCursor - 1 + n) % n
+			m.previewTheme(themes[m.themeCursor].id)
+		}
+	case "down", "j":
+		if n > 0 {
+			m.themeCursor = (m.themeCursor + 1) % n
+			m.previewTheme(themes[m.themeCursor].id)
+		}
+	case "enter", "ctrl+s":
+		m.commitTheme()
+		m.modal = nil
+		return nil
+	}
+	if m.modal != nil && m.modal.kind == modalTheme {
+		m.modal.focus = m.themeCursor
+	}
+	return nil
+}
+
+// themeListContent 渲染主题列表：光标、选中标记、名称、说明与当前主题的配色预览块。
+func (m model) themeListContent() string {
+	cur := clamp(m.themeCursor, 0, len(themes)-1)
+	rows := make([]string, 0, len(themes))
+	for i, spec := range themes {
+		mark := "  "
+		if i == cur {
+			mark = "▸ "
+		}
+		label := spec.name
+		if spec.id == currentTheme {
+			label += "  " + checkedStyle.Render("● 使用中")
+		}
+		row := mark + label + "  " + descStyle.Render(spec.hint)
+		if i == cur {
+			row = selectedStyle.Render(row)
+		}
+		rows = append(rows, row)
+	}
+	var b strings.Builder
+	for _, line := range windowRows(rows, cur, len(rows)) {
+		b.WriteString(line + "\n")
+	}
+	b.WriteString("\n  " + descStyle.Render("配色预览：") + " " + themeSwatches() + "\n")
+	b.WriteString("  " + descStyle.Render("↑/↓ 切换预览 · enter 保存 · esc 还原") + "\n")
+	return b.String()
+}
+
+// themeSwatches 用当前主题的色带渲染一排色块，直观展示强调色、进度色与状态色。
+func themeSwatches() string {
+	colors := []string{cAccent, cProgress, cProgMid, cProgHi, cBadgeBg, cOk, cWarn, cErr}
+	var b strings.Builder
+	for _, c := range colors {
+		b.WriteString(lipgloss.NewStyle().Background(col(c)).Render("  "))
+	}
+	return b.String()
+}
