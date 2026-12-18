@@ -45,7 +45,7 @@ func showTaskForm(m *model) {
 
 // showExtractForm 直接打开提取任务表单。提取入口在工作区，不在任务列表。
 func showExtractForm(m *model) {
-	_ = m.openExtractForm("")
+	_ = m.openExtractForm(nil)
 }
 
 func pressCmd(m *model, s string) tea.Cmd {

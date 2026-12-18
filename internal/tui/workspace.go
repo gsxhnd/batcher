@@ -1031,18 +1031,23 @@ func commonVideoExt(files []wsFile) string {
 	return "mp4"
 }
 
-// openExtractModalForFile 用光标所在视频预填提取任务弹窗。提取一次只看一个文件。
+// openExtractModalForFile 用勾选的视频预填提取任务弹窗。
+// 一个都没勾时，光标所在的那一个视频就是单选。字幕和字体不参与提取。
 func (m *model) openExtractModalForFile() tea.Cmd {
-	f, ok := m.focusedWsFile()
+	videos, ok := m.wsVideosForTask()
 	if !ok {
 		m.setStatus("× 光标处没有文件")
 		return nil
 	}
-	if f.kind != "视频" {
-		m.setStatus("× 提取任务需要视频，把光标移到视频上")
+	if len(videos) == 0 {
+		m.setStatus("× 提取任务需要视频，把光标移到视频上或勾选视频")
 		return nil
 	}
-	return m.openExtractForm(f.path)
+	files := make([]string, len(videos))
+	for i, f := range videos {
+		files[i] = f.path
+	}
+	return m.openExtractForm(files)
 }
 
 // ---------- 自动探测 ----------

@@ -82,6 +82,64 @@ func TestExtractModalRejectsStaleProbe(t *testing.T) {
 	assert.Contains(t, m.modal.err, "重新探测")
 }
 
+func TestExtractModalMarksStaleProbeInView(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 100, 30
+	m.resizePanes()
+	showExtractForm(&m)
+	applyProbe(t, &m, probeRows())
+	require.False(t, extractStale(m.modal), "刚探测完不过期")
+
+	// 改了源参数后清单立刻标过期，不用等保存才报错。
+	f, _ := fieldByKey(m.modal.fields, "input_path")
+	f.input.SetValue("/v/other")
+	assert.True(t, extractStale(m.modal))
+	assert.Contains(t, m.modalView(), "过期")
+}
+
+func TestExtractProbeContinuesInBatches(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 100, 30
+	showExtractForm(&m)
+	st := m.modal.extract
+	seq := st.seq.begin()
+	st.probing = true
+
+	// 第一批带着 rest 回来：还没探完，探测链要续上。
+	next, cmd := m.Update(extractProbeMsg{seq: seq, rows: probeRows()[:1], rest: []string{"/v/b.mkv"}})
+	m = next.(model)
+	require.NotNil(t, cmd, "还有没探的文件要接着探")
+	assert.True(t, m.modal.extract.probing)
+	assert.Len(t, m.modal.extract.rows, 1)
+	assert.False(t, m.modal.extract.probed)
+
+	// 最后一批回来才收尾，焦点落到清单。
+	next, _ = m.Update(extractProbeMsg{seq: seq, rows: probeRows()[1:]})
+	m = next.(model)
+	assert.False(t, m.modal.extract.probing)
+	assert.True(t, m.modal.extract.probed)
+	assert.True(t, m.modal.extract.inList, "探测完焦点直接落到流清单")
+	assert.Len(t, m.modal.extract.rows, 3)
+}
+
+func TestExtractProbeDropsStaleContinuation(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	showExtractForm(&m)
+	st := m.modal.extract
+	seq := st.seq.begin()
+	st.probing = true
+	st.stop()
+
+	// esc 之后旧链的续探结果不再续链。
+	next, cmd := m.Update(extractProbeMsg{seq: seq, rows: probeRows()[:1], rest: []string{"/v/b.mkv"}})
+	m = next.(model)
+	assert.Nil(t, cmd)
+	assert.Empty(t, m.modal.extract.rows)
+}
+
 func TestExtractModalChecksStreamsAndSaves(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()

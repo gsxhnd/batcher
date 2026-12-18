@@ -180,6 +180,54 @@ func TestWorkspacePrefillCreates(t *testing.T) {
 	assert.Equal(t, filepath.Join(dir, "a.mkv"), f.resolved())
 	out, _ := fieldByKey(m.modal.fields, "output_path")
 	assert.Equal(t, filepath.Join(dir, "result"), out.resolved(), "输出占位从文件所在目录推导，不能拼到文件路径下")
+	assert.True(t, m.modal.extract.probing, "带着明确文件打开即自动探测")
+	press(&m, "esc")
+}
+
+func TestWorkspaceExtractUsesSelectedVideos(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 100, 30
+	dir := wsFixture(t)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "b.mp4"), []byte("x"), 0o644))
+	m.setWorkspace(dir)
+	applyScan(t, &m)
+	press(&m, "w")
+
+	at := func(name string) {
+		t.Helper()
+		for i, f := range m.wsFiles {
+			if f.name == name {
+				m.wsCursor = i
+				return
+			}
+		}
+		t.Fatalf("找不到 %s", name)
+	}
+	at("a.mkv")
+	press(&m, "space")
+	at("b.mp4")
+	press(&m, "space")
+
+	press(&m, "E")
+	require.Equal(t, modalExtract, m.modal.kind)
+	var got []string
+	for _, p := range m.modal.sourceFiles {
+		got = append(got, filepath.Base(p))
+	}
+	assert.ElementsMatch(t, []string{"a.mkv", "b.mp4"}, got, "勾选的视频都进提取，字幕不进来")
+	opt := m.collectExtractOption()
+	assert.ElementsMatch(t, m.modal.sourceFiles, opt.Inputs, "显式清单进规划，不再按目录扫描")
+	press(&m, "esc")
+
+	// 改了源路径就回到按目录扫描。
+	press(&m, "E")
+	require.Equal(t, modalExtract, m.modal.kind)
+	f, _ := fieldByKey(m.modal.fields, "input_path")
+	f.input.SetValue(dir + "/other")
+	m.syncExtractDefaults()
+	assert.Nil(t, m.modal.sourceFiles, "改了源路径丢掉勾选清单")
+	assert.Empty(t, m.collectExtractOption().Inputs)
 	press(&m, "esc")
 }
 

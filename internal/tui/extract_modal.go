@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -42,17 +43,22 @@ type extractState struct {
 	probed  bool     // 已完成一次探测
 	probing bool     // 探测进行中
 	seq     seqGen   // 探测序号：过期结果直接丢弃
+	ctx     context.Context
 	cancel  context.CancelFunc
 	srcKey  string // 探测时的源参数；改动后必须重新探测
 }
 
-// extractProbeMsg 是一次 ffprobe 探测的结果。
+// extractProbeMsg 是一批 ffprobe 探测的结果；rest 非空表示还有文件没探完。
 type extractProbeMsg struct {
 	seq   int
 	rows  []extractRow
 	notes []string
 	err   error
+	rest  []string // 还没探测的源文件；空表示探测结束
 }
+
+// extractProbeBatch 是一轮增量探测的文件数：串行链每轮干一小批，流清单逐行点亮。
+const extractProbeBatch = 3
 
 // stop 取消还在进行的探测，并让它的结果作废。
 func (st *extractState) stop() {
@@ -62,6 +68,7 @@ func (st *extractState) stop() {
 		st.cancel()
 		st.cancel = nil
 	}
+	st.ctx = nil
 }
 
 func (st *extractState) checkedCount() int {
@@ -100,16 +107,29 @@ func (st *extractState) picks() []command.ExtractPick {
 	return out
 }
 
-// openExtractForm 打开提取任务弹窗：填源与输出 → ctrl+r 探测 → 勾选流 → ctrl+s 创建。
-// input 非空时按单个文件预填源参数（文件面板入口）；为空时用工作区目录当源占位
-// （没有工作区则保持默认值）。
-func (m *model) openExtractForm(input string) tea.Cmd {
+// openExtractForm 打开提取任务弹窗：填源与输出 → 自动探测 → 勾选流 → ctrl+s 创建。
+// files 非空时按显式文件清单预填（文件面板入口，可能多个）；为空时用工作区目录当源占位
+// （没有工作区则保持默认值）。源路径非空时打开即自动探测，不必先按 ctrl+r。
+func (m *model) openExtractForm(files []string) tea.Cmd {
 	opt := command.DefaultOption()
-	if input != "" {
-		opt.InputPath = input
-		opt.InputFormat = media.Ext(input)
-		opt.OutputPath = defaultOutputDir(filepath.Dir(input))
-	} else if m.wsDir != "" {
+	sourceRoot := ""
+	switch {
+	case len(files) == 1:
+		opt.InputPath = files[0]
+		opt.InputFormat = media.Ext(files[0])
+		opt.OutputPath = defaultOutputDir(filepath.Dir(files[0]))
+		sourceRoot = files[0]
+	case len(files) > 1:
+		// 多个文件跨目录时按工作区目录当源路径，探测只处理勾选的清单。
+		root := m.wsDir
+		if root == "" {
+			root = filepath.Dir(files[0])
+		}
+		opt.InputPath = root
+		opt.InputFormat = media.Ext(files[0])
+		opt.OutputPath = defaultOutputDir(root)
+		sourceRoot = root
+	case m.wsDir != "":
 		opt.InputPath = m.wsDir
 		opt.OutputPath = defaultOutputDir(m.wsDir)
 	}
@@ -124,8 +144,8 @@ func (m *model) openExtractForm(input string) tea.Cmd {
 		case "output_path":
 			nf.useDefault(opt.OutputPath)
 		case "batch_name":
-			if input != "" {
-				nf.useDefault(media.Stem(input))
+			if len(files) == 1 {
+				nf.useDefault(media.Stem(files[0]))
 			} else {
 				nf.input.Placeholder = "留空则用源目录名"
 			}
@@ -134,8 +154,18 @@ func (m *model) openExtractForm(input string) tea.Cmd {
 		}
 		fields = append(fields, nf)
 	}
-	anim := m.showModal(&modal{kind: modalExtract, title: "提取任务", fields: fields, extract: &extractState{}})
-	return tea.Batch(focusField(m.modal.fields, 0), anim)
+	md := &modal{kind: modalExtract, title: "提取任务", fields: fields, extract: &extractState{}}
+	if len(files) > 1 {
+		md.sourceFiles = slices.Clone(files)
+		md.sourceRoot = sourceRoot
+	}
+	anim := m.showModal(md)
+	// 文件面板入口带着明确的源文件，打开即探测；空白表单留给用户先填源路径。
+	var probe tea.Cmd
+	if len(files) > 0 {
+		probe = m.startExtractProbe()
+	}
+	return tea.Batch(focusField(m.modal.fields, 0), anim, probe)
 }
 
 // syncExtractDefaults 让输出目录与队列名称的灰色占位跟随源目录。
@@ -155,6 +185,10 @@ func (m *model) syncExtractDefaults() {
 		case "batch_name":
 			name = &md.fields[i]
 		}
+	}
+	// 改了源路径就丢掉工作区勾选的清单，回到按路径扫描。
+	if len(md.sourceFiles) > 0 && filepath.Clean(input) != filepath.Clean(md.sourceRoot) {
+		md.sourceFiles = nil
 	}
 	if output != nil && output.Value() == "" {
 		output.useDefault(defaultOutputDir(input))
@@ -182,6 +216,12 @@ func extractSourceKey(fields []field) string {
 		recursive = f.checked
 	}
 	return input + "\x00" + format + "\x00" + strconv.FormatBool(recursive)
+}
+
+// extractStale 报告探测之后源参数是否又被改动：清单还停在旧结果上，得重新探测。
+func extractStale(md *modal) bool {
+	return md != nil && md.extract != nil && md.extract.probed &&
+		extractSourceKey(md.fields) != md.extract.srcKey
 }
 
 // updateExtractModal 处理提取任务弹窗里的按键：表单字段与流清单共用上下键。
@@ -271,7 +311,7 @@ func blurFields(fields []field) tea.Cmd {
 	return nil
 }
 
-// startExtractProbe 用 ffprobe 探测源目录里的每个文件有哪些流。
+// startExtractProbe 用 ffprobe 探测源文件里有哪些流。结果按批回报，流清单逐行点亮。
 func (m *model) startExtractProbe() tea.Cmd {
 	md := m.modal
 	st := md.extract
@@ -286,6 +326,7 @@ func (m *model) startExtractProbe() tea.Cmd {
 		parent = context.Background()
 	}
 	ctx, cancel := context.WithCancel(parent)
+	st.ctx = ctx
 	st.cancel = cancel
 	st.probing = true
 	st.probed = false
@@ -297,25 +338,39 @@ func (m *model) startExtractProbe() tea.Cmd {
 	md.err = ""
 	md.info = ""
 	return tea.Batch(func() tea.Msg {
-		rows, notes, err := probeExtractRows(ctx, opt)
-		return extractProbeMsg{seq: seq, rows: rows, notes: notes, err: err}
+		files, err := extractProbeFiles(ctx, opt)
+		if err != nil {
+			return extractProbeMsg{seq: seq, err: err}
+		}
+		return probeExtractBatch(ctx, seq, files)
 	}, m.startUIAnim())
 }
 
-// probeExtractRows 扫描源目录并逐个探测，只保留能提取的流（视频、音频、字幕、附件）。
-func probeExtractRows(ctx context.Context, opt command.VideoBatchOption) ([]extractRow, []string, error) {
+// extractProbeFiles 确定要探测的源文件：有显式清单只探清单，否则按目录扫描。
+func extractProbeFiles(ctx context.Context, opt command.VideoBatchOption) ([]string, error) {
+	if len(opt.Inputs) > 0 {
+		return slices.Clone(opt.Inputs), nil
+	}
 	videos, err := media.Videos(ctx, opt.InputPath, opt.OutputPath, opt.InputFormat, opt.Recursive)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(videos) == 0 {
-		return nil, nil, errors.New("未找到匹配的视频文件")
+		return nil, errors.New("未找到匹配的视频文件")
 	}
+	return videos, nil
+}
+
+// probeExtractBatch 探测 files 的前一小批，只保留能提取的流（视频、音频、字幕、附件）。
+// rest 是还没探的文件；空表示这一轮就是最后一批。
+func probeExtractBatch(ctx context.Context, seq int, files []string) extractProbeMsg {
+	n := min(len(files), extractProbeBatch)
+	batch, rest := files[:n], files[n:]
 	var rows []extractRow
 	var notes []string
-	for _, path := range videos {
+	for _, path := range batch {
 		if err := ctx.Err(); err != nil {
-			return nil, nil, err
+			return extractProbeMsg{seq: seq, err: err}
 		}
 		info, err := ffmpeg.Probe(ctx, path)
 		if err != nil {
@@ -336,41 +391,63 @@ func probeExtractRows(ctx context.Context, opt command.VideoBatchOption) ([]extr
 			notes = append(notes, filepath.Base(path)+" 里没有可提取的流")
 		}
 	}
-	if len(rows) == 0 {
-		return nil, notes, errors.New("探测完成，但没有可提取的流")
-	}
-	return rows, notes, nil
+	return extractProbeMsg{seq: seq, rows: rows, notes: notes, rest: rest}
 }
 
-// applyExtractProbe 收下探测结果；过期或弹窗已关闭的结果直接丢弃。
+// applyExtractProbe 收下一批探测结果；过期或弹窗已关闭的结果直接丢弃。
+// 还有 rest 就接着探下一批，全部完成后才把焦点交给清单。
 func (m *model) applyExtractProbe(msg extractProbeMsg) tea.Cmd {
 	md := m.modal
 	if md == nil || md.kind != modalExtract || md.extract == nil || md.extract.seq.stale(msg.seq) {
 		return nil
 	}
 	st := md.extract
+	if msg.err != nil {
+		st.probing = false
+		if st.cancel != nil {
+			st.cancel()
+			st.cancel = nil
+		}
+		st.ctx = nil
+		st.probed = false
+		st.notes = append(st.notes, msg.notes...)
+		md.err = msg.err.Error()
+		return nil
+	}
+	st.rows = append(st.rows, msg.rows...)
+	st.notes = append(st.notes, msg.notes...)
+	if len(msg.rest) > 0 {
+		ctx := st.ctx
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		seq := msg.seq
+		rest := msg.rest
+		return func() tea.Msg {
+			return probeExtractBatch(ctx, seq, rest)
+		}
+	}
 	st.probing = false
 	if st.cancel != nil {
 		st.cancel()
 		st.cancel = nil
 	}
-	if msg.err != nil {
+	st.ctx = nil
+	if len(st.rows) == 0 {
 		st.probed = false
-		st.notes = msg.notes
-		md.err = msg.err.Error()
+		md.err = "探测完成，但没有可提取的流"
 		return nil
 	}
-	st.rows = msg.rows
-	st.notes = msg.notes
 	st.probed = true
-	st.cursor = 0
+	st.cursor = clamp(st.cursor, 0, len(st.rows)-1)
 	md.err = ""
 	// 探测完直接把焦点交给清单，紧接着就能勾选。
-	st.inList = len(st.rows) > 0
+	st.inList = true
 	return blurFields(md.fields)
 }
 
 // collectExtractOption 读取表单里的源、输出与后缀；勾选的流另由 picks 填入。
+// 源路径还停在工作区勾选的原路径上时，只处理勾选的文件清单。
 func (m *model) collectExtractOption() command.VideoBatchOption {
 	md := m.modal
 	opt := command.VideoBatchOption{}
@@ -393,6 +470,7 @@ func (m *model) collectExtractOption() command.VideoBatchOption {
 			opt.ExtractSubFormat = f.Value()
 		}
 	}
+	opt.Inputs = md.keptInputs(opt.InputPath)
 	return opt
 }
 
@@ -403,7 +481,7 @@ func (m *model) saveExtractModal() tea.Cmd {
 	if md == nil || st == nil || m.creating {
 		return nil
 	}
-	if !st.probed || extractSourceKey(md.fields) != st.srcKey {
+	if !st.probed || extractStale(md) {
 		md.err = "源参数已改动或还没探测，请先按 ctrl+r 重新探测"
 		return nil
 	}
@@ -517,14 +595,18 @@ func (m model) extractModalView() string {
 	return m.drawModalBox(w, md.title, b.String(), -1)
 }
 
-// extractListHeader 是流清单的标题行：探测中、待探测、已探测三种状态。
+// extractListHeader 是流清单的标题行：探测中、待探测、已过期、已探测几种状态。
 func (m model) extractListHeader() string {
-	st := m.modal.extract
+	md := m.modal
+	st := md.extract
 	switch {
 	case st.probing:
-		return "  " + spinnerText(m.uiFrame) + " " + statusStyle.Render("正在用 ffprobe 探测源文件…")
+		return "  " + spinnerText(m.uiFrame) + " " +
+			statusStyle.Render(fmt.Sprintf("正在用 ffprobe 探测源文件…（已发现 %d 条流）", len(st.rows)))
 	case !st.probed:
 		return "  " + descStyle.Render("还没有探测：填好源路径与后缀，按 ctrl+r 探测源文件里有哪些流")
+	case extractStale(md):
+		return "  " + errorStyle.Render("源参数已改动，清单已过期：按 ctrl+r 重新探测")
 	}
 	return "  " + sectionTitleStyle.Render("流清单") + "  " +
 		descStyle.Render(fmt.Sprintf("已勾选 %d / 共 %d 条", st.checkedCount(), len(st.rows)))
@@ -572,9 +654,16 @@ func streamDetail(s ffmpeg.StreamInfo) string {
 		if s.Width > 0 && s.Height > 0 {
 			parts = append(parts, fmt.Sprintf("%dx%d", s.Width, s.Height))
 		}
+		if v := formatFrameRate(s.FrameRate); v != "" {
+			parts = append(parts, v)
+		}
 	case ffmpeg.StreamAudio:
 		if s.Channels > 0 {
-			parts = append(parts, fmt.Sprintf("%d 声道", s.Channels))
+			ch := fmt.Sprintf("%d 声道", s.Channels)
+			if s.ChannelLayout != "" {
+				ch += " " + s.ChannelLayout
+			}
+			parts = append(parts, ch)
 		}
 		if s.SampleRate > 0 {
 			parts = append(parts, fmt.Sprintf("%d Hz", s.SampleRate))
