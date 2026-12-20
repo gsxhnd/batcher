@@ -1392,13 +1392,13 @@ func (m model) modalFooterGroups() []footerGroup {
 		return []footerGroup{{hints: []string{"↑/↓ 滚动", "esc 关闭"}, level: footerKeep}}
 	case modalConfirm:
 		if len(m.modal.jobs) > 0 {
-			confirm := "ctrl+s 加入队列"
+			keep := []string{"ctrl+s 加入队列", "s 加入并开始", "esc 返回修改"}
 			if m.modal.editBatchID != "" {
-				confirm = "ctrl+s 保存修改"
+				keep = []string{"ctrl+s 保存修改", "esc 返回修改"}
 			}
 			return []footerGroup{
 				{hints: []string{"↑/↓ 选择", "enter 展开/收起"}, level: footerNav},
-				{hints: []string{confirm, "esc 返回修改"}, level: footerKeep},
+				{hints: keep, level: footerKeep},
 			}
 		}
 		if m.modal.vp.Height() > 0 {

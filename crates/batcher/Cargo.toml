@@ -1,0 +1,14 @@
+[package]
+name = "batcher"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "batcher"
+path = "src/main.rs"
+
+[dependencies]
+batcher-core = { workspace = true }
+batcher-gui = { workspace = true }
+batcher-tui = { workspace = true }

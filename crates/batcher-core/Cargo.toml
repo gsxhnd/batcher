@@ -1,0 +1,13 @@
+[package]
+name = "batcher-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+home = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sea-orm = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

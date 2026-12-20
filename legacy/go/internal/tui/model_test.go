@@ -1732,3 +1732,53 @@ func TestEditConfirmFailureKeepsTaskForm(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "用户修改", name.Value())
 }
+
+// TestEnqueueConfirmSStartsBatch 入队确认按 s 把任务加入队列并立即开始，同时清空工作区勾选。
+func TestEnqueueConfirmSStartsBatch(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 110, 30
+	m.resizePanes()
+	testQueue(t, &m)
+	showTaskForm(&m)
+	plan := testPlanOut(t, "a.mkv")
+	m.createSeq = 3
+	m.createSel = command.Selection{Convert: true}
+	m.wsSelected = map[string]bool{"stale": true}
+
+	next, _ := m.Update(createPlanMsg{seq: 3, plan: plan, name: ""})
+	m = next.(model)
+	require.NotNil(t, m.modal)
+	require.Equal(t, modalConfirm, m.modal.kind)
+	require.NotNil(t, m.modal.onStart)
+
+	hasStart := false
+	for _, g := range m.modalFooterGroups() {
+		for _, h := range g.hints {
+			if strings.Contains(h, "s 加入并开始") {
+				hasStart = true
+			}
+		}
+	}
+	assert.True(t, hasStart, "确认弹窗底栏给出 s 加入并开始提示")
+
+	press(&m, "s")
+	assert.Nil(t, m.modal)
+	assert.Empty(t, m.wsSelected, "入队成功后清空工作区勾选")
+	require.Len(t, m.queue.Copies(), 1)
+	assert.Contains(t, m.statusMsg, "开始")
+}
+
+// TestEnqueueConfirmEditHasNoStart 编辑任务的确认弹窗没有 s 加入并开始，避免改完直接开跑。
+func TestEnqueueConfirmEditHasNoStart(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 100, 30
+	showTaskForm(&m)
+	m.openEditEnqueueConfirm(testPlanOut(t, "a.mkv"), "b1", func(*model) tea.Cmd { return nil })
+	require.NotNil(t, m.modal)
+	assert.Nil(t, m.modal.onStart)
+	press(&m, "s")
+	require.NotNil(t, m.modal, "编辑确认里按 s 不生效")
+	press(&m, "esc")
+}

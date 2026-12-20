@@ -1,0 +1,13 @@
+[package]
+name = "batcher-tui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+batcher-core = { workspace = true }
+crossterm = { workspace = true }
+ratatui = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+unicode-width = { workspace = true }

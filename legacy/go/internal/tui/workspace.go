@@ -25,12 +25,13 @@ var (
 
 // wsFile 是文件面板里的一行：工作区内的一条视频、字幕或字体文件。
 type wsFile struct {
-	path  string
-	name  string
-	kind  string // 视频 / 字幕 / 字体
-	size  int64
-	mtime time.Time // 修改时间，自动探测缓存靠它识别文件变化
-	key   string    // 路径身份键（media.PathKey），扫描时算一次；渲染热路径不再逐行解析符号链接
+	path    string
+	name    string
+	kind    string // 视频 / 字幕 / 字体
+	size    int64
+	mtime   time.Time // 修改时间，自动探测缓存靠它识别文件变化
+	key     string    // 路径身份键（media.PathKey），扫描时算一次；渲染热路径不再逐行解析符号链接
+	product bool      // 位于默认输出目录 result/ 下：产物只能查看和探测，不能作为任务源
 }
 
 // wsStatus 是一个文件的任务状态汇总，按该文件全部子任务的最严重状态取。
@@ -80,8 +81,9 @@ func (m *model) scanWorkspace() tea.Cmd {
 	}
 }
 
-// scanWorkspaceFiles 列出工作区里的视频、字幕与字体文件。
+// scanWorkspaceFiles 列出工作区里的视频、字幕与字体文件（含 result/ 下的产物）。
 // 应用只读扫描用户指定的既有目录，不创建任何目录。
+// result/ 下的文件标记为产物：能在面板里查看与探测，但不参与批量任务源。
 func scanWorkspaceFiles(ctx context.Context, root string) ([]wsFile, bool, error) {
 	info, err := os.Stat(root)
 	if err != nil {
@@ -93,8 +95,7 @@ func scanWorkspaceFiles(ctx context.Context, root string) ([]wsFile, bool, error
 	if !info.IsDir() {
 		return nil, true, nil
 	}
-	// 默认输出目录 result/ 不算源文件，与文件监听的排除规则一致。
-	paths, err := media.WalkFiles(ctx, root, filepath.Join(root, "result"), true, func(name string) bool {
+	paths, err := media.WalkFiles(ctx, root, "", true, func(name string) bool {
 		return wsFileKind(name) != ""
 	})
 	if err != nil {
@@ -102,7 +103,12 @@ func scanWorkspaceFiles(ctx context.Context, root string) ([]wsFile, bool, error
 	}
 	files := make([]wsFile, 0, len(paths))
 	for _, p := range paths {
-		f := wsFile{path: p, name: filepath.Base(p), kind: wsFileKind(p)}
+		f := wsFile{
+			path:    p,
+			name:    filepath.Base(p),
+			kind:    wsFileKind(p),
+			product: wsIsProductPath(root, p),
+		}
 		if st, err := os.Stat(p); err == nil {
 			f.size = st.Size()
 			f.mtime = st.ModTime()
@@ -112,6 +118,15 @@ func scanWorkspaceFiles(ctx context.Context, root string) ([]wsFile, bool, error
 		files = append(files, f)
 	}
 	return files, false, nil
+}
+
+// wsIsProductPath 报告 path 是否在工作区默认输出目录 result/ 下。
+func wsIsProductPath(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return strings.HasPrefix(filepath.ToSlash(rel), "result/")
 }
 
 // wsFileKind 按后缀判断文件类别；不是要列的文件时返回空。
@@ -574,13 +589,22 @@ func listenFS(ctx context.Context, ch <-chan struct{}, gen int) tea.Cmd {
 
 // ---------- 文件面板 ----------
 
+// focusedWsRow 返回光标所在的树行；光标越界时返回 false。
+func (m model) focusedWsRow() (wsTreeRow, bool) {
+	rows := m.wsTreeRows()
+	if m.wsCursor < 0 || m.wsCursor >= len(rows) {
+		return wsTreeRow{}, false
+	}
+	return rows[m.wsCursor], true
+}
+
 // focusedWsFile 返回光标所在的工作区文件；光标停在目录行上时返回 false。
 func (m model) focusedWsFile() (wsFile, bool) {
-	rows := m.wsTreeRows()
-	if m.wsCursor < 0 || m.wsCursor >= len(rows) || rows[m.wsCursor].dir {
+	r, ok := m.focusedWsRow()
+	if !ok || r.dir {
 		return wsFile{}, false
 	}
-	return rows[m.wsCursor].file, true
+	return r.file, true
 }
 
 // wsRowAt 把屏幕格子换算成文件面板的行下标，几何与 rosterRowAt 一致：
@@ -677,11 +701,18 @@ func (m model) wsFileSelected(f wsFile) bool {
 	return ok && m.wsSelected[k]
 }
 
+// wsSelectable 报告这个文件能否作为任务源：result/ 下的产物只能查看和探测。
+func wsSelectable(f wsFile) bool { return !f.product }
+
 // wsToggleSelect 勾选或取消光标所在的文件。没勾任何文件时，创建用光标那一个（单选）。
 func (m *model) wsToggleSelect() {
 	f, ok := m.focusedWsFile()
 	if !ok {
 		m.setStatus("× 目录不参与勾选；按 enter 展开后勾选里面的文件")
+		return
+	}
+	if !wsSelectable(f) {
+		m.setStatus("× 产物只能查看，不能作为任务源")
 		return
 	}
 	k, ok := wsFileKey(f)
@@ -699,7 +730,7 @@ func (m *model) wsToggleSelect() {
 	m.wsSelected[k] = true
 }
 
-// wsToggleSelectAll 全选；已经全选时再按一次清空，回到单选。
+// wsToggleSelectAll 全选；已经全选时再按一次清空，回到单选。产物不参与勾选。
 func (m *model) wsToggleSelectAll() {
 	if len(m.wsFiles) == 0 {
 		return
@@ -710,23 +741,28 @@ func (m *model) wsToggleSelectAll() {
 	}
 	m.wsSelected = make(map[string]bool, len(m.wsFiles))
 	for _, f := range m.wsFiles {
+		if !wsSelectable(f) {
+			continue
+		}
 		if k, ok := wsFileKey(f); ok {
 			m.wsSelected[k] = true
 		}
 	}
 }
 
-// wsAllSelected 表示当前列出的文件都已勾上。
+// wsAllSelected 表示当前列出的可勾选文件都已勾上。
 func (m model) wsAllSelected() bool {
-	if len(m.wsFiles) == 0 || len(m.wsSelected) < len(m.wsFiles) {
-		return false
-	}
+	total := 0
 	for _, f := range m.wsFiles {
+		if !wsSelectable(f) {
+			continue
+		}
+		total++
 		if !m.wsFileSelected(f) {
 			return false
 		}
 	}
-	return true
+	return total > 0
 }
 
 // pruneWsSelection 丢掉扫描之后已经不在列表里的勾选。
@@ -744,7 +780,7 @@ func (m *model) pruneWsSelection() {
 }
 
 // wsVideosForTask 是这次创建要用的视频。
-// 一个都没勾时用光标所在文件（单选）；勾了就只用勾中的，并丢掉字幕和字体。
+// 一个都没勾时用光标所在文件（单选）；勾了就只用勾中的，并丢掉字幕、字体与产物。
 // ok 为假表示光标处没有文件。
 func (m model) wsVideosForTask() (videos []wsFile, ok bool) {
 	var picked []wsFile
@@ -763,7 +799,7 @@ func (m model) wsVideosForTask() (videos []wsFile, ok bool) {
 	}
 	videos = make([]wsFile, 0, len(picked))
 	for _, f := range picked {
-		if f.kind == "视频" {
+		if f.kind == "视频" && wsSelectable(f) {
 			videos = append(videos, f)
 		}
 	}
@@ -943,7 +979,8 @@ func fitTreePrefix(prefix string, budget int) string {
 	return "…" + string(runes[len(runes)-(budget-1):])
 }
 
-// wsRowLine 画文件面板的一行：树形连接线 + 状态点 + 类别 + 文件名 + 大小 + 输出已存在标记。
+// wsRowLine 画文件面板的一行：树形连接线 + 状态点 + 类别 + 文件名 + 摘要 + 大小 + 输出已存在标记。
+// 宽度不够时先压树线、再缩短摘要，文件名至少保 8 格，大小列始终可见。
 func (m model) wsRowLine(r wsTreeRow, focused bool) string {
 	f := r.file
 	st := m.wsStatusOf(f)
@@ -958,10 +995,9 @@ func (m model) wsRowLine(r wsTreeRow, focused bool) string {
 	}
 	boxW := m.wsBoxW()
 	sizeW := 9
-	summary := m.wsProbes[f.path].summary
-	sumW := 0
-	if summary != "" {
-		sumW = lipgloss.Width(summary) + 1
+	kindText := f.kind
+	if f.product {
+		kindText = "产物"
 	}
 	// 固定开销：缩进 2 + 复选框 3 + 空格与状态点 3 + 类别 4 + 空格 1；
 	// 有「输出已存在」标记时再预留它的宽度，标记才不会被截断。
@@ -969,21 +1005,27 @@ func (m model) wsRowLine(r wsTreeRow, focused bool) string {
 	if st.outExists {
 		outW = 13
 	}
-	// 树线先压进预算（深嵌套从左侧省略成「…└」），再按剩余给文件名定宽。
-	prefixW := lipgloss.Width(r.prefix)
-	maxPrefix := max(boxW-sizeW-13-sumW-outW-8, 4)
-	prefix := fitTreePrefix(r.prefix, maxPrefix)
-	prefixW = lipgloss.Width(prefix)
-	nameW := max(boxW-sizeW-13-prefixW-sumW-outW, 8)
-	// 文件名补齐到固定宽度；放不下时只保证名字完整，
-	// 大小列可能随缩进右移，但绝不吃掉文件名。
+	avail := boxW - sizeW - outW - 13
+	// 树线先压进预算（深嵌套从左侧省略成「…└」），给文件名与摘要留空间。
+	prefix := fitTreePrefix(r.prefix, max(avail-8-1, 4))
+	prefixW := lipgloss.Width(prefix)
+	remain := max(avail-prefixW, 8)
+	// 摘要优先保分辨率与轨道数量，宽度不够时截断，不挤掉文件名与大小列。
+	sumText, sumW := "", 0
+	if s := m.wsProbes[f.path].summary; s != "" {
+		if room := remain - 8; room > 1 {
+			sumText = truncateText(s, room-1)
+			if sumText != "" {
+				sumW = lipgloss.Width(sumText) + 1
+			}
+		}
+	}
+	nameW := max(remain-sumW, 8)
 	name := fitCells(truncateText(f.name, nameW), nameW)
 	text := lead + treeStyle.Render(prefix) + box + " " + markStyle.Render(mark) + " " +
-		descStyle.Render(f.kind) + " " + name
-	if summary != "" {
-		text += fitCells(" "+descStyle.Render(summary), sumW)
-	} else {
-		text += strings.Repeat(" ", sumW)
+		descStyle.Render(kindText) + " " + name
+	if sumText != "" {
+		text += " " + descStyle.Render(sumText)
 	}
 	if pad := boxW - sizeW - outW - lipgloss.Width(text); pad > 0 {
 		text += strings.Repeat(" ", pad)
@@ -1025,9 +1067,19 @@ func wsMark(st wsStatus) (string, lipgloss.Style) {
 
 // ---------- 从文件面板创建任务 ----------
 
-// openTaskFromWorkspace 用勾选的视频打开新建任务表单。
-// 一个都没勾时，光标所在的那一个视频就是单选。字幕和字体不会变成输入。
+// openTaskFromWorkspace 用勾选或光标所在的视频打开新建任务表单。
+// 勾选的视频优先；一个都没勾时，光标所在的视频是单选，光标在目录行上则该目录整批创建（目录扫描模式）。
+// 字幕、字体和 result/ 下的产物不会变成输入。
 func (m *model) openTaskFromWorkspace() tea.Cmd {
+	if len(m.wsSelected) == 0 {
+		if r, ok := m.focusedWsRow(); ok && r.dir {
+			return m.openTaskFromDir(r.key)
+		}
+		if f, ok := m.focusedWsFile(); ok && !wsSelectable(f) {
+			m.setStatus("× 产物只能查看，不能作为任务源")
+			return nil
+		}
+	}
 	videos, ok := m.wsVideosForTask()
 	if !ok {
 		m.setStatus("× 光标处没有文件")
@@ -1054,6 +1106,62 @@ func (m *model) openTaskFromWorkspace() tea.Cmd {
 	return m.openTaskForm(opt, command.Selection{}, "", "")
 }
 
+// openTaskFromDir 在目录行上按 a：以整个目录为输入（目录扫描模式）批量创建任务。
+// 源后缀取目录下视频里最常见的后缀；目录下没有直接子级视频时给出提示。
+func (m *model) openTaskFromDir(dir string) tea.Cmd {
+	videos := m.wsDirVideos(dir)
+	if len(videos) == 0 {
+		m.setStatus("× 该目录下没有视频")
+		return nil
+	}
+	opt := command.DefaultOption()
+	opt.InputPath = dir
+	opt.InputFormat = dominantVideoExt(videos)
+	opt.OutputPath = defaultOutputDir(dir)
+	return m.openTaskForm(opt, command.Selection{}, "", "")
+}
+
+// wsDirVideos 返回目录直接子级里的源视频（不含 result/ 产物）。
+func (m model) wsDirVideos(dir string) []wsFile {
+	clean := filepath.Clean(dir)
+	var out []wsFile
+	for _, f := range m.wsFiles {
+		if !wsSelectable(f) || f.kind != "视频" {
+			continue
+		}
+		if filepath.Clean(filepath.Dir(f.path)) == clean {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+// dominantVideoExt 返回这批视频里出现最多的后缀；数量相同时取最先出现的。
+func dominantVideoExt(files []wsFile) string {
+	counts := map[string]int{}
+	var order []string
+	for _, f := range files {
+		ext := media.Ext(f.name)
+		if ext == "" {
+			continue
+		}
+		if counts[ext] == 0 {
+			order = append(order, ext)
+		}
+		counts[ext]++
+	}
+	best := ""
+	for _, ext := range order {
+		if counts[ext] > counts[best] {
+			best = ext
+		}
+	}
+	if best == "" {
+		return "mp4"
+	}
+	return best
+}
+
 // commonVideoExt 是这批视频的源后缀预填值：取第一个文件自己的后缀，取不到退回 mp4。
 // 一次勾选多种后缀时也用它填表单；规划按每个文件自己的路径处理，不被这个值带偏。
 func commonVideoExt(files []wsFile) string {
@@ -1065,23 +1173,22 @@ func commonVideoExt(files []wsFile) string {
 	return "mp4"
 }
 
-// openExtractModalForFile 用勾选的视频预填提取任务弹窗。
-// 一个都没勾时，光标所在的那一个视频就是单选。字幕和字体不参与提取。
+// openExtractModalForFile 提取光标所在的视频：只处理这一个文件，不看勾选，避免之前的批量勾选劫持单文件提取。
 func (m *model) openExtractModalForFile() tea.Cmd {
-	videos, ok := m.wsVideosForTask()
+	f, ok := m.focusedWsFile()
 	if !ok {
-		m.setStatus("× 光标处没有文件")
+		m.setStatus("× 把光标移到要提取的视频上再按 E")
 		return nil
 	}
-	if len(videos) == 0 {
-		m.setStatus("× 提取任务需要视频，把光标移到视频上或勾选视频")
+	if !wsSelectable(f) {
+		m.setStatus("× 产物只能查看，不能作为提取源")
 		return nil
 	}
-	files := make([]string, len(videos))
-	for i, f := range videos {
-		files[i] = f.path
+	if f.kind != "视频" {
+		m.setStatus("× 提取任务需要视频，把光标移到视频上再按 E")
+		return nil
 	}
-	return m.openExtractForm(files)
+	return m.openExtractForm([]string{f.path})
 }
 
 // wsInfoMaxFiles 是右栏一次最多展开几个文件的探测数据，超出的只报个数。
@@ -1146,6 +1253,9 @@ func (m model) wsFileInfoBlock(f wsFile) string {
 	var b strings.Builder
 	b.WriteString("  " + titleMarkStyle.Render("◈") + " " + normalStyle.Render(f.name) + "\n")
 	meta := f.kind + " · " + humanSize(f.size)
+	if f.product {
+		meta = "产物 · " + meta
+	}
 	if !f.mtime.IsZero() {
 		meta += " · " + f.mtime.Format("2006-01-02 15:04")
 	}
@@ -1260,7 +1370,7 @@ func (m *model) probeWsBatch(seq int) tea.Cmd {
 	}
 }
 
-// wsProbeFile 探测一个文件，返回完整探测结果与行内摘要（分辨率 · 时长）。
+// wsProbeFile 探测一个文件，返回完整探测结果与行内摘要（分辨率 · 音/字幕轨数 · 时长）。
 // 探测失败或读不出信息时两者都为空，行内不显示任何东西。
 func wsProbeFile(ctx context.Context, path string) (*ffmpeg.MediaInfo, string) {
 	info, err := wsProbeFn(ctx, path)
@@ -1268,11 +1378,28 @@ func wsProbeFile(ctx context.Context, path string) (*ffmpeg.MediaInfo, string) {
 		return nil, ""
 	}
 	var parts []string
+	videos, audios, subtitles, attachments := 0, 0, 0, 0
 	for _, s := range info.Streams {
-		if s.Kind == ffmpeg.StreamVideo && s.Width > 0 && s.Height > 0 {
-			parts = append(parts, fmt.Sprintf("%dx%d", s.Width, s.Height))
-			break
+		switch s.Kind {
+		case ffmpeg.StreamVideo:
+			videos++
+			if videos == 1 && s.Width > 0 && s.Height > 0 {
+				parts = append(parts, fmt.Sprintf("%dx%d", s.Width, s.Height))
+			}
+		case ffmpeg.StreamAudio:
+			audios++
+		case ffmpeg.StreamSubtitle:
+			subtitles++
+		case ffmpeg.StreamAttachment:
+			attachments++
 		}
+	}
+	if videos > 0 {
+		tracks := fmt.Sprintf("音%d 字%d", audios, subtitles)
+		if attachments > 0 {
+			tracks += fmt.Sprintf(" 附%d", attachments)
+		}
+		parts = append(parts, tracks)
 	}
 	if info.Duration > 0 {
 		parts = append(parts, formatClock(info.Duration, false))

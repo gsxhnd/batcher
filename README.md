@@ -54,10 +54,10 @@ go run ./cmd/batcher
 
 ## 数据存储
 
-任务和自定义预设都写在 **可执行文件所在目录的 `batcher.db`**（[bbolt](https://github.com/etcd-io/bbolt)），和程序放在一起，拷走可执行文件时把这个文件一并带走。环境变量 `BATCHER_DATA_DIR` 可改这个目录。
+任务、自定义预设和 GUI 的 shell 配置统一写在**用户目录的 `~/.config/batcher/`**（多平台一致）：数据库是 `batcher.db`（SQLite，通过 SeaORM 访问），GUI 配置是 `shell.conf`。环境变量 `BATCHER_DATA_DIR` 可改这个目录。
 
 - 内置预设：第一次打开数据库且还没有预设记录时写入 `batcher.db`。记录已经存在就不再插入，所以删掉或改过的预设会保留。
-- 第一次打开数据库时，如果可执行文件目录下还有旧的 `presets/advance_presets.json`，会导入一次。之后以数据库为准。
+- 第一次打开数据库时，如果数据目录下还有旧的 `presets/advance_presets.json`，会导入一次。之后以数据库为准。
 - 输出目录只在任务真正执行时创建。规划阶段不写文件、不建目录、也不调用 ffmpeg。
 
 ## 测试

@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/gsxhnd/batcher/internal/ffmpeg"
 	"github.com/stretchr/testify/assert"
@@ -253,4 +254,44 @@ func TestExtractModalViewKeepsRowWidths(t *testing.T) {
 	for _, line := range strings.Split(m.modalView(), "\n") {
 		assert.LessOrEqual(t, lipgloss.Width(line), m.extractModalSize(), "探测中的行宽不能超过盒子宽度")
 	}
+}
+
+// TestExtractModalAutoReprobesOnSourceEdit 改源参数后延迟自动重探；过期序号的重探信号不生效。
+func TestExtractModalAutoReprobesOnSourceEdit(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 100, 30
+	showExtractForm(&m)
+	applyProbe(t, &m, probeRows())
+	st := m.modal.extract
+	require.True(t, st.probed)
+
+	// 先从流清单回到表单字段，再改源路径。
+	st.inList = false
+	idx := -1
+	for i, f := range m.modal.fields {
+		if f.def.key == "input_path" {
+			idx = i
+			break
+		}
+	}
+	require.GreaterOrEqual(t, idx, 0)
+	m.modal.focus = idx
+	focusField(m.modal.fields, idx)
+	next, cmd := m.Update(tea.KeyPressMsg{Text: "x", Code: 'x'})
+	m = next.(model)
+	assert.NotNil(t, cmd, "改源参数后安排延迟重探")
+	assert.True(t, extractStale(m.modal))
+	seq := int(st.debounce)
+
+	next, old := m.Update(extractReprobeMsg{seq: seq - 1})
+	m = next.(model)
+	assert.Nil(t, old)
+	assert.False(t, st.probing, "过期序号的重探信号被忽略")
+
+	next, probeCmd := m.Update(extractReprobeMsg{seq: seq})
+	m = next.(model)
+	assert.NotNil(t, probeCmd)
+	assert.True(t, st.probing, "到点自动开始重新探测")
+	press(&m, "esc")
 }

@@ -660,6 +660,15 @@ func (m *model) copyShownCommand() tea.Cmd {
 
 // enqueue 把计划交给任务队列。入队后停在等待，需在主任务上按 x 开始。
 func (m *model) enqueue(plan *command.BatchPlan, sel command.Selection) tea.Cmd {
+	return m.enqueuePlan(plan, sel, false)
+}
+
+// enqueueAndStart 入队后立即开始执行；当前有任务在跑时排到它结束之后。
+func (m *model) enqueueAndStart(plan *command.BatchPlan, sel command.Selection) tea.Cmd {
+	return m.enqueuePlan(plan, sel, true)
+}
+
+func (m *model) enqueuePlan(plan *command.BatchPlan, sel command.Selection, start bool) tea.Cmd {
 	if m.queue == nil {
 		m.setStatus("× 队列未就绪，请重启程序")
 		return nil
@@ -669,10 +678,25 @@ func (m *model) enqueue(plan *command.BatchPlan, sel command.Selection) tea.Cmd 
 		m.setStatus("× 入队失败: " + err.Error())
 		return nil
 	}
+	// 入队成功后清空工作区勾选，避免残留勾选影响下一次单文件操作。
+	m.wsSelected = nil
+	label := fmt.Sprintf("（%d 个任务）", len(b.Items))
 	if name := strings.TrimSpace(plan.Name); name != "" {
-		m.setStatus(fmt.Sprintf("已加入队列「%s」（%d 个任务），在该任务上按 x 开始", name, len(b.Items)))
+		label = fmt.Sprintf("「%s」（%d 个任务）", name, len(b.Items))
+	}
+	if start {
+		busy := m.running || m.pausedBatch != ""
+		if err := m.queue.Start(b.ID); err != nil {
+			m.setStatus("已加入队列" + label + "，开始失败: " + err.Error())
+			return nil
+		}
+		if busy {
+			m.setStatus("已加入队列" + label + "，当前任务结束后开始")
+		} else {
+			m.setStatus("已加入队列" + label + "并开始执行")
+		}
 		return nil
 	}
-	m.setStatus(fmt.Sprintf("已加入任务队列（%d 个任务），在该任务上按 x 开始", len(b.Items)))
+	m.setStatus("已加入队列" + label + "，在该任务上按 x 开始")
 	return nil
 }

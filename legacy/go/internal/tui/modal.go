@@ -62,7 +62,9 @@ type modal struct {
 	vp           viewport.Model // 长内容弹窗的滚动视口（帮助、入队确认等）
 	// onConfirm 确认回调：由打开处捕获需要的下标等上下文，内部完成变更并清理弹窗。
 	onConfirm func(*model) tea.Cmd
-	returnTo  modalReturn
+	// onStart 是入队确认里按 s 的回调：入队后立即开始执行；编辑任务时为空。
+	onStart  func(*model) tea.Cmd
+	returnTo modalReturn
 	// taskForm 是入队确认要返回的新建任务表单；为 nil 时 esc 直接关闭。
 	taskForm *modal
 	// renameID 是重命名弹窗要修改的主任务 ID。
@@ -279,8 +281,8 @@ func helpText() string {
 			helpDescStyle.Render(v) + "\n")
 	}
 
-	row("a", "在工作区用选中的视频创建任务；没勾选时用光标所在的那一个。执行中也可以创建")
-	row("E", "在工作区提取光标所在的视频；任务列表里不创建")
+	row("a", "在工作区创建任务：有勾选用勾选的视频；光标在目录行上则整目录批量创建；停在文件上且没勾选时用光标那一个。执行中也可以创建")
+	row("E", "在工作区提取光标所在的视频（只提取这一个，不看勾选）；任务列表里不创建")
 	row("w", "在任务列表与工作区文件面板之间切换")
 	row("W", "指定工作区目录：一个已存在的文件夹，不创建")
 	row("i", "查看光标所在任务源文件的媒体信息（ffprobe）")
@@ -317,7 +319,7 @@ func helpText() string {
 	row("ctrl+n / ctrl+d", "增加或删除一条字幕")
 	row("字幕组", "多条字幕时，没选中的组收成一行，移到该行展开")
 	row("ctrl+s", "生成任务并进入确认；确认弹窗里再按一次，把任务加入队列")
-	row("确认入队", "子任务默认全部展开，↑/↓ 选择，enter 收起或展开")
+	row("确认入队", "子任务默认全部展开，↑/↓ 选择，enter 收起或展开；ctrl+s 加入队列，s 加入并开始")
 	row("esc", "确认入队时返回创建表单；预设列表里收起列表；其余取消创建")
 
 	section("转码预设")
@@ -330,7 +332,7 @@ func helpText() string {
 
 	section("提取任务")
 	row("E", "打开提取任务弹窗；填好源路径后按 ctrl+r 探测")
-	row("ctrl+r", "用 ffprobe 探测源文件里有哪些流；改了源参数要重新探测")
+	row("ctrl+r", "用 ffprobe 探测源文件里有哪些流；改源参数后会自动重新探测，也可按 ctrl+r 立即探测")
 	row("space", "勾选/取消光标所在的那条流；ctrl+a 全选或全不选")
 	row("↑/↓", "在表单字段与流清单之间移动")
 	row("ctrl+s", "按勾选的流生成提取任务并进入入队确认")
@@ -341,15 +343,15 @@ func helpText() string {
 	row("↑/↓", "在目录候选里移动，选中的立即填进输入框；支持 ~ 开头的主目录路径")
 	row("tab", "先补全到候选们的公共前缀；补不动时进入选中目录并列出它的子目录")
 	row("w", "左栏在任务列表与文件面板之间切换")
-	row("文件面板", "按目录树列出工作区递归的全部视频、字幕与字体文件，带任务状态标记和勾选框")
+	row("文件面板", "按目录树列出工作区递归的全部视频、字幕、字体与 result/ 下的产物（产物只读，不能作为任务源），带任务状态标记和勾选框")
 	row("↑/↓", "在目录与文件之间移动；i 探测光标所在文件")
 	row("enter", "展开/折叠光标所在目录（默认折叠）")
-	row("space", "勾选或取消光标所在文件，可以多选")
-	row("ctrl+a", "全选；已经全选时再按一次全部取消，回到单选")
-	row("a", "用勾选的视频创建任务；一个都没勾时，用光标所在的视频")
-	row("E", "提取光标所在的视频，一次一个")
-	row("自动探测", "视频文件扫描后自动 ffprobe，行内显示分辨率与时长；i 看完整媒体信息")
-	row("自动刷新", "外部新增、删除、重命名文件后面板自动跟上；不做删除操作")
+	row("space", "勾选或取消光标所在文件，可以多选；产物不能勾选")
+	row("ctrl+a", "全选可勾选文件；已经全选时再按一次全部取消，回到单选")
+	row("a", "光标在目录行上按 a 以整个目录批量创建任务；在文件上按 a 用勾选或光标视频创建，入队成功后勾选自动清空")
+	row("E", "提取光标所在的视频，只处理这一个文件")
+	row("自动探测", "视频文件扫描后自动 ffprobe，行内显示分辨率、音/字幕轨数与时长；i 看完整媒体信息")
+	row("自动刷新", "外部新增、删除、重命名文件后面板自动跟上，批次结束后主动重扫把 result/ 产物带进来；不做删除操作")
 	if version != "" || buildDate != "" || gitCommit != "" {
 		section("构建信息")
 		if version != "" {
@@ -511,6 +513,11 @@ func (m *model) updateModalInput(msg tea.Msg) tea.Cmd {
 		m.syncTaskDefaults()
 	case modalExtract:
 		m.syncExtractDefaults()
+		if f.input.Value() != before && extractSourceField(f.def.key) {
+			if tick := m.scheduleExtractReprobe(); tick != nil {
+				cmd = tea.Batch(cmd, tick)
+			}
+		}
 	case modalWorkspace:
 		// 只有输入内容真的变了（含粘贴）才重算目录候选并清掉选中；
 		// 光标移动等不动文字的消息保留当前选中，否则 ↑/↓ 选到一半会被冲掉。
@@ -564,7 +571,7 @@ func (m *model) updateConfirmModal(key tea.KeyPressMsg, msg tea.Msg) tea.Cmd {
 	return nil
 }
 
-// updateEnqueueConfirm 在入队确认里移动和展开子任务。enter 只切换展开，ctrl+s 才加入队列。
+// updateEnqueueConfirm 在入队确认里移动和展开子任务。enter 只切换展开，ctrl+s 加入队列，s 加入并开始。
 func (m *model) updateEnqueueConfirm(key tea.KeyPressMsg, msg tea.Msg) tea.Cmd {
 	md := m.modal
 	switch key.String() {
@@ -576,6 +583,12 @@ func (m *model) updateEnqueueConfirm(key tea.KeyPressMsg, msg tea.Msg) tea.Cmd {
 		m.modal = nil
 		if md.onConfirm != nil {
 			return md.onConfirm(m)
+		}
+		return nil
+	case "s":
+		if md.editBatchID == "" && md.onStart != nil {
+			m.modal = nil
+			return md.onStart(m)
 		}
 		return nil
 	case "esc", "n":

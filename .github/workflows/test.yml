@@ -1,7 +1,6 @@
 name: Test
 
 on:
-  # 所有 PR 都运行检查，避免问题合并后才发现。
   pull_request:
     paths-ignore:
       - "docs/**"
@@ -20,70 +19,14 @@ on:
 
 jobs:
   Test:
-    name: Test
-    strategy:
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: Rust workspace tests
+    runs-on: ubuntu-latest
     steps:
-      - name: Check out code into the Go module directory
-        uses: actions/checkout@v7
-      - name: Set up Go
-        uses: actions/setup-go@v6
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          go-version-file: go.mod
-
-      - name: Install ffmpeg
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg
-          ffmpeg -version
-
-      - name: Install ffmpeg
-        if: runner.os == 'Windows'
-        run: choco install ffmpeg -y
-
-      - name: Install ffmpeg
-        if: runner.os == 'macOS'
-        run: |
-          brew install ffmpeg
-          ffmpeg -version
-
+          components: rustfmt
+      - name: Format check
+        run: cargo fmt --all -- --check
       - name: Test
-        # Windows 默认 shell 是 pwsh，它会把 -coverprofile=coverage.out 按点号拆成
-        # 两个参数，go test 因此把 .out 当成不存在的包报
-        # "no required module provides package .out"（PowerShell/PowerShell#6291）。
-        # 三个平台统一固定 bash（Windows runner 自带 Git Bash）避开该解析问题。
-        shell: bash
-        run: go test -race -coverprofile=coverage.out -covermode=atomic ./internal/... ./cmd/batcher/...
-
-      - name: Build and vet
-        run: |
-          go build ./...
-          go vet ./...
-
-      - name: Check formatting
-        if: runner.os == 'Linux'
-        run: test -z "$(gofmt -l internal cmd)"
-
-      - name: Check module tidy
-        if: runner.os == 'Linux'
-        run: |
-          go mod tidy
-          git diff --exit-code go.mod go.sum
-
-      - name: Staticcheck
-        if: runner.os == 'Linux'
-        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
-
-      - name: Vulnerability check
-        if: runner.os == 'Linux'
-        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
-
-      # - name: Upload coverage reports to Codecov
-      #   uses: codecov/codecov-action@v4
-      #   with:
-      #     files: ./coverage.out
-      #   env:
-      #     CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+        run: cargo test --workspace

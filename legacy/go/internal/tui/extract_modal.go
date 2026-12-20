@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/gsxhnd/batcher/internal/command"
@@ -36,16 +37,19 @@ type extractRow struct {
 
 // extractState 保存提取任务弹窗的探测结果与勾选状态。
 type extractState struct {
-	rows    []extractRow
-	notes   []string // 探测失败或没有可提取流的文件
-	cursor  int      // 光标所在的流
-	inList  bool     // 焦点在流清单里，而不是表单字段上
-	probed  bool     // 已完成一次探测
-	probing bool     // 探测进行中
-	seq     seqGen   // 探测序号：过期结果直接丢弃
-	ctx     context.Context
-	cancel  context.CancelFunc
-	srcKey  string // 探测时的源参数；改动后必须重新探测
+	rows     []extractRow
+	notes    []string // 探测失败或没有可提取流的文件
+	cursor   int      // 光标所在的流
+	inList   bool     // 焦点在流清单里，而不是表单字段上
+	probed   bool     // 已完成一次探测
+	probing  bool     // 探测进行中
+	seq      seqGen   // 探测序号：过期结果直接丢弃
+	debounce seqGen   // 改源参数后延迟自动重探的序号
+	ctx      context.Context
+	cancel   context.CancelFunc
+	srcKey   string // 探测时的源参数；改动后必须重新探测
+	// cache 是本次探测开始时从工作区自动探测缓存拷来的 MediaInfo，续链时继续复用。
+	cache map[string]*ffmpeg.MediaInfo
 }
 
 // extractProbeMsg 是一批 ffprobe 探测的结果；rest 非空表示还有文件没探完。
@@ -57,12 +61,19 @@ type extractProbeMsg struct {
 	rest  []string // 还没探测的源文件；空表示探测结束
 }
 
+// extractReprobeMsg 是改源参数后的延迟自动重探到点；序号对不上（又改过或已关闭）就忽略。
+type extractReprobeMsg struct{ seq int }
+
+// extractReprobeDelay 是改源参数后自动重探的延迟：避免边打字边频繁起 ffprobe。
+const extractReprobeDelay = 400 * time.Millisecond
+
 // extractProbeBatch 是一轮增量探测的文件数：串行链每轮干一小批，流清单逐行点亮。
 const extractProbeBatch = 3
 
 // stop 取消还在进行的探测，并让它的结果作废。
 func (st *extractState) stop() {
 	st.seq.begin()
+	st.debounce.begin()
 	st.probing = false
 	if st.cancel != nil {
 		st.cancel()
@@ -254,6 +265,9 @@ func (m *model) updateExtractModal(key tea.KeyPressMsg, msg tea.Msg) tea.Cmd {
 		}
 		if md.focus >= 0 && md.focus < len(md.fields) && md.fields[md.focus].def.kind == fieldBool {
 			md.fields[md.focus].checked = !md.fields[md.focus].checked
+			if extractSourceField(md.fields[md.focus].def.key) {
+				return m.scheduleExtractReprobe()
+			}
 			return nil
 		}
 		return m.updateModalInput(msg)
@@ -335,15 +349,69 @@ func (m *model) startExtractProbe() tea.Cmd {
 	st.cursor = 0
 	st.inList = false
 	st.srcKey = extractSourceKey(md.fields)
+	st.cache = m.wsExtractProbeCache()
 	md.err = ""
 	md.info = ""
+	cached := st.cache
 	return tea.Batch(func() tea.Msg {
 		files, err := extractProbeFiles(ctx, opt)
 		if err != nil {
 			return extractProbeMsg{seq: seq, err: err}
 		}
-		return probeExtractBatch(ctx, seq, files)
+		return probeExtractBatch(ctx, seq, files, cached)
 	}, m.startUIAnim())
+}
+
+// wsExtractProbeCache 把工作区自动探测缓存里完整的 MediaInfo 拿出来给提取弹窗复用，
+// 已经探过的文件不再重复起 ffprobe。
+func (m model) wsExtractProbeCache() map[string]*ffmpeg.MediaInfo {
+	if len(m.wsProbes) == 0 {
+		return nil
+	}
+	out := make(map[string]*ffmpeg.MediaInfo, len(m.wsProbes))
+	for path, e := range m.wsProbes {
+		if e.info != nil {
+			out[path] = e.info
+		}
+	}
+	return out
+}
+
+// scheduleExtractReprobe 在源参数改动后延迟自动重探；只在清单已探测过且刚过期时触发。
+func (m *model) scheduleExtractReprobe() tea.Cmd {
+	md := m.modal
+	if md == nil || md.kind != modalExtract || md.extract == nil || md.extract.probing {
+		return nil
+	}
+	st := md.extract
+	if !st.probed || !extractStale(md) {
+		return nil
+	}
+	seq := st.debounce.begin()
+	return tea.Tick(extractReprobeDelay, func(time.Time) tea.Msg {
+		return extractReprobeMsg{seq: seq}
+	})
+}
+
+// applyExtractReprobe 收下延迟重探到点信号：序号还对得上且清单仍过期就开始探测。
+func (m *model) applyExtractReprobe(msg extractReprobeMsg) tea.Cmd {
+	md := m.modal
+	if md == nil || md.kind != modalExtract || md.extract == nil || md.extract.debounce.stale(msg.seq) {
+		return nil
+	}
+	if md.extract.probing || !extractStale(md) {
+		return nil
+	}
+	return m.startExtractProbe()
+}
+
+// extractSourceField 报告这个字段是否决定探测用的源参数。
+func extractSourceField(key string) bool {
+	switch key {
+	case "input_path", "input_format", "recursive":
+		return true
+	}
+	return false
 }
 
 // extractProbeFiles 确定要探测的源文件：有显式清单只探清单，否则按目录扫描。
@@ -362,8 +430,9 @@ func extractProbeFiles(ctx context.Context, opt command.VideoBatchOption) ([]str
 }
 
 // probeExtractBatch 探测 files 的前一小批，只保留能提取的流（视频、音频、字幕、附件）。
+// cached 是工作区自动探测缓存：命中就直接用，没命中才起 ffprobe。
 // rest 是还没探的文件；空表示这一轮就是最后一批。
-func probeExtractBatch(ctx context.Context, seq int, files []string) extractProbeMsg {
+func probeExtractBatch(ctx context.Context, seq int, files []string, cached map[string]*ffmpeg.MediaInfo) extractProbeMsg {
 	n := min(len(files), extractProbeBatch)
 	batch, rest := files[:n], files[n:]
 	var rows []extractRow
@@ -372,10 +441,14 @@ func probeExtractBatch(ctx context.Context, seq int, files []string) extractProb
 		if err := ctx.Err(); err != nil {
 			return extractProbeMsg{seq: seq, err: err}
 		}
-		info, err := ffmpeg.Probe(ctx, path)
-		if err != nil {
-			notes = append(notes, fmt.Sprintf("%s 探测失败：%v", filepath.Base(path), err))
-			continue
+		info := cached[path]
+		if info == nil {
+			probed, err := wsProbeFn(ctx, path)
+			if err != nil {
+				notes = append(notes, fmt.Sprintf("%s 探测失败：%v", filepath.Base(path), err))
+				continue
+			}
+			info = &probed
 		}
 		found := 0
 		for _, s := range info.Streams {
@@ -423,8 +496,9 @@ func (m *model) applyExtractProbe(msg extractProbeMsg) tea.Cmd {
 		}
 		seq := msg.seq
 		rest := msg.rest
+		cached := st.cache
 		return func() tea.Msg {
-			return probeExtractBatch(ctx, seq, rest)
+			return probeExtractBatch(ctx, seq, rest, cached)
 		}
 	}
 	st.probing = false
@@ -482,7 +556,7 @@ func (m *model) saveExtractModal() tea.Cmd {
 		return nil
 	}
 	if !st.probed || extractStale(md) {
-		md.err = "源参数已改动或还没探测，请先按 ctrl+r 重新探测"
+		md.err = "源参数已改动或还没探测，请等重新探测完成（或按 ctrl+r 立即探测）"
 		return nil
 	}
 	picks := st.picks()
@@ -606,7 +680,7 @@ func (m model) extractListHeader() string {
 	case !st.probed:
 		return "  " + descStyle.Render("还没有探测：填好源路径与后缀，按 ctrl+r 探测源文件里有哪些流")
 	case extractStale(md):
-		return "  " + errorStyle.Render("源参数已改动，清单已过期：按 ctrl+r 重新探测")
+		return "  " + errorStyle.Render("源参数已改动，清单已过期：即将自动重新探测（ctrl+r 立即探测）")
 	}
 	return "  " + sectionTitleStyle.Render("流清单") + "  " +
 		descStyle.Render(fmt.Sprintf("已勾选 %d / 共 %d 条", st.checkedCount(), len(st.rows)))

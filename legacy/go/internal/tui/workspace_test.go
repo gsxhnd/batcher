@@ -48,14 +48,14 @@ func TestWorkspacePanelSwitchAndNav(t *testing.T) {
 	dir := wsFixture(t)
 	m.setWorkspace(dir)
 	applyScan(t, &m)
-	require.Len(t, m.wsFiles, 3)
+	require.Len(t, m.wsFiles, 4, "含 result/ 下的产物")
 
 	press(&m, "w")
 	assert.Equal(t, panelFiles, m.focus)
 	press(&m, "down")
 	assert.Equal(t, 1, m.wsCursor)
 	press(&m, "end")
-	assert.Equal(t, 2, m.wsCursor)
+	assert.Equal(t, len(m.wsTreeRows())-1, m.wsCursor)
 	press(&m, "home")
 	assert.Equal(t, 0, m.wsCursor)
 	press(&m, "w")
@@ -92,14 +92,19 @@ func TestWorkspaceScanListsFiles(t *testing.T) {
 	m.wsDir = wsFixture(t)
 	applyScan(t, &m)
 
-	require.Len(t, m.wsFiles, 3, "只列视频/字幕/字体，result/ 里的输出不算")
+	require.Len(t, m.wsFiles, 4, "视频/字幕/字体以及 result/ 下的产物")
 	kinds := map[string]string{}
+	products := map[string]bool{}
 	for _, f := range m.wsFiles {
 		kinds[f.name] = f.kind
+		products[f.name] = f.product
 	}
 	assert.Equal(t, "视频", kinds["a.mkv"])
 	assert.Equal(t, "字幕", kinds["b.chi.ass"])
 	assert.Equal(t, "字体", kinds["c.ttf"])
+	assert.Equal(t, "视频", kinds["out.mkv"])
+	assert.False(t, products["a.mkv"])
+	assert.True(t, products["out.mkv"], "result/ 下的文件标记为产物")
 	assert.Empty(t, m.wsErr)
 }
 
@@ -185,7 +190,7 @@ func TestWorkspacePrefillCreates(t *testing.T) {
 	press(&m, "esc")
 }
 
-func TestWorkspaceExtractUsesSelectedVideos(t *testing.T) {
+func TestWorkspaceExtractTargetsFocusedVideoOnly(t *testing.T) {
 	isolatePresets(t)
 	m := newModel()
 	m.width, m.height = 100, 30
@@ -205,31 +210,43 @@ func TestWorkspaceExtractUsesSelectedVideos(t *testing.T) {
 		}
 		t.Fatalf("找不到 %s", name)
 	}
+	// 先勾选两个视频，模拟刚做完批量任务留下勾选。
 	at("a.mkv")
 	press(&m, "space")
 	at("b.mp4")
 	press(&m, "space")
+	require.Len(t, m.wsSelected, 2)
 
+	// 光标移到 b.mp4：E 只提取光标这一个，不再被残留勾选劫持。
 	press(&m, "E")
 	require.Equal(t, modalExtract, m.modal.kind)
-	var got []string
-	for _, p := range m.modal.sourceFiles {
-		got = append(got, filepath.Base(p))
-	}
-	assert.ElementsMatch(t, []string{"a.mkv", "b.mp4"}, got, "勾选的视频都进提取，字幕不进来")
+	assert.Empty(t, m.modal.sourceFiles, "单文件提取不带入之前的勾选")
+	in, _ := fieldByKey(m.modal.fields, "input_path")
+	assert.Equal(t, filepath.Join(dir, "b.mp4"), in.resolved(), "提取目标只有光标文件")
 	opt := m.collectExtractOption()
-	assert.ElementsMatch(t, m.modal.sourceFiles, opt.Inputs, "显式清单进规划，不再按目录扫描")
+	assert.Empty(t, opt.Inputs, "单文件走源路径本身，不需要显式清单")
 	press(&m, "esc")
 
-	// 改了源路径就回到按目录扫描。
+	// 光标移到 a.mkv：提取的是 a.mkv，不是勾选里的两个。
+	at("a.mkv")
 	press(&m, "E")
 	require.Equal(t, modalExtract, m.modal.kind)
-	f, _ := fieldByKey(m.modal.fields, "input_path")
-	f.input.SetValue(dir + "/other")
-	m.syncExtractDefaults()
-	assert.Nil(t, m.modal.sourceFiles, "改了源路径丢掉勾选清单")
-	assert.Empty(t, m.collectExtractOption().Inputs)
+	in, _ = fieldByKey(m.modal.fields, "input_path")
+	assert.Equal(t, filepath.Join(dir, "a.mkv"), in.resolved())
 	press(&m, "esc")
+
+	// 目录行、字幕和字体不能提取。
+	at("b.chi.ass")
+	press(&m, "E")
+	assert.Nil(t, m.modal)
+	assert.Contains(t, m.statusMsg, "视频")
+	m.wsCursor = 0
+	for m.wsCursor < len(m.wsTreeRows()) && !m.wsTreeRows()[m.wsCursor].dir {
+		m.wsCursor++
+	}
+	press(&m, "E")
+	assert.Nil(t, m.modal)
+	assert.Contains(t, m.statusMsg, "视频")
 }
 
 func TestWorkspaceNoFileNoPrefill(t *testing.T) {
@@ -411,7 +428,7 @@ func TestWorkspaceRenderKeepsRowWidths(t *testing.T) {
 	for i, ln := range strings.Split(m.render(), "\n") {
 		assert.Equal(t, m.width, lipgloss.Width(ln), "第 %d 行宽度不一致", i+1)
 	}
-	assert.Contains(t, m.render(), "文件（3）")
+	assert.Contains(t, m.render(), "文件（4）")
 
 	// 未指定工作区时给出提示，行宽同样稳定。
 	m.wsDir = ""
@@ -579,7 +596,7 @@ func TestFSChainScansOnSignal(t *testing.T) {
 	dir := wsFixture(t)
 	m.wsDir = dir
 	applyScan(t, &m)
-	require.Len(t, m.wsFiles, 3)
+	require.Len(t, m.wsFiles, 4)
 
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "new.mkv"), []byte("x"), 0o644))
 	next, scan := m.Update(fsChangedMsg{})
@@ -667,7 +684,7 @@ func TestWorkspaceSuggestKeepsSelection(t *testing.T) {
 	assert.Equal(t, -1, m.wsSuggestIdx, "输入变化后选中清掉，从头挑")
 }
 
-// TestWorkspaceAutoProbeSummary 扫描后自动探测视频，行内显示分辨率与时长；
+// TestWorkspaceAutoProbeSummary 扫描后自动探测视频，行内显示分辨率、音/字幕轨数与时长；
 // 结果按 size/mtime 缓存：没变的文件不重探，变了才重探，坏文件也只探一次。
 func TestWorkspaceAutoProbeSummary(t *testing.T) {
 	isolatePresets(t)
@@ -680,11 +697,17 @@ func TestWorkspaceAutoProbeSummary(t *testing.T) {
 		}
 		return ffmpeg.MediaInfo{
 			Duration: 83 * time.Second,
-			Streams:  []ffmpeg.StreamInfo{{Kind: ffmpeg.StreamVideo, Width: 1920, Height: 1080}},
+			Streams: []ffmpeg.StreamInfo{
+				{Kind: ffmpeg.StreamVideo, Width: 1920, Height: 1080},
+				{Kind: ffmpeg.StreamAudio},
+				{Kind: ffmpeg.StreamAudio},
+				{Kind: ffmpeg.StreamSubtitle},
+			},
 		}, nil
 	}
 	m := newModel()
-	m.width, m.height = 100, 30
+	m.width, m.height = 140, 30
+	m.setFocus(panelFiles)
 	m.resizePanes()
 	dir := wsFixture(t)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "bad.mp4"), []byte("x"), 0o644))
@@ -698,8 +721,10 @@ func TestWorkspaceAutoProbeSummary(t *testing.T) {
 		next, probe = m.Update(probe().(tea.Msg))
 		m = next.(model)
 	}
-	assert.Contains(t, m.workspacePane(20), "1920x1080", "视频行内显示分辨率")
-	assert.Contains(t, m.workspacePane(20), "01:23", "视频行内显示时长")
+	pane := m.workspacePane(20)
+	assert.Contains(t, pane, "1920x1080", "视频行内显示分辨率")
+	assert.Contains(t, pane, "音2 字1", "视频行内显示音轨/字幕轨数量")
+	assert.Contains(t, pane, "01:23", "视频行内显示时长")
 	assert.Equal(t, 1, calls[filepath.Join(dir, "a.mkv")])
 	assert.Equal(t, 1, calls[filepath.Join(dir, "bad.mp4")], "坏文件只探一次，不反复重试")
 	assert.Equal(t, 1, calls[filepath.Join(dir, "b.chi.ass")], "字幕也探测，右栏文件信息要用")
@@ -936,4 +961,156 @@ func indexLine(lines []string, want string) int {
 		}
 	}
 	return -1
+}
+
+// TestWorkspaceProductFilesNotSelectable result/ 下的产物能在面板里查看和探测，但不能勾选或作为任务源。
+func TestWorkspaceProductFilesNotSelectable(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 120, 30
+	dir := wsFixture(t)
+	m.setWorkspace(dir)
+	applyScan(t, &m)
+	press(&m, "w")
+
+	at := func(name string) {
+		t.Helper()
+		for i, r := range m.wsTreeRows() {
+			if !r.dir && r.file.name == name {
+				m.wsCursor = i
+				return
+			}
+		}
+		t.Fatalf("找不到 %s", name)
+	}
+	findDir := func(name string) int {
+		t.Helper()
+		for i, r := range m.wsTreeRows() {
+			if r.dir && r.name == name {
+				return i
+			}
+		}
+		t.Fatalf("找不到目录 %s", name)
+		return -1
+	}
+	m.wsCursor = findDir("result/")
+	press(&m, "enter")
+	at("out.mkv")
+
+	press(&m, "space")
+	assert.Empty(t, m.wsSelected, "产物不能勾选")
+	assert.Contains(t, m.statusMsg, "产物")
+
+	press(&m, "ctrl+a")
+	assert.True(t, m.wsAllSelected())
+	for _, f := range m.wsFiles {
+		assert.Equal(t, !f.product, m.wsFileSelected(f), "%s 是否勾选", f.name)
+	}
+	press(&m, "ctrl+a")
+
+	at("out.mkv")
+	press(&m, "a")
+	assert.Nil(t, m.modal, "产物不能作为批量任务源")
+	assert.Contains(t, m.statusMsg, "产物")
+
+	_, body := m.rightPane()
+	assert.Contains(t, body, "产物", "右栏文件信息标出产物")
+}
+
+// TestWorkspaceDirRowCreatesBatch 光标停在目录行上按 a：以整个目录为输入批量创建任务。
+func TestWorkspaceDirRowCreatesBatch(t *testing.T) {
+	isolatePresets(t)
+	m := newModel()
+	m.width, m.height = 120, 30
+	m.resizePanes()
+	dir := t.TempDir()
+	one := filepath.Join(dir, "1")
+	two := filepath.Join(dir, "2")
+	require.NoError(t, os.MkdirAll(one, 0o755))
+	require.NoError(t, os.MkdirAll(two, 0o755))
+	for _, name := range []string{"1/a.mkv", "1/b.mkv", "1/c.mp4", "2/x.srt", "z.mkv"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte("x"), 0o644))
+	}
+	m.setWorkspace(dir)
+	applyScan(t, &m)
+	press(&m, "w")
+
+	findDir := func(name string) {
+		t.Helper()
+		for i, r := range m.wsTreeRows() {
+			if r.dir && r.name == name {
+				m.wsCursor = i
+				return
+			}
+		}
+		t.Fatalf("找不到目录 %s", name)
+	}
+	findDir("1/")
+	press(&m, "a")
+	require.NotNil(t, m.modal)
+	require.Equal(t, modalTask, m.modal.kind)
+	in, _ := fieldByKey(m.modal.fields, "input_path")
+	assert.Equal(t, one, in.resolved(), "目录行创建以该目录为输入")
+	fmtField, _ := fieldByKey(m.modal.fields, "input_format")
+	assert.Equal(t, "mkv", fmtField.resolved(), "源后缀取目录下最常见的视频后缀")
+	out, _ := fieldByKey(m.modal.fields, "output_path")
+	assert.Equal(t, filepath.Join(one, "result"), out.resolved())
+	name, _ := fieldByKey(m.modal.fields, "batch_name")
+	assert.Equal(t, "1", name.resolved())
+	assert.Empty(t, m.modal.sourceFiles, "按目录扫描，不钉住勾选清单")
+	press(&m, "esc")
+
+	// 只有字幕、没有视频的目录不能创建。
+	findDir("2/")
+	press(&m, "a")
+	assert.Nil(t, m.modal)
+	assert.Contains(t, m.statusMsg, "没有视频")
+}
+
+// TestWorkspaceExtractReusesProbeCache 提取弹窗复用工作区自动探测缓存，不重复起 ffprobe。
+func TestWorkspaceExtractReusesProbeCache(t *testing.T) {
+	isolatePresets(t)
+	defer func(old func(context.Context, string) (ffmpeg.MediaInfo, error)) { wsProbeFn = old }(wsProbeFn)
+	calls := 0
+	wsProbeFn = func(context.Context, string) (ffmpeg.MediaInfo, error) {
+		calls++
+		return ffmpeg.MediaInfo{}, errors.New("不应重新探测")
+	}
+	m := newModel()
+	m.width, m.height = 140, 30
+	m.setFocus(panelFiles)
+	dir := wsFixture(t)
+	target := filepath.Join(dir, "a.mkv")
+	info := &ffmpeg.MediaInfo{Streams: []ffmpeg.StreamInfo{
+		{Index: 0, Kind: ffmpeg.StreamVideo, Codec: "h264", Width: 1920, Height: 1080},
+		{Index: 1, Kind: ffmpeg.StreamSubtitle, Codec: "ass", Language: "chi"},
+	}}
+	m.wsProbes = map[string]wsProbeEntry{target: {info: info}}
+	m.wsDir = dir
+	applyScan(t, &m)
+	assert.Equal(t, 0, calls, "扫描触发的自动探测命令未执行")
+
+	press(&m, "home")
+	press(&m, "E")
+	require.NotNil(t, m.modal)
+	require.Equal(t, modalExtract, m.modal.kind)
+	st := m.modal.extract
+	assert.True(t, st.probing)
+	require.Len(t, st.cache, 1, "提取探测拿到工作区缓存")
+
+	msg := probeExtractBatch(context.Background(), int(st.seq), []string{target}, st.cache)
+	require.NoError(t, msg.err)
+	require.Len(t, msg.rows, 2, "缓存里的流直接进清单")
+	assert.Equal(t, 0, calls, "缓存命中时不调用 ffprobe")
+
+	// 没命中的文件才走 ffprobe。
+	wsProbeFn = func(context.Context, string) (ffmpeg.MediaInfo, error) {
+		calls++
+		return ffmpeg.MediaInfo{Streams: []ffmpeg.StreamInfo{{Index: 0, Kind: ffmpeg.StreamAudio, Codec: "aac"}}}, nil
+	}
+	miss := probeExtractBatch(context.Background(), int(st.seq), []string{"/other.mkv"}, nil)
+	require.NoError(t, miss.err)
+	require.Len(t, miss.rows, 1)
+	assert.Equal(t, 1, calls)
+	press(&m, "esc")
 }

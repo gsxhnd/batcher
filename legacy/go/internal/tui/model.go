@@ -199,13 +199,13 @@ func presetHintText() string {
 	return filepath.Join(dir, store.FileName)
 }
 
-// setFocus 切换聚焦面板并重算详情区高度。
+// setFocus 切换聚焦面板并按当前面板重算左右栏宽度与详情区高度。
 func (m *model) setFocus(p panel) {
 	if m.focus == p {
 		return
 	}
 	m.focus = p
-	m.refreshRunHeights()
+	m.resizePanes()
 }
 
 // ---------- tea.Model ----------
@@ -313,6 +313,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.openEnqueueConfirm(plan, func(m *model) tea.Cmd {
 			return m.enqueue(plan, sel)
 		})
+		if m.modal != nil {
+			m.modal.onStart = func(m *model) tea.Cmd {
+				return m.enqueueAndStart(plan, sel)
+			}
+		}
 		return m, nil
 
 	case tea.WindowSizeMsg:
@@ -415,6 +420,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case extractProbeMsg:
 		return m, m.applyExtractProbe(msg)
 
+	case extractReprobeMsg:
+		return m, m.applyExtractReprobe(msg)
+
 	case mediaInfoMsg:
 		return m, m.applyMediaInfo(msg)
 
@@ -508,7 +516,7 @@ func (m *model) handleKey(key tea.KeyPressMsg) tea.Cmd {
 		if m.focus == panelFiles {
 			return m.openTaskFromWorkspace()
 		}
-		m.setStatus("任务列表只查看状态。按 w 到工作区，空格勾选，ctrl+a 全选，a 创建")
+		m.setStatus("任务列表只查看状态。按 w 到工作区，光标停在目录行上按 a 整目录创建，或勾选视频后按 a")
 		return nil
 	case "E":
 		if m.focus == panelFiles {
@@ -519,10 +527,11 @@ func (m *model) handleKey(key tea.KeyPressMsg) tea.Cmd {
 	case "w":
 		if m.focus == panelFiles {
 			m.setFocus(panelRun)
-		} else {
-			m.setFocus(panelFiles)
+			return nil
 		}
-		return nil
+		m.setFocus(panelFiles)
+		// 切回文件面板时重扫一次，把 result/ 里的新产物带出来（文件监听不监听输出目录）。
+		return m.scanWorkspace()
 	case "W":
 		return m.openWorkspaceModal()
 	case "p":
@@ -785,6 +794,10 @@ func (m model) bodyH() int {
 func (m *model) resizePanes() {
 	const gutter = 1
 	sideW := 38
+	if m.focus == panelFiles {
+		// 文件面板要同时放文件名、探测摘要和大小，宽屏时多给一些宽度（最多 64 列）。
+		sideW = clamp(m.width*45/100, 38, 64)
+	}
 	// 保证右侧内容区至少 46 列，窄终端时压缩左侧。左右之间留一列间隔。
 	if right := m.width - sideW - gutter; right < 46 {
 		sideW = max(24, m.width-46-gutter)
@@ -1539,6 +1552,10 @@ func (m *model) applyBatchFinish(e task.QueueEvent) tea.Cmd {
 		if anim := m.startUIAnim(); anim != nil {
 			cmd = tea.Batch(cmd, anim)
 		}
+	}
+	// 输出目录不参与文件监听，批次结束后主动重扫工作区，把产物带进文件面板。
+	if scan := m.scanWorkspace(); scan != nil {
+		cmd = tea.Batch(cmd, scan)
 	}
 	return cmd
 }
