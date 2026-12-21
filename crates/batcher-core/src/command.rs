@@ -102,6 +102,11 @@ pub fn build_command(option: &VideoBatchOption) -> Vec<String> {
             args.push("-map_metadata".to_string());
             args.push("-1".to_string());
         }
+        if !preset.args.trim().is_empty()
+            && let Ok(extra) = parse_advance(preset.args.trim())
+        {
+            args.extend(extra);
+        }
     }
 
     // 字幕元数据与字体附件。
@@ -640,6 +645,23 @@ mod tests {
         assert!(
             args.iter()
                 .any(|a| a == "mimetype=application/x-truetype-font")
+        );
+    }
+
+    #[test]
+    fn preset_custom_args_are_appended() {
+        let mut option = option();
+        option.preset.args = "-pix_fmt yuv420p10le -x265-params log-level=error".into();
+        let args = build_command(&option);
+        let idx = args
+            .iter()
+            .position(|arg| arg == "-pix_fmt")
+            .expect("应包含预设自定义参数");
+        assert_eq!(args[idx + 1], "yuv420p10le");
+        assert!(args.iter().any(|arg| arg == "-x265-params"));
+        assert!(
+            crate::presets::preset_args(&option.preset).contains("-pix_fmt yuv420p10le"),
+            "TUI 预设参数预览也应包含自定义参数"
         );
     }
 

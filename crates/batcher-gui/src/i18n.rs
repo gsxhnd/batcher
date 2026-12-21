@@ -22,6 +22,7 @@ impl Lang {
         }
     }
 
+    #[allow(dead_code)]
     pub fn toggle(self) -> Self {
         match self {
             Lang::Zh => Lang::En,

@@ -1,11 +1,10 @@
-use cpui::{CursorIcon, IconName, Scrollbar, Shortcut, Style, Theme, Ui};
+use cpui::{Color, CursorIcon, IconName, Scrollbar, Shortcut, Style, Theme, Ui};
 
 use crate::app::Shell;
 use crate::components::{divider, icon_tile, nav_item, section_label};
 use crate::i18n::{Lang, tr};
-use crate::settings::{
-    ACCENTS, Settings, ThemeMode, accent_name, chrome_color, selected_fill, themes,
-};
+use crate::settings::{Settings, ThemeMode, chrome_color, selected_fill, themes};
+use crate::themes as theme_presets;
 
 #[derive(Clone, Copy, Default, Hash, PartialEq, Eq)]
 pub(crate) enum SettingsSection {
@@ -102,10 +101,80 @@ impl Shell {
     }
 }
 
+fn color_hex(color: Color) -> u32 {
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (channel(color.r) << 16) | (channel(color.g) << 8) | channel(color.b)
+}
+
 fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -> bool {
     let previous = settings.theme_mode;
+    let previous_preset = settings.theme_preset;
+    let swatches: Vec<Color> = theme_presets::PRESETS
+        .iter()
+        .map(|preset| Color::hex(preset.accent_light))
+        .chain(std::iter::once(Color::hex(0x2563eb)))
+        .collect();
+
+    // 主题画廊：每张卡片用真实配色渲染迷你预览，一眼看清整体气质。
     ui.column().w_fill().pb(12).gap(8).children(|ui| {
-        ui.text(tr(lang, "主题", "Color theme")).font_medium();
+        ui.text(tr(lang, "主题风格", "Theme")).font_medium();
+        ui.text(tr(
+            lang,
+            "选择一套配色，稍后可在下方微调明暗与强调色。",
+            "Pick a palette, then fine-tune the mode and accent below.",
+        ))
+        .text_sm()
+        .muted();
+        ui.grid_cols(4).w_fill().gap(8).children(|ui| {
+            for (index, preset) in theme_presets::PRESETS.iter().enumerate() {
+                let t = ui.theme();
+                let selected = settings.theme_preset == index;
+                let (_, card) = ui
+                    .column()
+                    .w_fill()
+                    .min_w(0)
+                    .p(6)
+                    .gap(6)
+                    .rounded(t.radius)
+                    .bg(if selected {
+                        selected_fill(&t)
+                    } else {
+                        t.surface
+                    })
+                    .border(1, if selected { t.accent } else { t.border })
+                    .hover(|style| style.border(1, t.accent))
+                    .children_with_response(|ui| {
+                        ui.row()
+                            .w_fill()
+                            .h(46)
+                            .gap(2)
+                            .rounded_sm()
+                            .overflow_hidden()
+                            .children(|ui| {
+                                preset_preview(ui, index, false);
+                                preset_preview(ui, index, true);
+                            });
+                        ui.row().w_fill().gap(4).items_center().children(|ui| {
+                            ui.text(preset.name(lang)).text_sm().font_medium();
+                            if selected {
+                                ui.icon(IconName::Check).size(13).text_color(t.accent);
+                            }
+                        });
+                    });
+                if card.hovered() {
+                    ui.set_cursor(CursorIcon::Pointer);
+                }
+                if card.clicked() {
+                    settings.theme_preset = index;
+                }
+            }
+        });
+    });
+    divider(ui);
+
+    // 明暗模式：沿用迷你预览，帮助区分跟随系统 / 浅色 / 深色。
+    ui.column().w_fill().pb(4).gap(8).children(|ui| {
+        ui.text(tr(lang, "显示模式", "Appearance")).font_medium();
         let (light, dark) = themes(settings);
         ui.grid_cols(3).w_fill().gap(8).children(|ui| {
             for (mode, label) in [
@@ -132,7 +201,7 @@ fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -> bool {
                     .children_with_response(|ui| {
                         ui.row()
                             .w_fill()
-                            .h(58)
+                            .h(52)
                             .gap(2)
                             .rounded_sm()
                             .overflow_hidden()
@@ -158,23 +227,79 @@ fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -> bool {
     });
     divider(ui);
 
-    let name = tr(lang, "强调色", "Accent color");
-    let accents = std::array::from_fn::<_, { ACCENTS.len() }, _>(|i| (i, accent_name(lang, i)));
-    let accent_changed = setting_row(
+    let name = tr(lang, "自定义强调色", "Custom accent");
+    let mut custom_color = Color::hex(
+        settings
+            .custom_accent
+            .unwrap_or(theme_presets::preset(settings.theme_preset).accent_light),
+    );
+    let mut custom_value = settings.custom_accent;
+    let custom_changed = setting_row(
         ui,
         name,
         tr(
             lang,
-            "用于按钮和选中状态。",
-            "Used for buttons and selections.",
+            "覆盖当前主题的强调色，用于按钮和选中状态。",
+            "Override the theme accent used for buttons and selections.",
         ),
         |ui| {
-            ui.select(&mut settings.accent, &accents)
-                .w(160)
-                .aria_label(name)
-                .changed()
+            ui.row().gap(8).items_center().children(|ui| {
+                let mut changed = ui
+                    .color_picker(&mut custom_color)
+                    .presets(&swatches)
+                    .changed();
+                if changed {
+                    custom_value = Some(color_hex(custom_color));
+                }
+                if settings.custom_accent.is_some()
+                    && ui
+                        .button(tr(lang, "清除", "Clear"))
+                        .small()
+                        .outline()
+                        .clicked()
+                {
+                    custom_value = None;
+                    changed = true;
+                }
+                changed
+            })
         },
     );
+    if custom_changed {
+        settings.custom_accent = custom_value;
+    }
+
+    let name = tr(lang, "界面字号", "Interface font size");
+    let mut font_size = f64::from(settings.font_size);
+    let font_changed = setting_row(
+        ui,
+        name,
+        tr(
+            lang,
+            "调整全局文字与控件高度。",
+            "Scale text and control heights across the interface.",
+        ),
+        |ui| {
+            ui.row().gap(10).items_center().children(|ui| {
+                let changed = ui
+                    .slider(&mut font_size, 10.0..=20.0)
+                    .w(142)
+                    .step(1.0)
+                    .aria_label(name)
+                    .changed();
+                ui.text(format!("{font_size:.0} px"))
+                    .w(48)
+                    .text_sm()
+                    .mono()
+                    .muted();
+                changed
+            })
+        },
+    );
+    if font_changed {
+        settings.font_size = font_size.round() as u32;
+    }
+
     let name = tr(lang, "圆角", "Corner radius");
     let mut radius = f64::from(settings.radius);
     let radius_changed = setting_row(
@@ -215,7 +340,54 @@ fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -> bool {
             "Use smaller controls to fit more on screen.",
         ),
     );
-    settings.theme_mode != previous || accent_changed || radius_changed || compact_changed
+    let animations_changed = switch_row(
+        ui,
+        &mut settings.animations,
+        tr(lang, "界面动效", "Interface motion"),
+        tr(
+            lang,
+            "关闭弹窗、悬停与滚动动画。",
+            "Turn off popup, hover and scroll animations.",
+        ),
+    );
+    settings.theme_mode != previous
+        || settings.theme_preset != previous_preset
+        || custom_changed
+        || font_changed
+        || radius_changed
+        || compact_changed
+        || animations_changed
+}
+
+/// 用预设配色渲染的迷你预览：左侧导航条 + 右侧卡片，明暗各一张。
+fn preset_preview(ui: &mut Ui<'_>, index: usize, dark: bool) {
+    let t = theme_presets::build(index, dark, 8.0, 13.0, None);
+    ui.row()
+        .fill()
+        .min_w(0)
+        .bg(chrome_color(&t))
+        .p(4)
+        .gap(4)
+        .children(|ui| {
+            ui.column().w(9).gap(3).items_center().pt(3).children(|ui| {
+                preview_bar(ui, 6.0, 6.0, t.accent);
+                preview_bar(ui, 7.0, 2.0, t.border_strong);
+                preview_bar(ui, 7.0, 2.0, t.border_strong);
+            });
+            ui.column()
+                .fill()
+                .min_w(0)
+                .p(5)
+                .gap(3)
+                .rounded(3)
+                .bg(t.background)
+                .border(1, t.border)
+                .children(|ui| {
+                    preview_bar(ui, 22.0, 3.0, t.foreground);
+                    preview_bar(ui, 14.0, 2.0, t.muted_foreground);
+                    preview_bar(ui, 18.0, 4.0, t.accent);
+                });
+        });
 }
 
 fn palette_preview(ui: &mut Ui<'_>, t: &Theme) {

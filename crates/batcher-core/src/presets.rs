@@ -124,6 +124,9 @@ pub fn preset_args(preset: &Preset) -> String {
         args.push("-map_metadata".into());
         args.push("-1".into());
     }
+    if !preset.args.trim().is_empty() {
+        args.push(preset.args.trim().to_string());
+    }
     args.join(" ")
 }
 

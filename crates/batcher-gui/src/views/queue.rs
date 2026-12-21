@@ -175,13 +175,18 @@ fn queue_overview(ui: &mut Ui<'_>, lang: Lang, tasks: &[Task]) {
                 } else {
                     status.label_for(lang)
                 };
+                let color = status.color(&t);
                 ui.row()
                     .w_fill()
                     .min_w(0)
+                    .px(10)
+                    .py(7)
                     .gap(7)
                     .items_center()
+                    .rounded(t.radius)
+                    .bg(t.muted)
                     .children(|ui| {
-                        ui.icon(status.icon()).size(14).text_color(status.color(&t));
+                        ui.icon(status.icon()).size(14).text_color(color);
                         ui.text(count)
                             .text_size(16.0)
                             .font_semibold()

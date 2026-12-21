@@ -1,12 +1,13 @@
 use batcher_core::model::Status;
 use cpui::{IconName, Ui};
 
-use crate::app::{SHORTCUTS, Shell};
-use crate::components::{divider, ghost_icon, icon_tile, nav_item};
+use crate::app::Shell;
+use crate::components::{ghost_icon, icon_tile, nav_item};
 use crate::i18n::{Lang, tr};
 use crate::model::{Page, is_active};
 use crate::settings::{ThemeMode, chrome_color};
 use crate::tf;
+use crate::themes;
 
 const SIDEBAR_WIDTH: f32 = 176.0;
 
@@ -149,23 +150,7 @@ impl Shell {
                 nav_item(ui, &mut selected_page, page, page.label(lang), icon, badge);
             }
         });
-        ui.spacer();
-        divider(ui);
-        ui.column().w_fill().pt(5).children(|ui| {
-            nav_item(
-                ui,
-                &mut selected_page,
-                Page::Settings,
-                Page::Settings.label(lang),
-                IconName::Gear,
-                None,
-            );
-        });
-        if selected_page == Page::Settings {
-            self.open_settings();
-        } else {
-            self.page = selected_page;
-        }
+        self.page = selected_page;
     }
 
     fn statusbar(&mut self, ui: &mut Ui<'_>) {
@@ -177,10 +162,11 @@ impl Shell {
             .iter()
             .filter(|task| task.status == Status::Running)
             .count();
-        let workspace = &self.engine.workspace_dir;
+        let workspace = self.engine.workspace_dir.clone();
         let folder = workspace
             .file_name()
-            .unwrap_or_else(|| workspace.as_os_str());
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| workspace.to_string_lossy().into_owned());
         ui.row()
             .w_fill()
             .h(32)
@@ -192,11 +178,11 @@ impl Shell {
                     .size(13)
                     .text_color(t.muted_foreground);
                 ui.row().max_w(160).children(|ui| {
-                    ui.text(folder.to_string_lossy())
+                    ui.text(folder)
                         .truncate()
                         .text_sm()
                         .muted()
-                        .tooltip(workspace.to_string_lossy());
+                        .tooltip(workspace.to_string_lossy().into_owned());
                 });
                 ui.text("·").text_sm().muted();
                 let status = if running > 0 {
@@ -217,22 +203,19 @@ impl Shell {
                 });
                 ui.text(status).text_sm().muted();
                 ui.spacer();
-                ui.text("SQLite")
-                    .text_sm()
-                    .muted()
-                    .tooltip(self.engine.db_path().to_string_lossy());
-                if ui
-                    .button(if lang == Lang::Zh { "EN" } else { "中文" })
-                    .small()
-                    .ghost()
-                    .tooltip(tr(lang, "Switch to English", "切换到中文"))
-                    .clicked()
-                {
-                    self.settings.lang = lang.toggle();
-                    self.settings_dirty = true;
+                if ghost_icon(ui, IconName::Gear, tr(lang, "打开设置", "Open settings")) {
+                    self.open_settings();
                     ui.request_repaint();
                 }
                 let dark = t.is_dark();
+                // 快速轮换主题预设，省去进入设置的步骤。
+                let theme = themes::preset(self.settings.theme_preset);
+                if ghost_icon(ui, IconName::Palette, theme.name(lang)) {
+                    self.settings.theme_preset =
+                        (self.settings.theme_preset + 1) % themes::PRESETS.len();
+                    self.settings_dirty = true;
+                    ui.request_repaint();
+                }
                 if ghost_icon(
                     ui,
                     if dark { IconName::Sun } else { IconName::Moon },
@@ -245,13 +228,6 @@ impl Shell {
                     };
                     self.settings_dirty = true;
                     ui.request_repaint();
-                }
-                if ghost_icon(
-                    ui,
-                    IconName::Keyboard,
-                    tr(lang, "键盘快捷键", "Keyboard shortcuts"),
-                ) {
-                    ui.open_dialog(SHORTCUTS);
                 }
             });
     }

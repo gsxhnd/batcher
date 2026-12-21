@@ -227,7 +227,12 @@ pub fn preset_summary(preset: &Preset) -> String {
     } else {
         ""
     };
-    format!("{video}{scale} {audio}{fast}")
+    let extra = preset.args.trim();
+    if extra.is_empty() {
+        format!("{video}{scale} {audio}{fast}")
+    } else {
+        format!("{video}{scale} {audio}{fast} {extra}")
+    }
 }
 
 // ---- 工作区文件 ----

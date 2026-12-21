@@ -1,5 +1,6 @@
 //! 应用外壳：持有 engine（真实数据与执行），并把界面事件转成对 engine 的调用。
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use batcher_core::model::{Preset, Status, SubtitleGroup};
@@ -36,6 +37,7 @@ pub struct Shell {
     pub files: Vec<FileEntry>,
     pub ws_cursor: usize,
     pub ws_query: String,
+    pub ws_collapsed: HashSet<PathBuf>,
     pub ws_info_width: f32,
     /// 工作区目录输入框的内容。
     pub ws_dir_input: String,
@@ -70,6 +72,7 @@ impl Shell {
             files: Vec::new(),
             ws_cursor: 0,
             ws_query: String::new(),
+            ws_collapsed: HashSet::new(),
             ws_info_width: 284.0,
             ws_dir_input: String::new(),
             selected_preset: 0,
@@ -256,6 +259,7 @@ impl Shell {
     fn new_task_sheet(&mut self, ui: &mut Ui<'_>) {
         let lang = self.settings.lang;
         let auto_start = self.settings.auto_start;
+        let workspace_dir = self.engine.workspace_dir.clone();
         let preset_opts: Vec<(usize, String)> = self
             .engine
             .presets
@@ -276,7 +280,15 @@ impl Shell {
                 ))
                 .size(520.0)
                 .children(|ui| {
-                    action = new_task_form(ui, lang, draft, &preset_opts, auto_start, form_error);
+                    action = new_task_form(
+                        ui,
+                        lang,
+                        draft,
+                        &workspace_dir,
+                        &preset_opts,
+                        auto_start,
+                        form_error,
+                    );
                 });
         }
         if ui.dialog_dismissed(NEW_TASK) {

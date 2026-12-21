@@ -327,6 +327,18 @@ fn snapshots_render_every_page() {
 
     shell.page = Page::Settings;
     render(&mut shell, dark, "settings-dark");
+
+    // 主题画廊：切换预设后重新生成主题，核对整套配色与选中态。
+    shell.settings.theme_preset = 1;
+    let (_, ocean_dark) = settings::themes(&shell.settings);
+    render(&mut shell, ocean_dark, "settings-theme-ocean-dark");
+    shell.page = Page::Queue;
+    render(&mut shell, ocean_dark, "queue-theme-ocean-dark");
+    shell.page = Page::Settings;
+    shell.settings.theme_preset = 6;
+    let (bamboo_light, _) = settings::themes(&shell.settings);
+    render(&mut shell, bamboo_light, "settings-theme-bamboo-light");
+    shell.settings.theme_preset = 0;
     shell.settings.lang = Lang::En;
     render_at_size(&mut shell, light, "settings-light-en-min", 1000.0, 640.0);
     shell.settings_section = SettingsSection::Workflow;

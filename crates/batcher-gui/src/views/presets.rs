@@ -1,5 +1,6 @@
 //! 转码预设页：左侧数据库里的预设列表，右侧编辑器。
 
+use batcher_core::command::parse_advance;
 use batcher_core::model::Preset;
 use cpui::{CursorIcon, IconName, Style, Ui};
 
@@ -106,14 +107,37 @@ impl Shell {
         }
 
         match action {
-            PresetAction::Save => match self.engine.save_presets() {
-                Ok(()) => {
-                    ui.toast(tr(lang, "预设已保存", "Preset saved")).success();
+            PresetAction::Save => {
+                let invalid = self
+                    .engine
+                    .presets
+                    .get(self.selected_preset)
+                    .and_then(|preset| {
+                        let args = preset.args.trim();
+                        if args.is_empty() {
+                            None
+                        } else {
+                            parse_advance(args).err()
+                        }
+                    });
+                if let Some(error) = invalid {
+                    ui.toast(tf!(
+                        lang,
+                        "自定义参数无效：{error}",
+                        "Invalid custom arguments: {error}"
+                    ))
+                    .danger();
+                } else {
+                    match self.engine.save_presets() {
+                        Ok(()) => {
+                            ui.toast(tr(lang, "预设已保存", "Preset saved")).success();
+                        }
+                        Err(error) => {
+                            ui.toast(error).danger();
+                        }
+                    }
                 }
-                Err(error) => {
-                    ui.toast(error).danger();
-                }
-            },
+            }
             PresetAction::Reset => {
                 self.reset_selected_preset();
                 ui.toast(tr(lang, "已恢复内置默认值", "Built-in defaults restored"))
@@ -262,7 +286,6 @@ fn preset_editor(
 
     let preset = &mut presets[idx];
     let uses_crf = preset_uses_crf(preset);
-    let summary = preset_summary(preset);
     ui.scroll().fill().children(|ui| {
         ui.column().w_fill().p(14).gap(10).children(|ui| {
             ui.row()
@@ -466,6 +489,22 @@ fn preset_editor(
                 });
             });
 
+            ui.container(card_style(&t)).children(|ui| {
+                section_label(ui, tr(lang, "自定义参数", "CUSTOM ARGUMENTS"));
+                ui.field(tr(lang, "额外 ffmpeg 参数", "Extra ffmpeg arguments"))
+                    .description(tr(
+                        lang,
+                        "手动输入追加到转码命令末尾的参数，例如 -pix_fmt yuv420p10le -x265-params log-level=error。支持引号，不允许额外输入、输出或 -y。",
+                        "Manually enter arguments appended to the ffmpeg command, e.g. -pix_fmt yuv420p10le -x265-params log-level=error. Quotes are supported; extra inputs, outputs and -y are not allowed.",
+                    ))
+                    .children(|ui| {
+                        ui.text_input(&mut preset.args)
+                            .placeholder("-pix_fmt yuv420p10le -x265-params log-level=error")
+                            .w_fill();
+                    });
+            });
+
+            let summary = preset_summary(preset);
             ui.container(
                 Style::row()
                     .w_fill()

@@ -238,6 +238,9 @@ pub struct Preset {
     pub faststart: bool,
     #[serde(default = "default_true")]
     pub metadata: bool,
+    /// 预设的自定义 ffmpeg 输出参数，追加在结构化选项之后。
+    #[serde(default)]
+    pub args: String,
 }
 
 fn default_true() -> bool {
@@ -258,6 +261,7 @@ impl Preset {
             audio: "copy".into(),
             faststart: true,
             metadata: true,
+            args: String::new(),
         }
     }
 }

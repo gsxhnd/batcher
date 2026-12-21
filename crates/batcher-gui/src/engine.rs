@@ -71,6 +71,7 @@ impl Engine {
         engine
     }
 
+    #[allow(dead_code)]
     pub fn db_path(&self) -> PathBuf {
         self.store.path().to_path_buf()
     }

@@ -6,6 +6,7 @@ mod model;
 mod settings;
 #[cfg(test)]
 mod snapshots;
+mod themes;
 mod views;
 
 use batcher_core::store::Store;

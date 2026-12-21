@@ -3,29 +3,10 @@ use std::path::PathBuf;
 use cpui::{Appearance, Color, Options, Theme};
 
 use crate::i18n::Lang;
+use crate::themes;
 
-pub const ACCENTS: [u32; 5] = [
-    0x2459cd, // 蓝
-    0x246e57, // 翡翠绿
-    0x7c3aed, // 紫罗兰
-    0x9d5b13, // 琥珀
-    0xb72564, // 玫红
-];
-
-pub fn accent_name(lang: Lang, index: usize) -> &'static str {
-    match (index.min(ACCENTS.len() - 1), lang) {
-        (0, Lang::Zh) => "靛蓝",
-        (0, Lang::En) => "Indigo",
-        (1, Lang::Zh) => "翡翠绿",
-        (1, Lang::En) => "Emerald",
-        (2, Lang::Zh) => "紫罗兰",
-        (2, Lang::En) => "Violet",
-        (3, Lang::Zh) => "琥珀",
-        (3, Lang::En) => "Amber",
-        (4, Lang::Zh) => "玫红",
-        (_, Lang::En) => "Rose",
-        (_, Lang::Zh) => "玫红",
-    }
+fn default_font_size() -> u32 {
+    if cfg!(target_os = "macos") { 13 } else { 14 }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,10 +45,16 @@ impl ThemeMode {
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub lang: Lang,
+    /// 浅色 / 深色 / 跟随系统。
     pub theme_mode: ThemeMode,
-    pub accent: usize,
+    /// 主题预设下标，见 `themes::PRESETS`。
+    pub theme_preset: usize,
+    /// 自定义强调色，覆盖预设强调色。
+    pub custom_accent: Option<u32>,
+    pub font_size: u32,
     pub radius: u32,
     pub compact: bool,
+    pub animations: bool,
     pub auto_start: bool,
     pub show_products: bool,
 }
@@ -77,9 +64,12 @@ impl Default for Settings {
         Self {
             lang: Lang::Zh,
             theme_mode: ThemeMode::System,
-            accent: 1,
+            theme_preset: 0,
+            custom_accent: None,
+            font_size: default_font_size(),
             radius: 8,
             compact: false,
+            animations: true,
             auto_start: false,
             show_products: true,
         }
@@ -95,29 +85,7 @@ impl Settings {
         let Ok(text) = std::fs::read_to_string(path) else {
             return settings;
         };
-        for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let value = value.trim();
-            match key.trim() {
-                "lang" => settings.lang = Lang::from_code(value),
-                "theme" => settings.theme_mode = ThemeMode::from_code(value),
-                "accent" => {
-                    settings.accent = value
-                        .parse::<usize>()
-                        .unwrap_or(settings.accent)
-                        .min(ACCENTS.len() - 1);
-                }
-                "radius" => {
-                    settings.radius = value.parse::<u32>().unwrap_or(8).clamp(4, 16);
-                }
-                "compact" => settings.compact = value == "1" || value == "true",
-                "auto_start" => settings.auto_start = value == "1" || value == "true",
-                "show_products" => settings.show_products = value == "1" || value == "true",
-                _ => {}
-            }
-        }
+        parse_config(&text, &mut settings);
         settings
     }
 
@@ -128,18 +96,79 @@ impl Settings {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let text = format!(
-            "lang={}\ntheme={}\naccent={}\nradius={}\ncompact={}\nauto_start={}\nshow_products={}\n",
-            self.lang.code(),
-            self.theme_mode.code(),
-            self.accent,
-            self.radius,
-            self.compact as u8,
-            self.auto_start as u8,
-            self.show_products as u8,
-        );
-        let _ = std::fs::write(path, text);
+        let _ = std::fs::write(path, serialize_config(self));
     }
+}
+
+/// 把配置文件文本应用到设置上；纯函数，便于测试旧键兼容。
+fn parse_config(text: &str, settings: &mut Settings) {
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        match key.trim() {
+            "lang" => settings.lang = Lang::from_code(value),
+            "theme" => settings.theme_mode = ThemeMode::from_code(value),
+            "preset" => {
+                settings.theme_preset = themes::index_of(value)
+                    .or_else(|| value.parse::<usize>().ok())
+                    .map(themes::clamp_index)
+                    .unwrap_or(settings.theme_preset);
+            }
+            "custom_accent" => {
+                settings.custom_accent = parse_hex(value);
+            }
+            "font_size" => {
+                settings.font_size = value
+                    .parse::<u32>()
+                    .unwrap_or(settings.font_size)
+                    .clamp(10, 20);
+            }
+            "radius" => {
+                settings.radius = value.parse::<u32>().unwrap_or(8).clamp(4, 16);
+            }
+            "compact" => settings.compact = value == "1" || value == "true",
+            "animations" => settings.animations = value == "1" || value == "true",
+            "auto_start" => settings.auto_start = value == "1" || value == "true",
+            "show_products" => settings.show_products = value == "1" || value == "true",
+            // 旧版配置里的 accent / base 已由主题预设取代，忽略即可。
+            _ => {}
+        }
+    }
+}
+
+/// 把设置序列化成配置文件文本；纯函数，便于测试往返。
+fn serialize_config(settings: &Settings) -> String {
+    let custom_accent = settings
+        .custom_accent
+        .map(|value| format!("{value:06x}"))
+        .unwrap_or_default();
+    let preset = themes::preset(settings.theme_preset).id;
+    format!(
+        "lang={}\ntheme={}\npreset={}\ncustom_accent={}\nfont_size={}\nradius={}\ncompact={}\nanimations={}\nauto_start={}\nshow_products={}\n",
+        settings.lang.code(),
+        settings.theme_mode.code(),
+        preset,
+        custom_accent,
+        settings.font_size,
+        settings.radius,
+        settings.compact as u8,
+        settings.animations as u8,
+        settings.auto_start as u8,
+        settings.show_products as u8,
+    )
+}
+
+fn parse_hex(value: &str) -> Option<u32> {
+    let value = value
+        .trim()
+        .trim_start_matches('#')
+        .trim_start_matches("0x");
+    if value.is_empty() {
+        return None;
+    }
+    u32::from_str_radix(value, 16).ok().map(|v| v & 0x00ff_ffff)
 }
 
 fn config_path() -> Option<PathBuf> {
@@ -150,54 +179,35 @@ fn config_path() -> Option<PathBuf> {
 }
 
 pub fn themes(settings: &Settings) -> (Theme, Theme) {
-    let base = Color::hex(ACCENTS[settings.accent.min(ACCENTS.len() - 1)]);
     let radius = settings.radius.clamp(4, 16) as f32;
+    let font_size = settings.font_size.clamp(10, 20) as f32;
+    let index = settings.theme_preset;
 
-    let light = Theme {
-        background: Color::hex(0xf8f7f2),
-        surface: Color::hex(0xfdfcf8),
-        muted: Color::hex(0xeeede5),
-        foreground: Color::hex(0x202923),
-        muted_foreground: Color::hex(0x57635c),
-        border: Color::hex(0xdedfd4),
-        border_strong: Color::hex(0xbcc6b9),
-        secondary: Color::hex(0xe9ede5),
-        secondary_foreground: Color::hex(0x27352e),
-        success: Color::hex(0x247449),
-        warning: Color::hex(0x875a17),
-        ..Theme::light()
-    }
-    .with_accent(base)
-    .with_radius(radius);
-    let dark = Theme {
-        background: Color::hex(0x171d1b),
-        surface: Color::hex(0x1d2522),
-        muted: Color::hex(0x26302c),
-        foreground: Color::hex(0xe5ebe3),
-        muted_foreground: Color::hex(0xa7b6ac),
-        border: Color::hex(0x35423b),
-        border_strong: Color::hex(0x50645a),
-        secondary: Color::hex(0x2b3933),
-        secondary_foreground: Color::hex(0xe5ebe3),
-        success: Color::hex(0x93ce83),
-        warning: Color::hex(0xe0b66e),
-        ..Theme::dark()
-    }
-    .with_accent(base.mix(Color::hex(0xedfff6), 0.42))
-    .with_radius(radius);
+    let mut light = themes::build(index, false, radius, font_size, settings.custom_accent);
+    let mut dark = themes::build(index, true, radius, font_size, settings.custom_accent);
 
     if settings.compact {
-        (light.compact(), dark.compact())
-    } else {
-        (light, dark)
+        light = light.compact();
+        dark = dark.compact();
     }
+    if !settings.animations {
+        light = Theme {
+            motion: 0.0,
+            ..light
+        };
+        dark = Theme {
+            motion: 0.0,
+            ..dark
+        };
+    }
+    (light, dark)
 }
 
 pub(crate) fn chrome_color(theme: &Theme) -> Color {
     if theme.is_dark() {
-        Color::hex(0x202925)
+        theme.surface
     } else {
-        Color::hex(0xebece3)
+        theme.muted
     }
 }
 
@@ -219,4 +229,64 @@ pub fn options(settings: &Settings) -> Options {
         .locale(settings.lang.locale())
         .appearance(settings.theme_mode.appearance())
         .themes(light, dark)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_round_trip_in_config() {
+        let mut settings = Settings::default();
+        settings.theme_preset = 4;
+        settings.custom_accent = Some(0x123456);
+        settings.font_size = 18;
+        settings.animations = false;
+        settings.compact = true;
+
+        let text = serialize_config(&settings);
+        let mut loaded = Settings::default();
+        parse_config(&text, &mut loaded);
+        assert_eq!(loaded.theme_preset, 4);
+        assert_eq!(loaded.custom_accent, Some(0x123456));
+        assert_eq!(loaded.font_size, 18);
+        assert!(!loaded.animations);
+        assert!(loaded.compact);
+    }
+
+    #[test]
+    fn themes_apply_preset_and_fine_tuning() {
+        let mut settings = Settings::default();
+        let (default_light, default_dark) = themes(&settings);
+        assert_eq!(default_light.font_size, settings.font_size as f32);
+        assert_eq!(
+            default_light.accent,
+            Color::hex(themes::PRESETS[0].accent_light)
+        );
+
+        settings.theme_preset = 5;
+        settings.custom_accent = Some(0x123456);
+        settings.font_size = 18;
+        settings.animations = false;
+        settings.compact = true;
+        let (light, dark) = themes(&settings);
+        assert_eq!(light.accent, Color::hex(0x123456));
+        assert_eq!(light.font_size, 18.0);
+        assert_eq!(dark.font_size, 18.0);
+        assert_eq!(light.motion, 0.0);
+        assert_eq!(dark.motion, 0.0);
+        assert_ne!(light.background, default_light.background);
+        assert_ne!(dark.background, default_dark.background);
+    }
+
+    #[test]
+    fn legacy_config_keys_are_ignored() {
+        let mut loaded = Settings::default();
+        parse_config(
+            "lang=zh\ntheme=dark\naccent=2\nbase=5\npreset=ocean\n",
+            &mut loaded,
+        );
+        assert_eq!(loaded.theme_preset, 1);
+        assert_eq!(loaded.theme_mode, ThemeMode::Dark);
+    }
 }

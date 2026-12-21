@@ -1,4 +1,7 @@
-//! 文件工作区页：左侧真实扫描到的文件列表，右侧 ffprobe 探测结果。
+//! 文件工作区页：左侧按目录树展示真实扫描到的文件，右侧 ffprobe 探测结果。
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use batcher_core::media::{MediaInfo, format_bitrate, format_size};
 use cpui::{Align, CursorIcon, IconName, Style, Ui};
@@ -17,6 +20,13 @@ use crate::tf;
 impl Shell {
     pub fn workspace_page(&mut self, ui: &mut Ui<'_>) {
         let lang = self.settings.lang;
+        if let Some(paths) = ui.file_dialog_result("workspace-folder-dialog")
+            && let Some(path) = paths.first().cloned()
+        {
+            let text = path.to_string_lossy().into_owned();
+            self.ws_dir_input = text;
+            self.apply_workspace_dir(ui);
+        }
         let selected_count = self
             .files
             .iter()
@@ -75,6 +85,7 @@ impl Shell {
                 .success();
         }
         let muted_fg = ui.theme().muted_foreground;
+        let mut choose_folder = false;
         let switch_folder = ui
             .row()
             .w_fill()
@@ -92,6 +103,15 @@ impl Shell {
                     .w_fill()
                     .small()
                     .submitted();
+                let picked = ui
+                    .button(tr(lang, "选择文件夹", "Choose folder"))
+                    .icon(IconName::FolderOpen)
+                    .outline()
+                    .small()
+                    .clicked();
+                if picked {
+                    choose_folder = true;
+                }
                 let clicked = ui
                     .button(tr(lang, "切换目录", "Switch folder"))
                     .outline()
@@ -99,6 +119,14 @@ impl Shell {
                     .clicked();
                 submitted || clicked
             });
+        if choose_folder {
+            ui.show_file_dialog(
+                "workspace-folder-dialog",
+                cpui::FileDialog::open_folder()
+                    .title(tr(lang, "选择工作区文件夹", "Choose workspace folder"))
+                    .directory(self.engine.workspace_dir.clone()),
+            );
+        }
         if switch_folder {
             self.apply_workspace_dir(ui);
         }
@@ -117,6 +145,7 @@ impl Shell {
                 files,
                 ws_cursor,
                 ws_query,
+                ws_collapsed,
                 ws_info_width,
                 ..
             } = self;
@@ -146,10 +175,12 @@ impl Shell {
                         files_panel(
                             ui,
                             lang,
+                            &engine.workspace_dir,
                             files_ref,
                             probes,
                             ws_query,
                             show_products,
+                            ws_collapsed,
                             cursor_now,
                             &mut cursor_edit,
                             &mut toggles,
@@ -209,14 +240,113 @@ impl Shell {
     }
 }
 
+#[derive(Default)]
+struct DirNode {
+    name: String,
+    path: PathBuf,
+    dirs: BTreeMap<String, DirNode>,
+    files: Vec<usize>,
+}
+
+enum TreeRow {
+    Dir {
+        path: PathBuf,
+        name: String,
+        depth: usize,
+        open: bool,
+        count: usize,
+    },
+    File {
+        index: usize,
+        depth: usize,
+    },
+}
+
+fn build_tree(files: &[FileEntry], visible: &[usize], root: &Path) -> DirNode {
+    let mut node = DirNode {
+        name: String::new(),
+        path: root.to_path_buf(),
+        ..Default::default()
+    };
+    for &index in visible {
+        let file = &files[index];
+        let relative = file.path.strip_prefix(root).unwrap_or(&file.path);
+        let components: Vec<String> = relative
+            .components()
+            .filter_map(|component| match component {
+                std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        if components.is_empty() {
+            continue;
+        }
+        let mut cursor = &mut node;
+        for part in &components[..components.len().saturating_sub(1)] {
+            let dir_path = cursor.path.join(part);
+            cursor = cursor.dirs.entry(part.clone()).or_insert_with(|| DirNode {
+                name: part.clone(),
+                path: dir_path,
+                dirs: BTreeMap::new(),
+                files: Vec::new(),
+            });
+        }
+        cursor.files.push(index);
+    }
+    fn sort_node(node: &mut DirNode, files: &[FileEntry]) {
+        node.files.sort_by(|&a, &b| {
+            files[a]
+                .name
+                .to_lowercase()
+                .cmp(&files[b].name.to_lowercase())
+        });
+        for child in node.dirs.values_mut() {
+            sort_node(child, files);
+        }
+    }
+    sort_node(&mut node, files);
+    node
+}
+
+fn count_tree_files(node: &DirNode) -> usize {
+    node.files.len() + node.dirs.values().map(count_tree_files).sum::<usize>()
+}
+
+fn flatten_tree(
+    node: &DirNode,
+    depth: usize,
+    collapsed: &HashSet<PathBuf>,
+    force_open: bool,
+    rows: &mut Vec<TreeRow>,
+) {
+    for dir in node.dirs.values() {
+        let open = force_open || !collapsed.contains(&dir.path);
+        rows.push(TreeRow::Dir {
+            path: dir.path.clone(),
+            name: dir.name.clone(),
+            depth,
+            open,
+            count: count_tree_files(dir),
+        });
+        if open {
+            flatten_tree(dir, depth + 1, collapsed, force_open, rows);
+        }
+    }
+    for &index in &node.files {
+        rows.push(TreeRow::File { index, depth });
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn files_panel(
     ui: &mut Ui<'_>,
     lang: Lang,
+    workspace_dir: &Path,
     files: &[FileEntry],
     probes: &std::collections::HashMap<std::path::PathBuf, MediaInfo>,
     query: &mut String,
     show_products: bool,
+    collapsed: &mut HashSet<PathBuf>,
     cursor_now: Option<usize>,
     cursor: &mut usize,
     toggles: &mut Vec<(usize, bool)>,
@@ -238,6 +368,9 @@ fn files_panel(
         *cursor = first;
     }
     let mut clicked_cursor = None;
+    let tree = build_tree(files, &visible, workspace_dir);
+    let mut rows = Vec::new();
+    flatten_tree(&tree, 0, collapsed, !q.is_empty(), &mut rows);
 
     ui.column()
         .w_fill()
@@ -328,7 +461,7 @@ fn files_panel(
                             .text_align(Align::End);
                     });
                 divider(ui);
-                if visible.is_empty() {
+                if rows.is_empty() {
                     ui.column().w_fill().p(24).items_center().children(|ui| {
                         ui.empty(tr(lang, "没有视频文件", "No video files"))
                             .description(tr(
@@ -339,78 +472,156 @@ fn files_panel(
                     });
                 } else {
                     ui.scroll().fill().children(|ui| {
-                        let last = visible.len().saturating_sub(1);
-                        for (pos, idx) in visible.iter().copied().enumerate() {
-                            let file = &files[idx];
-                            let is_cursor = Some(idx) == cursor_now;
-                            let product_label = tr(lang, "产物", "Output");
-                            let summary = probes
-                                .get(&file.path)
-                                .map(|info| info.summary())
-                                .unwrap_or_else(|| tr(lang, "未探测", "Not probed").to_string());
-                            let size = std::fs::metadata(&file.path)
-                                .ok()
-                                .map(|meta| format_size(Some(meta.len())))
-                                .unwrap_or_else(|| "—".into());
-                            ui.key(format!("file-{idx}"), |ui| {
-                                let mut checked = file.selected;
-                                let row_bg = if is_cursor {
-                                    selected_fill(&t)
-                                } else {
-                                    t.surface
-                                };
-                                let ((), response) = ui
-                                    .container(
-                                        Style::row()
-                                            .w_fill()
-                                            .px(12)
-                                            .py(6)
-                                            .gap(10)
-                                            .items_center()
-                                            .bg(row_bg),
-                                    )
-                                    .hover(|s| s.bg(if is_cursor { t.accent.alpha(0.22) } else { t.muted }))
-                                    .children_with_response(|ui| {
-                                        if file.product {
-                                            ui.container(Style::default().w(24.0).h(16.0))
-                                                .children(|_| {});
-                                        } else if ui.checkbox(&mut checked, "").changed() {
-                                            toggles.push((idx, checked));
+                        let last = rows.len().saturating_sub(1);
+                        for (pos, row) in rows.iter().enumerate() {
+                            match row {
+                                TreeRow::Dir {
+                                    path,
+                                    name,
+                                    depth,
+                                    open,
+                                    count,
+                                } => {
+                                    ui.key(format!("dir-{}", path.display()), |ui| {
+                                        let ((), response) = ui
+                                            .container(
+                                                Style::row()
+                                                    .w_fill()
+                                                    .pl(12.0 + *depth as f32 * 15.0)
+                                                    .pr(12)
+                                                    .py(5)
+                                                    .gap(6)
+                                                    .items_center()
+                                                    .bg(t.surface),
+                                            )
+                                            .hover(|s| s.bg(t.muted))
+                                            .children_with_response(|ui| {
+                                                ui.icon(if *open {
+                                                    IconName::ChevronDown
+                                                } else {
+                                                    IconName::ChevronRight
+                                                })
+                                                .size(12)
+                                                .text_color(t.muted_foreground);
+                                                ui.icon(if *open {
+                                                    IconName::FolderOpen
+                                                } else {
+                                                    IconName::Folder
+                                                })
+                                                .size(15)
+                                                .text_color(t.accent);
+                                                ui.text(name.as_str())
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .w_fill()
+                                                    .truncate();
+                                                ui.text(format!("{count}"))
+                                                    .text_sm()
+                                                    .muted()
+                                                    .mono();
+                                            });
+                                        if response.hovered() {
+                                            ui.set_cursor(CursorIcon::Pointer);
                                         }
-                                        icon_tile(ui, file.kind.icon(), file.kind.color(&t), 23.0);
-                                        ui.column().w_fill().gap(2).children(|ui| {
-                                            ui.row().w_fill().gap(6).items_center().children(
-                                                |ui| {
-                                                    ui.text(file.name.as_str())
+                                        if response.clicked() {
+                                            if !collapsed.remove(path) {
+                                                collapsed.insert(path.clone());
+                                            }
+                                        }
+                                    });
+                                }
+                                TreeRow::File { index: idx, depth } => {
+                                    let file = &files[*idx];
+                                    let is_cursor = Some(*idx) == cursor_now;
+                                    let product_label = tr(lang, "产物", "Output");
+                                    let summary = probes
+                                        .get(&file.path)
+                                        .map(|info| info.summary())
+                                        .unwrap_or_else(|| {
+                                            tr(lang, "未探测", "Not probed").to_string()
+                                        });
+                                    let size = std::fs::metadata(&file.path)
+                                        .ok()
+                                        .map(|meta| format_size(Some(meta.len())))
+                                        .unwrap_or_else(|| "—".into());
+                                    ui.key(format!("file-{idx}"), |ui| {
+                                        let mut checked = file.selected;
+                                        let row_bg = if is_cursor {
+                                            selected_fill(&t)
+                                        } else {
+                                            t.surface
+                                        };
+                                        let ((), response) = ui
+                                            .container(
+                                                Style::row()
+                                                    .w_fill()
+                                                    .pl(12.0 + *depth as f32 * 15.0 + 8.0)
+                                                    .pr(12)
+                                                    .py(6)
+                                                    .gap(10)
+                                                    .items_center()
+                                                    .bg(row_bg),
+                                            )
+                                            .hover(|s| {
+                                                s.bg(if is_cursor {
+                                                    t.accent.alpha(0.22)
+                                                } else {
+                                                    t.muted
+                                                })
+                                            })
+                                            .children_with_response(|ui| {
+                                                if file.product {
+                                                    ui.container(
+                                                        Style::default().w(24.0).h(16.0),
+                                                    )
+                                                    .children(|_| {});
+                                                } else if ui.checkbox(&mut checked, "").changed()
+                                                {
+                                                    toggles.push((*idx, checked));
+                                                }
+                                                icon_tile(
+                                                    ui,
+                                                    file.kind.icon(),
+                                                    file.kind.color(&t),
+                                                    23.0,
+                                                );
+                                                ui.column().w_fill().gap(2).children(|ui| {
+                                                    ui.row()
+                                                        .w_fill()
+                                                        .gap(6)
+                                                        .items_center()
+                                                        .children(|ui| {
+                                                            ui.text(file.name.as_str())
+                                                                .text_sm()
+                                                                .font_medium()
+                                                                .w_fill()
+                                                                .truncate();
+                                                            if file.product {
+                                                                pill(ui, product_label, t.success);
+                                                            }
+                                                        });
+                                                    ui.text(summary.as_str())
                                                         .text_sm()
-                                                        .font_medium()
+                                                        .muted()
                                                         .w_fill()
                                                         .truncate();
-                                                    if file.product {
-                                                        pill(ui, product_label, t.success);
-                                                    }
-                                                },
-                                            );
-                                            ui.text(summary.as_str())
-                                                .text_sm()
-                                                .muted()
-                                                .w_fill()
-                                                .truncate();
-                                        });
-                                        ui.text(size.as_str())
-                                            .text_sm()
-                                            .muted()
-                                            .mono()
-                                            .w(72.0)
-                                            .text_align(Align::End);
+                                                });
+                                                ui.text(size.as_str())
+                                                    .text_sm()
+                                                    .muted()
+                                                    .mono()
+                                                    .w(72.0)
+                                                    .text_align(Align::End);
+                                            });
+                                        if response.hovered() {
+                                            ui.set_cursor(CursorIcon::Pointer);
+                                        }
+                                        if response.clicked() {
+                                            clicked_cursor = Some(*idx);
+                                        }
                                     });
-                                if response.hovered() {
-                                    ui.set_cursor(CursorIcon::Pointer);
                                 }
-                                if response.clicked() {
-                                    clicked_cursor = Some(idx);
-                                }
-                            });
+                            }
                             if pos < last {
                                 divider(ui);
                             }
@@ -534,6 +745,63 @@ fn info_panel(
             });
         });
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(root: &Path, rel: &str) -> FileEntry {
+        let path = root.join(rel);
+        FileEntry::from_path(&path, &root.join("result"))
+    }
+
+    #[test]
+    fn directory_tree_nests_files_and_respects_collapse() {
+        let root = PathBuf::from("/workspace");
+        let files = vec![
+            entry(&root, "a.mp4"),
+            entry(&root, "clips/b.mp4"),
+            entry(&root, "clips/nested/c.mp4"),
+            entry(&root, "result/out.mp4"),
+        ];
+        let visible: Vec<usize> = (0..files.len()).collect();
+        let tree = build_tree(&files, &visible, &root);
+        let mut rows = Vec::new();
+        let mut collapsed = HashSet::new();
+        flatten_tree(&tree, 0, &collapsed, false, &mut rows);
+        assert!(
+            matches!(&rows[0], TreeRow::Dir { name, depth: 0, open: true, count: 2, .. } if name == "clips")
+        );
+        assert!(
+            matches!(&rows[1], TreeRow::Dir { name, depth: 1, open: true, count: 1, .. } if name == "nested")
+        );
+        assert!(matches!(&rows[2], TreeRow::File { depth: 2, .. }));
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, TreeRow::File { index: 0, depth: 0 }))
+        );
+
+        collapsed.insert(root.join("clips"));
+        rows.clear();
+        flatten_tree(&tree, 0, &collapsed, false, &mut rows);
+        assert!(
+            matches!(&rows[0], TreeRow::Dir { name, open: false, count: 2, .. } if name == "clips")
+        );
+        assert!(
+            !rows.iter().any(
+                |row| matches!(row, TreeRow::File { index, .. } if *index == 1 || *index == 2)
+            ),
+            "折叠后子目录里的文件不应显示"
+        );
+
+        rows.clear();
+        flatten_tree(&tree, 0, &collapsed, true, &mut rows);
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, TreeRow::File { index: 2, depth: 2 }))
+        );
+    }
 }
 
 fn file_header(ui: &mut Ui<'_>, lang: Lang, file: &FileEntry) {
