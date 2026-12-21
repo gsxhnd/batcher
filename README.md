@@ -6,9 +6,9 @@
 
 ```text
 crates/
-  batcher-core/        核心库：模型、命令规划、媒体扫描/探测、队列、输出提交、预设、SQLite 存储
-  batcher-gui/         CPUI 桌面界面（队列、文件工作区、转码预设、设置）
-  batcher-tui/         ratatui + crossterm 终端界面
+  batcher-core/        核心库：任务快照、命令规划、媒体扫描/探测、队列与 SQLite 存储
+  batcher-gui/         CPUI 桌面界面：app/ 处理交互，engine/ 管理工作区和执行，views/ 渲染
+  batcher-tui/         ratatui + crossterm 终端界面：app/ 管理任务与预览，ui/ 渲染
   batcher/             可执行入口：默认 GUI，--tui 启动终端界面
 ```
 
@@ -17,6 +17,8 @@ cargo run                   # 启动桌面 GUI
 cargo run -- --tui         # 启动终端 TUI
 cargo build --release -p batcher
 ```
+
+GUI 和 TUI 共用 `batcher-core` 的命令生成、输出校验、任务快照和执行队列；界面各自负责表单、预览和调度。
 
 ## Rust TUI
 

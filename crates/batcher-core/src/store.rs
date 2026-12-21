@@ -1,10 +1,8 @@
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use sea_orm::{
-    ActiveModelTrait, ConnectionTrait, Database, DatabaseConnection, DbErr, EntityTrait, Set,
-};
+use sea_orm::sea_query::OnConflict;
+use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbErr, EntityTrait, Set};
 use tokio::runtime::Runtime;
 
 use crate::model::{Preset, PresetList, Task};
@@ -38,63 +36,11 @@ pub enum StoreError {
     Runtime(String),
 }
 
-/// SeaORM 实体：业务对象序列化成 JSON 存在 payload 列，便于 Task/Preset 继续演化。
-mod entity {
-    use sea_orm::entity::prelude::*;
-
-    pub mod task {
-        use super::*;
-
-        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-        #[sea_orm(table_name = "tasks")]
-        pub struct Model {
-            #[sea_orm(primary_key, auto_increment = false)]
-            pub id: String,
-            pub payload: String,
-        }
-
-        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-        pub enum Relation {}
-
-        impl ActiveModelBehavior for ActiveModel {}
-    }
-
-    pub mod preset {
-        use super::*;
-
-        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-        #[sea_orm(table_name = "presets")]
-        pub struct Model {
-            #[sea_orm(primary_key, auto_increment = false)]
-            pub id: String,
-            pub payload: String,
-        }
-
-        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-        pub enum Relation {}
-
-        impl ActiveModelBehavior for ActiveModel {}
-    }
-
-    pub mod meta {
-        use super::*;
-
-        #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
-        #[sea_orm(table_name = "meta")]
-        pub struct Model {
-            #[sea_orm(primary_key, auto_increment = false)]
-            pub name: String,
-            pub value: String,
-        }
-
-        #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
-        pub enum Relation {}
-
-        impl ActiveModelBehavior for ActiveModel {}
-    }
-}
+mod entity;
+mod legacy;
 
 use entity::{meta, preset, task};
+pub use legacy::load_legacy_presets;
 
 fn sqlite_url(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
@@ -194,37 +140,27 @@ impl Store {
 
     fn add_warning(&self, message: impl Into<String>) {
         let message = message.into();
-        if let Ok(mut guard) = self.warnings.lock() {
-            if !guard.contains(&message) {
-                guard.push(message);
-            }
+        if let Ok(mut guard) = self.warnings.lock()
+            && !guard.contains(&message)
+        {
+            guard.push(message);
         }
     }
 
     pub fn save_task(&self, task_data: &Task) -> Result<(), StoreError> {
         let payload = serde_json::to_string(task_data)?;
-        let id = task_data.id.clone();
-        self.rt.block_on(async {
-            match task::Entity::find_by_id(id.clone()).one(&self.db).await? {
-                Some(_) => {
-                    task::ActiveModel {
-                        id: Set(id),
-                        payload: Set(payload),
-                    }
-                    .update(&self.db)
-                    .await?;
-                }
-                None => {
-                    task::ActiveModel {
-                        id: Set(id),
-                        payload: Set(payload),
-                    }
-                    .insert(&self.db)
-                    .await?;
-                }
-            }
-            Ok::<_, DbErr>(())
-        })?;
+        self.rt.block_on(
+            task::Entity::insert(task::ActiveModel {
+                id: Set(task_data.id.clone()),
+                payload: Set(payload),
+            })
+            .on_conflict(
+                OnConflict::column(task::Column::Id)
+                    .update_column(task::Column::Payload)
+                    .to_owned(),
+            )
+            .exec_without_returning(&self.db),
+        )?;
         Ok(())
     }
 
@@ -258,30 +194,18 @@ impl Store {
         let payload = serde_json::to_string(&PresetList {
             list: presets.to_vec(),
         })?;
-        self.rt.block_on(async {
-            match preset::Entity::find_by_id("list".to_string())
-                .one(&self.db)
-                .await?
-            {
-                Some(_) => {
-                    preset::ActiveModel {
-                        id: Set("list".to_string()),
-                        payload: Set(payload),
-                    }
-                    .update(&self.db)
-                    .await?;
-                }
-                None => {
-                    preset::ActiveModel {
-                        id: Set("list".to_string()),
-                        payload: Set(payload),
-                    }
-                    .insert(&self.db)
-                    .await?;
-                }
-            }
-            Ok::<_, DbErr>(())
-        })?;
+        self.rt.block_on(
+            preset::Entity::insert(preset::ActiveModel {
+                id: Set("list".into()),
+                payload: Set(payload),
+            })
+            .on_conflict(
+                OnConflict::column(preset::Column::Id)
+                    .update_column(preset::Column::Payload)
+                    .to_owned(),
+            )
+            .exec_without_returning(&self.db),
+        )?;
         Ok(())
     }
 
@@ -339,29 +263,18 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
-        let key = key.to_string();
-        let value = value.to_string();
-        self.rt.block_on(async {
-            match meta::Entity::find_by_id(key.clone()).one(&self.db).await? {
-                Some(_) => {
-                    meta::ActiveModel {
-                        name: Set(key),
-                        value: Set(value),
-                    }
-                    .update(&self.db)
-                    .await?;
-                }
-                None => {
-                    meta::ActiveModel {
-                        name: Set(key),
-                        value: Set(value),
-                    }
-                    .insert(&self.db)
-                    .await?;
-                }
-            }
-            Ok::<_, DbErr>(())
-        })?;
+        self.rt.block_on(
+            meta::Entity::insert(meta::ActiveModel {
+                name: Set(key.to_owned()),
+                value: Set(value.to_owned()),
+            })
+            .on_conflict(
+                OnConflict::column(meta::Column::Name)
+                    .update_column(meta::Column::Value)
+                    .to_owned(),
+            )
+            .exec_without_returning(&self.db),
+        )?;
         Ok(())
     }
 
@@ -375,128 +288,13 @@ impl Store {
     }
 }
 
-pub fn load_legacy_presets(path: &Path) -> Result<Vec<Preset>, String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) => return Err(format!("读取旧预设 {}: {error}", path.display())),
-    };
-    parse_legacy_presets(&text)
-}
-
-fn parse_legacy_presets(text: &str) -> Result<Vec<Preset>, String> {
-    let value: serde_json::Value =
-        serde_json::from_str(text).map_err(|error| format!("解析旧预设失败: {error}"))?;
-    let array = value
-        .as_array()
-        .ok_or_else(|| "旧预设文件不是 JSON 数组".to_string())?;
-    let mut seen = HashSet::new();
-    let mut presets = Vec::new();
-    for (index, item) in array.iter().enumerate() {
-        let (name, args) = match item {
-            serde_json::Value::String(args) => (String::new(), args.clone()),
-            serde_json::Value::Object(map) => (
-                map.get("name")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                map.get("args")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-            ),
-            _ => return Err(format!("第 {} 条旧预设格式无效", index + 1)),
-        };
-        let args = args.trim().to_string();
-        if args.is_empty() || !seen.insert(args.clone()) {
-            continue;
-        }
-        let name = name.trim();
-        let mut preset = Preset::new(
-            format!("legacy-{}", index + 1),
-            if name.is_empty() {
-                format!("旧预设 {}", index + 1)
-            } else {
-                name.to_string()
-            },
-        );
-        preset.description = args.clone();
-        apply_legacy_args(&mut preset, &args);
-        presets.push(preset);
-    }
-    Ok(presets)
-}
-
-fn apply_legacy_args(preset: &mut Preset, args: &str) {
-    let tokens: Vec<&str> = args.split_whitespace().collect();
-    let mut index = 0;
-    while index < tokens.len() {
-        let token = tokens[index];
-        let next = tokens.get(index + 1).copied();
-        match token {
-            "-c" => {
-                if let Some(value) = next {
-                    if value == "copy" {
-                        preset.codec = "copy".into();
-                        preset.audio = "copy".into();
-                    }
-                    index += 2;
-                    continue;
-                }
-            }
-            "-c:v" | "-vcodec" => {
-                if let Some(value) = next {
-                    preset.codec = value.to_string();
-                    index += 2;
-                    continue;
-                }
-            }
-            "-preset" => {
-                if let Some(value) = next {
-                    preset.speed = value.to_string();
-                    index += 2;
-                    continue;
-                }
-            }
-            "-crf" | "-cq" => {
-                if let Some(value) = next {
-                    if let Ok(crf) = value.parse() {
-                        preset.crf = crf;
-                    }
-                    index += 2;
-                    continue;
-                }
-            }
-            "-c:a" | "-acodec" => {
-                if let Some(value) = next {
-                    preset.audio = match value {
-                        "copy" => "copy".into(),
-                        "aac" => "aac192".into(),
-                        other => other.to_string(),
-                    };
-                    index += 2;
-                    continue;
-                }
-            }
-            "-an" => preset.audio = "none".into(),
-            _ => {}
-        }
-        index += 1;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{LogLevel, LogLine, Status, Subtask};
+    use sea_orm::ActiveModelTrait;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("batcher-core-store-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_support::temp_dir;
 
     fn sample_task(id: &str) -> Task {
         let mut task = Task::new(id, "测试任务", "测试队列");

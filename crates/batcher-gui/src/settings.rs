@@ -321,21 +321,23 @@ mod tests {
 
     #[test]
     fn preset_round_trip_in_config() {
-        let mut settings = Settings::default();
-        settings.theme_preset = 4;
-        settings.custom_accent = Some(0x123456);
-        settings.custom_background = Some(0x101014);
-        settings.custom_surface = Some(0x1c1c22);
-        settings.font_size = 18;
-        settings.radius = 12;
-        settings.spacing = 11;
-        settings.animations = false;
-        settings.motion_scroll = false;
-        settings.motion_popup = false;
-        settings.motion_feedback = false;
-        settings.motion_reorder = false;
-        settings.window_size = 2;
-        settings.compact = true;
+        let settings = Settings {
+            theme_preset: 4,
+            custom_accent: Some(0x123456),
+            custom_background: Some(0x101014),
+            custom_surface: Some(0x1c1c22),
+            font_size: 18,
+            radius: 12,
+            spacing: 11,
+            animations: false,
+            motion_scroll: false,
+            motion_popup: false,
+            motion_feedback: false,
+            motion_reorder: false,
+            window_size: 2,
+            compact: true,
+            ..Settings::default()
+        };
 
         let text = serialize_config(&settings);
         let mut loaded = Settings::default();
@@ -383,12 +385,14 @@ mod tests {
 
     #[test]
     fn color_spacing_and_motion_overrides_apply() {
-        let mut settings = Settings::default();
-        settings.custom_background = Some(0x010203);
-        settings.custom_surface = Some(0x040506);
-        settings.spacing = 13;
-        settings.motion_scroll = false;
-        settings.motion_reorder = false;
+        let settings = Settings {
+            custom_background: Some(0x010203),
+            custom_surface: Some(0x040506),
+            spacing: 13,
+            motion_scroll: false,
+            motion_reorder: false,
+            ..Settings::default()
+        };
         let (light, dark) = themes(&settings);
         assert_eq!(light.background, Color::hex(0x010203));
         assert_eq!(dark.background, Color::hex(0x010203));

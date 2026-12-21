@@ -2,6 +2,7 @@ pub mod command;
 pub mod media;
 pub mod model;
 pub mod output;
+pub mod plan;
 pub mod presets;
 pub mod queue;
 pub mod store;
@@ -23,3 +24,6 @@ pub use queue::{
     Progress, ProgressParser, QueueEvent, QueueJob, RunHandle, spawn as spawn_run, spawn_jobs,
 };
 pub use store::{DB_FILE, Store, StoreError, default_data_dir};
+
+#[cfg(test)]
+mod test_support;

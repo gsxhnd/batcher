@@ -1,11 +1,10 @@
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use batcher_core::command::{check_output, input_paths};
-use batcher_core::model::{Attempt, LogLevel, LogLine, Status, now_string};
+use batcher_core::media::format_elapsed;
+use batcher_core::model::{Attempt, LogLevel, Status};
 use batcher_core::queue::{QueueEvent, QueueJob, RunHandle, spawn_jobs};
 
-use crate::app::{App, Mode, TaskRow, format_elapsed, log};
+use crate::app::{App, Mode, TaskRow};
 
 pub struct ActiveBatch {
     id: String,
@@ -120,11 +119,6 @@ impl App {
         };
         let task = &mut self.tasks[index];
         let argv = task.commands.get(item).cloned().unwrap_or_default();
-        let output = task
-            .outputs
-            .get(item)
-            .map(PathBuf::from)
-            .unwrap_or_default();
         batch.item = item;
         batch.failure = None;
         batch.attempt_started = Instant::now();
@@ -147,18 +141,13 @@ impl App {
             return;
         }
         let task = &self.tasks[index];
-        if argv.len() < 2 || output.as_os_str().is_empty() {
-            self.pause_for_failure(index, "缺少命令或输出路径".into());
-            return;
-        }
-        if let Err(error) = check_output(
-            &output,
-            task.commands.iter().flat_map(|argv| input_paths(argv)),
-        ) {
-            self.pause_for_failure(index, error);
-            return;
-        }
-        let job = QueueJob::with_output(argv, output, overwrite).with_input_probe();
+        let job = match QueueJob::for_task_item(task, item, overwrite) {
+            Ok(job) => job,
+            Err(error) => {
+                self.pause_for_failure(index, error);
+                return;
+            }
+        };
         if let Some(batch) = &mut self.active {
             batch.run = Some(spawn_jobs(
                 task.id.clone(),
@@ -248,16 +237,9 @@ impl App {
                 .get_mut(item)
                 .and_then(|attempts| attempts.last_mut())
         {
-            if attempt.logs.len() >= 500 {
-                attempt.logs.remove(0);
-            }
-            attempt.logs.push(LogLine {
-                time: now_string(),
-                level,
-                text: line.clone(),
-            });
+            attempt.push_log(level, line.clone());
         }
-        log(task, level, line);
+        task.push_log(level, line);
     }
 
     fn failed_item(&self) -> Option<(usize, usize, &str)> {
@@ -290,11 +272,7 @@ impl App {
     pub fn skip_failed(&mut self) {
         if let Some((index, item, _)) = self.failed_item() {
             self.tasks[index].subtasks[item].status = Status::Skipped;
-            log(
-                &mut self.tasks[index],
-                LogLevel::Warn,
-                format!("已跳过第 {} 条命令", item + 1),
-            );
+            self.tasks[index].push_log(LogLevel::Warn, format!("已跳过第 {} 条命令", item + 1));
             if self.save_execution(index) {
                 self.next_item(index);
                 self.advance_queue();
@@ -409,22 +387,12 @@ impl App {
             self.status = "请在子任务行删除，执行记录随子任务删除".into();
             return;
         }
-        if item >= task.commands.len() || item >= task.outputs.len() {
+        let mut task = task.clone();
+        if !task.remove_subtask(item) {
             self.status = "任务记录不完整，无法单独删除该子任务".into();
             return;
         }
-        let mut task = task.clone();
-        task.commands.remove(item);
-        task.outputs.remove(item);
-        task.subtasks.remove(item);
-        if item < task.attempts.len() {
-            task.attempts.remove(item);
-        }
-        task.command = task.commands.first().cloned().unwrap_or_default();
         let empty = task.commands.is_empty();
-        if empty {
-            task.status = Status::Cancelled;
-        }
         if let Err(error) = self.store.save_task(&task) {
             self.status = format!("删除子任务失败：{error}");
             return;

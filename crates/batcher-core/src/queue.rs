@@ -1,11 +1,17 @@
-use std::io::{BufRead, BufReader};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+mod progress;
+mod worker;
+
+use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
-use crate::output::OutputCommit;
+use crate::command::{check_output, input_paths};
+use crate::model::Task;
+
+pub use progress::{Progress, ProgressParser};
+pub use worker::spawn_jobs;
 
 #[derive(Debug, Clone)]
 pub enum QueueEvent {
@@ -80,13 +86,28 @@ impl QueueJob {
         }
     }
 
+    /// 从任务快照构造一次执行，在重试时重新核对输出与所有输入。
+    pub fn for_task_item(task: &Task, index: usize, overwrite: bool) -> Result<Self, String> {
+        let (Some(argv), Some(output)) = (task.commands.get(index), task.outputs.get(index)) else {
+            return Err("缺少命令或输出路径".into());
+        };
+        if argv.len() < 2 || output.is_empty() {
+            return Err("缺少命令或输出路径".into());
+        }
+        check_output(
+            Path::new(output),
+            task.commands.iter().flat_map(|argv| input_paths(argv)),
+        )?;
+        Ok(Self::with_output(argv.clone(), PathBuf::from(output), overwrite).with_input_probe())
+    }
+
     /// 附带输入总时长，用于把 ffmpeg 的 out_time 换算成百分比。
     pub fn with_duration(mut self, duration: Option<f64>) -> Self {
         self.duration = duration.filter(|value| value.is_finite() && *value > 0.0);
         self
     }
 
-    /// 在执行线程探测输入时长，避免阻塞 TUI 的按键和重绘。
+    /// 在执行线程探测输入时长，避免阻塞界面。
     pub fn with_input_probe(mut self) -> Self {
         self.probe_input = true;
         self
@@ -121,6 +142,10 @@ impl RunHandle {
     }
 
     pub fn join(mut self) {
+        self.wait();
+    }
+
+    pub fn wait(&mut self) {
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
         }
@@ -129,15 +154,9 @@ impl RunHandle {
 
 impl Drop for RunHandle {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.stop.store(true, Ordering::SeqCst);
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(child) = guard.as_mut()
-        {
-            let _ = child.kill();
-        }
-        if let Some(handle) = self.join.take() {
-            let _ = handle.join();
+        if self.join.is_some() {
+            self.stop();
+            self.wait();
         }
     }
 }
@@ -151,394 +170,11 @@ pub fn spawn(
     spawn_jobs(task_id, vec![QueueJob::command(argv)], events)
 }
 
-/// ffmpeg `-progress` 输出的一个进度快照。
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub struct Progress {
-    /// 已处理的媒体时长（秒）。
-    pub out_time: f64,
-    /// 输入总时长（秒），未知时为 `None`。
-    pub duration: Option<f64>,
-    /// 处理速度倍率，未知时为 `None`。
-    pub speed: Option<f64>,
-    /// 当前帧率，未知时为 `None`。
-    pub fps: Option<f64>,
-    /// 已写出的字节数。
-    pub total_size: Option<u64>,
-    /// `progress=end`。
-    pub done: bool,
-}
-
-impl Progress {
-    /// 完成比例；总时长未知时返回 `None`。
-    pub fn fraction(&self) -> Option<f32> {
-        let duration = self.duration?;
-        if duration <= 0.0 {
-            return None;
-        }
-        Some((self.out_time / duration).clamp(0.0, 1.0) as f32)
-    }
-}
-
-/// 解析 `-progress` 的 key=value 行：以 `progress=continue|end` 结束一个进度块。
-#[derive(Debug, Default)]
-pub struct ProgressParser {
-    duration: Option<f64>,
-    current: Progress,
-}
-
-impl ProgressParser {
-    pub fn new(duration: Option<f64>) -> Self {
-        let duration = duration.filter(|value| value.is_finite() && *value > 0.0);
-        Self {
-            duration,
-            current: Progress {
-                duration,
-                ..Progress::default()
-            },
-        }
-    }
-
-    /// 处理一行；返回一个完整进度块时返回 `Some`。
-    /// 不是进度键的行（普通日志）返回 `None`，调用方按日志处理。
-    pub fn handle(&mut self, line: &str) -> Option<Progress> {
-        let (key, value) = line.split_once('=')?;
-        if !is_progress_key(key) {
-            return None;
-        }
-        let value = value.trim();
-        match key {
-            // out_time_ms 实际也是微秒，命名有历史问题，只用 out_time_us。
-            "out_time_us" | "out_time_ms" => {
-                if let Ok(micros) = value.parse::<i64>()
-                    && micros > 0
-                {
-                    self.current.out_time = micros as f64 / 1_000_000.0;
-                }
-            }
-            "speed" => self.current.speed = parse_positive(value.trim_end_matches('x')),
-            "fps" => self.current.fps = parse_positive(value),
-            "total_size" => self.current.total_size = value.parse::<u64>().ok().filter(|v| *v > 0),
-            "progress" => {
-                self.current.done = value == "end";
-                let snapshot = self.current;
-                self.current = Progress {
-                    duration: self.duration,
-                    ..Progress::default()
-                };
-                return Some(snapshot);
-            }
-            _ => {}
-        }
-        None
-    }
-}
-
-fn is_progress_key(key: &str) -> bool {
-    !key.is_empty()
-        && key
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
-fn parse_positive(raw: &str) -> Option<f64> {
-    raw.trim()
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite() && *value > 0.0)
-}
-
-fn is_ffmpeg(program: &str) -> bool {
-    std::path::Path::new(program)
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .map(|stem| stem.eq_ignore_ascii_case("ffmpeg"))
-        .unwrap_or(false)
-}
-
-/// 顺次执行多个子任务命令；任一失败即停止后续命令。
-pub fn spawn_jobs(
-    task_id: impl Into<String>,
-    jobs: Vec<QueueJob>,
-    events: mpsc::Sender<QueueEvent>,
-) -> RunHandle {
-    let task_id = task_id.into();
-    let stop = Arc::new(AtomicBool::new(false));
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let child_slot: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
-    let worker_stop = Arc::clone(&stop);
-    let worker_cancelled = Arc::clone(&cancelled);
-    let worker_child = Arc::clone(&child_slot);
-    let worker_id = task_id.clone();
-
-    let join = std::thread::spawn(move || {
-        if jobs.is_empty() {
-            let _ = events.send(QueueEvent::Failed {
-                task_id: worker_id,
-                message: "命令参数为空".into(),
-            });
-            return;
-        }
-        if worker_stop.load(Ordering::SeqCst) {
-            let _ = events.send(QueueEvent::Cancelled { task_id: worker_id });
-            return;
-        }
-        let total = jobs.len();
-        let _ = events.send(QueueEvent::Started {
-            task_id: worker_id.clone(),
-        });
-
-        for (index, job) in jobs.into_iter().enumerate() {
-            if worker_stop.load(Ordering::SeqCst) {
-                let _ = events.send(QueueEvent::Cancelled { task_id: worker_id });
-                return;
-            }
-            if job.argv.len() < 2 {
-                let _ = events.send(QueueEvent::Failed {
-                    task_id: worker_id,
-                    message: format!("第 {} 条命令参数为空", index + 1),
-                });
-                return;
-            }
-            let job_duration = job.duration.or_else(|| {
-                if !job.probe_input {
-                    return None;
-                }
-                crate::command::input_paths(&job.argv)
-                    .next()
-                    .and_then(|path| crate::media::probe(path).ok())
-                    .and_then(|info| info.duration)
-            });
-            let mut argv = job.argv;
-            let mut commit = job
-                .output
-                .map(|output| OutputCommit::new(output, job.overwrite));
-            let mut temp_path: Option<PathBuf> = None;
-            if let Some(commit) = &mut commit {
-                if !job.overwrite && commit.final_path().symlink_metadata().is_ok() {
-                    let _ = events.send(QueueEvent::Failed {
-                        task_id: worker_id,
-                        message: crate::output::OutputError::Exists(
-                            commit.final_path().to_path_buf(),
-                        )
-                        .to_string(),
-                    });
-                    return;
-                }
-                if let Err(error) = commit.prepare_parent() {
-                    let _ = events.send(QueueEvent::Failed {
-                        task_id: worker_id,
-                        message: error.to_string(),
-                    });
-                    return;
-                }
-                let output_index = crate::command::output_arg_index(&argv);
-                let temp = match commit.reserve_temp() {
-                    Ok(temp) => temp,
-                    Err(error) => {
-                        let _ = events.send(QueueEvent::Failed {
-                            task_id: worker_id,
-                            message: error.to_string(),
-                        });
-                        return;
-                    }
-                };
-                argv[output_index] = temp.to_string_lossy().into_owned();
-                if is_ffmpeg(&argv[0]) {
-                    // 这里只覆盖本次独占创建的临时文件；正式文件仍由提交器保护。
-                    if let Some(flag) = argv
-                        .iter_mut()
-                        .take_while(|arg| arg.as_str() != "-i")
-                        .find(|arg| arg.as_str() == "-n")
-                    {
-                        *flag = "-y".into();
-                    } else {
-                        argv.insert(1, "-y".into());
-                    }
-                }
-                temp_path = Some(temp);
-            }
-
-            let _ = events.send(QueueEvent::CommandStarted {
-                task_id: worker_id.clone(),
-                index,
-                total,
-            });
-
-            // 只有 ffmpeg 才注入 -progress；其它程序（如测试里的 sh）保持原样。
-            let wants_progress = is_ffmpeg(&argv[0]);
-            let mut command = Command::new(&argv[0]);
-            if wants_progress {
-                command.arg("-progress").arg("pipe:1").arg("-nostats");
-            }
-            let child = command
-                .args(&argv[1..])
-                .stdin(Stdio::null())
-                .stdout(if wants_progress {
-                    Stdio::piped()
-                } else {
-                    Stdio::null()
-                })
-                .stderr(Stdio::piped())
-                .spawn();
-            let mut child = match child {
-                Ok(child) => child,
-                Err(error) => {
-                    if let Some(temp) = &temp_path {
-                        OutputCommit::cleanup(temp);
-                    }
-                    let _ = events.send(QueueEvent::Failed {
-                        task_id: worker_id,
-                        message: format!("无法启动进程: {error}"),
-                    });
-                    return;
-                }
-            };
-            let stderr = child.stderr.take();
-            let stdout = child.stdout.take();
-            {
-                let mut guard = worker_child.lock().unwrap();
-                if worker_stop.load(Ordering::SeqCst) {
-                    let _ = child.kill();
-                }
-                *guard = Some(child);
-            }
-
-            // stderr 单独线程读取，避免与 stdout 进度互相阻塞。
-            let stderr_reader = stderr.map(|stderr| {
-                let events = events.clone();
-                let task_id = worker_id.clone();
-                let stop = Arc::clone(&worker_stop);
-                std::thread::spawn(move || {
-                    for line in BufReader::new(stderr).lines() {
-                        if stop.load(Ordering::SeqCst) {
-                            break;
-                        }
-                        match line {
-                            Ok(line) => {
-                                let line = line.trim().to_string();
-                                if !line.is_empty() {
-                                    let _ = events.send(QueueEvent::Log {
-                                        task_id: task_id.clone(),
-                                        line,
-                                    });
-                                }
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                })
-            });
-
-            if let Some(stdout) = stdout {
-                let mut parser = ProgressParser::new(job_duration);
-                for line in BufReader::new(stdout).lines() {
-                    if worker_stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    let Ok(line) = line else { break };
-                    let line = line.trim();
-                    if line.is_empty() {
-                        continue;
-                    }
-                    if let Some(progress) = parser.handle(line) {
-                        let _ = events.send(QueueEvent::Progress {
-                            task_id: worker_id.clone(),
-                            index,
-                            fraction: progress.fraction(),
-                            out_time: progress.out_time,
-                            speed: progress.speed,
-                        });
-                    }
-                }
-            }
-
-            if let Some(reader) = stderr_reader {
-                let _ = reader.join();
-            }
-
-            // 等待进程结束时不长时间持有锁，停止请求仍能调用 kill。
-            let status = loop {
-                let result = worker_child
-                    .lock()
-                    .unwrap()
-                    .as_mut()
-                    .map(|child| child.try_wait());
-                match result {
-                    Some(Ok(None)) => std::thread::sleep(std::time::Duration::from_millis(10)),
-                    Some(Ok(Some(status))) => break Ok(status),
-                    Some(Err(error)) => break Err(error),
-                    None => break Err(std::io::Error::other("进程句柄丢失")),
-                }
-            };
-
-            if worker_cancelled.load(Ordering::SeqCst) {
-                if let Some(temp) = &temp_path {
-                    OutputCommit::cleanup(temp);
-                }
-                let _ = events.send(QueueEvent::Cancelled { task_id: worker_id });
-                return;
-            }
-
-            match status {
-                Ok(status) if status.success() => {
-                    if let (Some(commit), Some(temp)) = (&mut commit, &temp_path) {
-                        if let Err(error) = commit.commit(temp) {
-                            OutputCommit::cleanup(temp);
-                            let _ = events.send(QueueEvent::Failed {
-                                task_id: worker_id,
-                                message: error.to_string(),
-                            });
-                            return;
-                        }
-                    }
-                    let _ = events.send(QueueEvent::CommandFinished {
-                        task_id: worker_id.clone(),
-                        index,
-                        total,
-                    });
-                }
-                Ok(status) => {
-                    if let Some(temp) = &temp_path {
-                        OutputCommit::cleanup(temp);
-                    }
-                    let _ = events.send(QueueEvent::Failed {
-                        task_id: worker_id,
-                        message: format!(
-                            "第 {} 条命令退出码 {}",
-                            index + 1,
-                            status.code().unwrap_or(-1)
-                        ),
-                    });
-                    return;
-                }
-                Err(error) => {
-                    if let Some(temp) = &temp_path {
-                        OutputCommit::cleanup(temp);
-                    }
-                    let _ = events.send(QueueEvent::Failed {
-                        task_id: worker_id,
-                        message: format!("等待进程失败: {error}"),
-                    });
-                    return;
-                }
-            }
-        }
-
-        let _ = events.send(QueueEvent::Finished { task_id: worker_id });
-    });
-
-    RunHandle {
-        task_id,
-        stop,
-        cancelled,
-        child: child_slot,
-        join: Some(join),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::worker::is_ffmpeg;
     use super::*;
+    use std::process::{Command, Stdio};
 
     #[test]
     fn progress_parser_reads_out_time_speed_and_completion() {
@@ -595,13 +231,7 @@ mod tests {
         result
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("batcher-core-queue-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_support::temp_dir;
 
     #[test]
     fn successful_process_reports_started_and_finished() {

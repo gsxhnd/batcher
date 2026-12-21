@@ -43,10 +43,10 @@ impl OutputCommit {
 
     /// 输出目录只在真正执行时才创建。
     pub fn prepare_parent(&self) -> Result<(), OutputError> {
-        if let Some(parent) = self.final_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = self.final_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
         }
         Ok(())
     }
@@ -162,13 +162,7 @@ fn move_without_replace(temp: &Path, output: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("batcher-core-output-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
+    use crate::test_support::temp_dir;
 
     #[test]
     fn writes_temp_then_commits_to_final() {

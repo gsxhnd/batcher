@@ -190,57 +190,7 @@ pub fn preset_tags(lang: Lang, preset: &Preset) -> String {
     )
 }
 
-/// CRF 只对 x264/x265 与硬件编码器生效。
-pub fn preset_uses_crf(preset: &Preset) -> bool {
-    !matches!(preset.codec.as_str(), "copy" | "prores_ks")
-}
-
-/// 与 core 的 build_command 保持一致的命令行摘要，用于在预设页预览。
-pub fn preset_summary(preset: &Preset) -> String {
-    if let Some(args) = &preset.command_args {
-        return args.clone();
-    }
-    let video = match preset.codec.as_str() {
-        "copy" => "-c:v copy".to_string(),
-        "prores_ks" => "-c:v prores_ks -profile:v 2".to_string(),
-        "h264_videotoolbox" => format!(
-            "-c:v h264_videotoolbox -q:v {:.0}",
-            (51.0 - preset.crf).max(1.0)
-        ),
-        "hevc_nvenc" => format!("-c:v hevc_nvenc -cq {:.0}", preset.crf),
-        codec => format!(
-            "-c:v {codec} -preset {} -crf {:.0}",
-            if preset.speed.is_empty() {
-                "medium"
-            } else {
-                &preset.speed
-            },
-            preset.crf
-        ),
-    };
-    let scale = match preset.resolution.as_str() {
-        "1080p" => " -vf scale=1920:-2",
-        "720p" => " -vf scale=1280:-2",
-        "portrait" => " -vf scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920",
-        _ => "",
-    };
-    let audio = match preset.audio.as_str() {
-        "aac192" => "-c:a aac -b:a 192k",
-        "none" => "-an",
-        _ => "-c:a copy",
-    };
-    let fast = if preset.faststart {
-        " -movflags +faststart"
-    } else {
-        ""
-    };
-    let extra = preset.args.trim();
-    if extra.is_empty() {
-        format!("{video}{scale} {audio}{fast}")
-    } else {
-        format!("{video}{scale} {audio}{fast} {extra}")
-    }
-}
+pub use batcher_core::presets::{preset_args as preset_summary, preset_uses_crf};
 
 // ---- 工作区文件 ----
 

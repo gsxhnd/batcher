@@ -1,14 +1,15 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
-use batcher_core::command::{build_track_job, finish_plan, supports_track};
+use batcher_core::command::{build_track_job, supports_track};
 use batcher_core::media::{self, StreamInfo, StreamKind, scan_inputs_with};
-use batcher_core::model::{LogLevel, Status, Subtask, Task};
+use batcher_core::model::Task;
+use batcher_core::plan::TaskPlan;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::app::{App, Mode, log, new_id};
-use crate::task_form::{ExtractCandidate, default_batch_name, default_output_dir};
+use crate::app::{App, Mode, new_id};
+use crate::task_form::{default_batch_name, default_output_dir};
 
 pub const FIELD_LABELS: [&str; 8] = [
     "源文件 / 目录",
@@ -121,11 +122,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         form.pending = Some(rx);
         std::thread::spawn(move || {
-            let inputs = if source.is_file() {
-                Ok(vec![source])
-            } else {
-                scan_inputs_with(&source, &output, recursive, &suffix)
-            };
+            let inputs = scan_inputs_with(&source, &output, recursive, &suffix);
             let inputs = match inputs {
                 Ok(inputs) if !inputs.is_empty() => inputs,
                 Ok(_) => {
@@ -268,252 +265,27 @@ impl App {
             self.status = "至少需要勾选一条要提取的流".into();
             return;
         }
-        if let Err(error) = finish_plan(&mut jobs) {
-            self.status = error;
-            return;
-        }
+        let job_count = jobs.len();
+        let plan = match TaskPlan::new(jobs, form.notes.clone()) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.status = error.to_string();
+                return;
+            }
+        };
         let name = if form.name.trim().is_empty() {
             default_batch_name(&form.source)
         } else {
             form.name.trim().into()
         };
         let mut task = Task::new(new_id("task"), format!("提取 · {name}"), name);
-        task.summary = format!("按轨提取 · {} 条流", jobs.len());
+        task.summary = format!("按轨提取 · {job_count} 条流");
         task.output = output.to_string_lossy().into_owned();
         task.source = self
             .startup_dir
             .join(form.source.trim())
             .to_string_lossy()
             .into_owned();
-        for job in jobs {
-            let input = batcher_core::command::input_paths(&job.argv)
-                .next()
-                .and_then(Path::file_name)
-                .unwrap_or_default()
-                .to_string_lossy();
-            task.subtasks.push(Subtask {
-                name: format!("{} · {input}", job.label),
-                status: Status::Queued,
-                progress: 0.0,
-                duration: String::new(),
-            });
-            task.commands.push(job.argv);
-            task.outputs.push(job.output.to_string_lossy().into_owned());
-        }
-        task.command = task.commands[0].clone();
-        for note in &form.notes {
-            log(&mut task, LogLevel::Warn, note.clone());
-        }
-        self.preview(task, Mode::Extract);
+        self.preview(plan.into_task(task, ""), Mode::Extract);
     }
-}
-
-type TrackProbeResult = Result<(Vec<ExtractCandidate>, Vec<String>), String>;
-
-/// 新建任务表单的探测上下文。结果写回 Draft 的临时字段，这里只保留异步接收端和去抖状态。
-#[derive(Default)]
-pub struct TaskProbe {
-    pub key: Option<String>,
-    pub rx: Option<Receiver<TrackProbeResult>>,
-    pub due: Option<Instant>,
-    pub restore_picks: bool,
-}
-
-impl App {
-    pub fn reset_new_task_probe(&mut self) {
-        self.task_probe = TaskProbe::default();
-        self.draft.extract_candidates.clear();
-        self.draft.extract_probe_pending = false;
-        self.draft.extract_probe_done = false;
-        self.draft.extract_probe_error = None;
-        self.draft.extract_probe_notes.clear();
-    }
-
-    pub(crate) fn new_task_probe_params(&self) -> Option<(PathBuf, PathBuf, String, bool)> {
-        if !self.draft.extraction_enabled() {
-            return None;
-        }
-        let source_text = self.draft.source.trim();
-        if source_text.is_empty() {
-            return None;
-        }
-        let raw_source = self.startup_dir.join(source_text);
-        let source = raw_source
-            .canonicalize()
-            .unwrap_or_else(|_| raw_source.clone());
-        let output_text = self.draft.output.trim();
-        let raw_output = if output_text.is_empty() {
-            default_output_dir(&source.to_string_lossy())
-        } else {
-            self.startup_dir.join(output_text)
-        };
-        let output = raw_output.canonicalize().unwrap_or(raw_output);
-        Some((
-            source,
-            output,
-            self.draft.resolved_input_format(),
-            self.draft.recursive,
-        ))
-    }
-
-    fn key_from_params(params: &(PathBuf, PathBuf, String, bool)) -> String {
-        format!(
-            "{}\n{}\n{}\n{}",
-            params.0.display(),
-            params.1.display(),
-            params.2,
-            params.3
-        )
-    }
-
-    pub fn new_task_probe_key(&self) -> Option<String> {
-        self.new_task_probe_params()
-            .map(|params| Self::key_from_params(&params))
-    }
-
-    /// 源路径、输出目录、输入后缀或递归开关变化后，旧探测结果和勾选全部失效。
-    pub fn sync_new_task_probe(&mut self) {
-        if self.mode != Mode::NewTask {
-            return;
-        }
-        let params = self.new_task_probe_params();
-        let key = self.new_task_probe_key();
-        if self.task_probe.key == key {
-            return;
-        }
-        let old_key = self.task_probe.key.take();
-        self.task_probe.rx = None;
-        self.task_probe.due = None;
-        self.draft.extract_candidates.clear();
-        self.draft.extract_probe_pending = false;
-        self.draft.extract_probe_done = false;
-        self.draft.extract_probe_error = None;
-        self.draft.extract_probe_notes.clear();
-        let restore = std::mem::take(&mut self.task_probe.restore_picks);
-        if !restore {
-            self.draft.extract_picks.clear();
-        }
-        self.task_probe.key = key;
-        if let Some(params) = params {
-            let immediate = restore || old_key.is_none();
-            self.draft.extract_probe_pending = true;
-            if immediate {
-                self.start_new_task_probe(params);
-            } else {
-                self.task_probe.due = Some(Instant::now() + Duration::from_millis(300));
-            }
-        } else {
-            self.draft.extract_probe_pending = false;
-        }
-        if self.draft.field >= self.draft.field_list().len() {
-            self.draft.normalize_focus();
-        }
-    }
-
-    pub(crate) fn start_new_task_probe(&mut self, params: (PathBuf, PathBuf, String, bool)) {
-        let (source, output, input_format, recursive) = params;
-        let (tx, rx) = mpsc::channel();
-        self.task_probe.rx = Some(rx);
-        self.task_probe.due = None;
-        self.draft.extract_candidates.clear();
-        self.draft.extract_probe_pending = true;
-        self.draft.extract_probe_done = false;
-        self.draft.extract_probe_error = None;
-        self.draft.extract_probe_notes.clear();
-        std::thread::spawn(move || {
-            let _ = tx.send(probe_audio_subtitles(
-                &source,
-                &output,
-                &input_format,
-                recursive,
-            ));
-        });
-    }
-
-    pub fn poll_new_task_probe(&mut self) {
-        if self.mode != Mode::NewTask {
-            return;
-        }
-        self.sync_new_task_probe();
-        if self.task_probe.rx.is_none()
-            && let Some(due) = self.task_probe.due
-            && Instant::now() >= due
-            && let Some(params) = self.new_task_probe_params()
-        {
-            self.start_new_task_probe(params);
-        }
-        let Some(rx) = self.task_probe.rx.take() else {
-            return;
-        };
-        loop {
-            match rx.try_recv() {
-                Ok(Ok((candidates, notes))) => {
-                    self.draft.extract_candidates = candidates;
-                    self.draft.extract_probe_notes = notes;
-                    self.draft.extract_probe_error = None;
-                    let candidates = self.draft.extract_candidates.clone();
-                    self.draft
-                        .extract_picks
-                        .retain(|pick| candidates.iter().any(|candidate| candidate.matches(pick)));
-                }
-                Ok(Err(error)) => {
-                    self.draft.extract_candidates.clear();
-                    self.draft.extract_probe_notes.clear();
-                    self.draft.extract_probe_error = Some(error);
-                }
-                Err(TryRecvError::Empty) => {
-                    self.task_probe.rx = Some(rx);
-                    return;
-                }
-                Err(TryRecvError::Disconnected) => {
-                    self.draft.extract_probe_pending = false;
-                    self.draft.extract_probe_done = true;
-                    self.task_probe.due = None;
-                    self.draft.normalize_focus();
-                    return;
-                }
-            }
-        }
-    }
-}
-
-/// 探测输入里的音频/字幕流；单个文件 probe 失败只记提示，全部失败才作为错误返回。
-pub fn probe_audio_subtitles(
-    source: &Path,
-    output: &Path,
-    input_format: &str,
-    recursive: bool,
-) -> Result<(Vec<ExtractCandidate>, Vec<String>), String> {
-    let inputs = if source.is_file() {
-        vec![source.to_path_buf()]
-    } else {
-        scan_inputs_with(source, output, recursive, input_format)
-            .map_err(|error| format!("扫描源目录失败：{error}"))?
-    };
-    if inputs.is_empty() {
-        return Err("没有找到匹配的视频文件".into());
-    }
-    let mut candidates = Vec::new();
-    let mut notes = Vec::new();
-    let mut probed = 0usize;
-    for input in inputs {
-        match media::probe(&input) {
-            Ok(info) => {
-                probed += 1;
-                for stream in info.streams {
-                    if matches!(stream.kind, Some(StreamKind::Audio | StreamKind::Subtitle)) {
-                        candidates.push(ExtractCandidate {
-                            input: input.clone(),
-                            stream,
-                        });
-                    }
-                }
-            }
-            Err(error) => notes.push(format!("{}：{error}", input.display())),
-        }
-    }
-    if probed == 0 && !notes.is_empty() {
-        return Err(notes.join("；"));
-    }
-    Ok((candidates, notes))
 }

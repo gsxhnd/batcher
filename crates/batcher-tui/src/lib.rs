@@ -1,6 +1,7 @@
 mod app;
 mod execution;
 mod extract;
+mod probe;
 mod task_form;
 mod ui;
 

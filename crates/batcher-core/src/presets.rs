@@ -1,134 +1,88 @@
 use crate::model::Preset;
 
-/// 与 Go 版 internal/presets 对齐的内置预设。
+/// 首次启动时使用的内置预设。
 pub fn builtin_presets() -> Vec<Preset> {
-    let mut presets = Vec::new();
-    presets.push(make(
-        "h264-1080p",
-        "H.264 · 1080p 通用",
-        "兼容性优先的日常转码配置，适合分享与上传",
-        "libx264",
-        20.0,
-        "medium",
-        "1080p",
-    ));
-    presets.push(make(
-        "h265-archive",
-        "H.265 · 高压缩归档",
-        "体积更小，适合长期保存到归档盘",
-        "libx265",
-        24.0,
-        "medium",
-        "keep",
-    ));
-    presets.push(make(
-        "videotoolbox-h264",
-        "Apple VideoToolbox H.264",
-        "利用 Apple 芯片硬件加速，速度优先",
-        "h264_videotoolbox",
-        21.0,
-        "medium",
-        "keep",
-    ));
-    presets.push(make(
-        "nvenc-hevc",
-        "NVIDIA NVENC HEVC",
-        "NVIDIA 硬件编码，适合大批量快速输出",
-        "hevc_nvenc",
-        23.0,
-        "fast",
-        "keep",
-    ));
-    presets.push(make(
-        "lossless-copy",
-        "无损封装 (-c copy)",
-        "不重新编码，只调整封装与字幕轨道",
-        "copy",
-        0.0,
-        "",
-        "keep",
-    ));
-    presets.push(make(
-        "prores-422",
-        "归档 · ProRes 422",
-        "后期剪辑用中间格式，画质优先",
-        "prores_ks",
-        0.0,
-        "",
-        "keep",
-    ));
-    presets.push(make(
-        "shorts-portrait",
-        "短视频 · 竖屏 1080×1920",
-        "自动适配竖屏发布尺寸，输出 MP4",
-        "libx264",
-        22.0,
-        "fast",
-        "portrait",
-    ));
-    presets
+    vec![
+        make(
+            "h264-1080p",
+            "H.264 · 1080p 通用",
+            "兼容性优先的日常转码配置，适合分享与上传",
+            "libx264",
+            20.0,
+            "medium",
+            "1080p",
+        ),
+        make(
+            "h265-archive",
+            "H.265 · 高压缩归档",
+            "体积更小，适合长期保存到归档盘",
+            "libx265",
+            24.0,
+            "medium",
+            "keep",
+        ),
+        make(
+            "videotoolbox-h264",
+            "Apple VideoToolbox H.264",
+            "利用 Apple 芯片硬件加速，速度优先",
+            "h264_videotoolbox",
+            21.0,
+            "medium",
+            "keep",
+        ),
+        make(
+            "nvenc-hevc",
+            "NVIDIA NVENC HEVC",
+            "NVIDIA 硬件编码，适合大批量快速输出",
+            "hevc_nvenc",
+            23.0,
+            "fast",
+            "keep",
+        ),
+        make(
+            "lossless-copy",
+            "无损封装 (-c copy)",
+            "不重新编码，只调整封装与字幕轨道",
+            "copy",
+            0.0,
+            "",
+            "keep",
+        ),
+        make(
+            "prores-422",
+            "归档 · ProRes 422",
+            "后期剪辑用中间格式，画质优先",
+            "prores_ks",
+            0.0,
+            "",
+            "keep",
+        ),
+        make(
+            "shorts-portrait",
+            "短视频 · 竖屏 1080×1920",
+            "自动适配竖屏发布尺寸，输出 MP4",
+            "libx264",
+            22.0,
+            "fast",
+            "portrait",
+        ),
+    ]
 }
 
-/// 把结构化预设转换成 ffmpeg 高级参数文本，供 TUI 的「高级参数」字段预览/编辑。
+pub use crate::command::encode::preset_uses_crf;
+
+/// 将预设转换成与执行参数一致的文本，供界面展示或编辑。
 pub fn preset_args(preset: &Preset) -> String {
-    if let Some(args) = &preset.command_args {
+    if let Some(args) = &preset.command_args
+        && crate::command::parse_advance(args).is_ok_and(|parsed| !parsed.is_empty())
+    {
         return args.clone();
     }
-    let mut args: Vec<String> = Vec::new();
-    if preset.codec == "copy" {
-        args.push("-c:v".into());
-        args.push("copy".into());
-    } else {
-        args.push("-c:v".into());
-        args.push(preset.codec.clone());
-        if !preset.speed.is_empty() {
-            args.push("-preset".into());
-            args.push(preset.speed.clone());
-        }
-        if preset.codec.starts_with("libx")
-            || preset.codec == "h264"
-            || preset.codec == "hevc"
-            || preset.codec.ends_with("_nvenc")
-        {
-            args.push("-crf".into());
-            args.push(format!("{}", preset.crf.round() as i64));
-        }
-        let scale = match preset.resolution.as_str() {
-            "1080p" => Some("scale=1920:-2"),
-            "720p" => Some("scale=1280:-2"),
-            "portrait" => {
-                Some("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920")
-            }
-            _ => None,
-        };
-        if let Some(scale) = scale {
-            args.push("-vf".into());
-            args.push(scale.into());
-        }
-    }
-    match preset.audio.as_str() {
-        "none" => args.push("-an".into()),
-        "aac192" => {
-            args.push("-c:a".into());
-            args.push("aac".into());
-            args.push("-b:a".into());
-            args.push("192k".into());
-        }
-        _ => {
-            args.push("-c:a".into());
-            args.push("copy".into());
-        }
-    }
-    if preset.faststart {
-        args.push("-movflags".into());
-        args.push("+faststart".into());
-    }
-    if !preset.metadata {
-        args.push("-map_metadata".into());
-        args.push("-1".into());
-    }
-    if !preset.args.trim().is_empty() {
-        args.push(preset.args.trim().to_string());
+    let mut args = Vec::new();
+    crate::command::encode::append_encoding(&mut args, preset);
+    crate::command::encode::append_container_options(&mut args, preset);
+    if !preset.args.trim().is_empty() && crate::command::parse_advance(&preset.args).is_ok() {
+        args.push(preset.args.trim().to_owned());
     }
     args.join(" ")
 }
@@ -150,4 +104,36 @@ fn make(
     preset.speed = speed.to_string();
     preset.resolution = resolution.to_string();
     preset
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{build_command, parse_advance};
+    use crate::model::VideoBatchOption;
+
+    #[test]
+    fn displayed_encoding_args_match_executed_args_for_every_builtin_preset() {
+        for mut preset in builtin_presets() {
+            preset.args = "-metadata 'comment=with spaces'".into();
+            assert_args_match(&preset);
+            preset.command_args = Some("-c:v copy -an".into());
+            assert_args_match(&preset);
+            preset.command_args = Some(" ".into());
+            assert_args_match(&preset);
+        }
+    }
+
+    fn assert_args_match(preset: &Preset) {
+        let cmd = build_command(&VideoBatchOption::new("in.mkv", "out.mkv", preset.clone()));
+        let mut actual = cmd[8..cmd.len() - 1].to_vec();
+        let copy = actual.iter().position(|arg| arg == "-c:s").unwrap();
+        actual.drain(copy..copy + 6);
+        assert_eq!(
+            parse_advance(&preset_args(preset)).unwrap(),
+            actual,
+            "{}",
+            preset.id
+        );
+    }
 }

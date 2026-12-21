@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::media::{MediaInfo, StreamInfo, StreamKind};
 
-use super::{PlannedJob, clean_format};
+use super::{PlannedJob, base_args, clean_format};
 
 fn containers(kind: StreamKind, codec: &str) -> &'static [&'static str] {
     use StreamKind::{Audio, Subtitle, Video};
@@ -128,9 +128,7 @@ pub fn build_track_job(
     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
     let index = stream.index;
     let output: PathBuf = output_dir.join(format!("{stem}.{letter}{index}.{suffix}"));
-    let mut argv = ["ffmpeg", "-hide_banner", "-nostdin", "-n"]
-        .map(str::to_owned)
-        .to_vec();
+    let mut argv = base_args(false);
     if kind == StreamKind::Attachment {
         argv.extend([
             format!("-dump_attachment:{index}"),
@@ -183,16 +181,8 @@ pub fn build_remove_tracks_job(
     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
     let output = output_dir.join(format!("{stem}.{suffix}"));
     let input_text = input.to_string_lossy().into_owned();
-    let mut argv = vec![
-        "ffmpeg".into(),
-        "-hide_banner".into(),
-        "-nostdin".into(),
-        "-n".into(),
-        "-i".into(),
-        input_text,
-        "-map".into(),
-        "0".into(),
-    ];
+    let mut argv = base_args(false);
+    argv.extend(["-i".into(), input_text, "-map".into(), "0".into()]);
     for index in indices {
         argv.push("-map".into());
         argv.push(format!("-0:{index}"));

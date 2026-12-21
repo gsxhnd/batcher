@@ -2,12 +2,40 @@ use std::path::PathBuf;
 
 use crate::model::{ExtractOption, Preset, VideoBatchOption};
 
+mod args;
+mod batch;
+mod display;
+pub(crate) mod encode;
 mod extract;
 mod paths;
+
+pub use args::parse_advance;
+pub use batch::{build_batch_plan, plan_batch_target, plan_directory_batch};
+pub use display::format_command;
 
 pub use extract::{build_remove_tracks_job, build_track_job, supports_track};
 pub(crate) use paths::path_key as scan_path_key;
 pub use paths::{check_output, finish_plan, input_paths};
+
+fn base_args(overwrite: bool) -> Vec<String> {
+    [
+        "ffmpeg",
+        "-hide_banner",
+        "-nostdin",
+        if overwrite { "-y" } else { "-n" },
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+fn append_attachment(args: &mut Vec<String>, font: &std::path::Path, index: usize) {
+    args.extend([
+        "-attach".into(),
+        font.to_string_lossy().into_owned(),
+        format!("-metadata:s:t:{index}"),
+        "mimetype=application/x-truetype-font".into(),
+    ]);
+}
 
 pub(crate) fn output_arg_index(argv: &[String]) -> usize {
     argv.iter()
@@ -17,28 +45,26 @@ pub(crate) fn output_arg_index(argv: &[String]) -> usize {
 }
 
 /// 把一次批次的选项规划成 ffmpeg 参数列表。
-/// 规则与 Go 版一致：
+/// 规划规则：
 /// - 所有输入（视频、字幕）位于编码选项之前；
 /// - 转码、字幕、字体内嵌合并到同一条命令；
 /// - 不经过 shell，返回的每一项就是 argv 的一个参数；
 /// - 默认禁止覆盖输出，显式 overwrite 才加 -y，否则加 -n。
 pub fn build_command(option: &VideoBatchOption) -> Vec<String> {
-    build_command_with_attachments(option, 0)
+    build_command_for(option, &option.input, &option.output, 0)
 }
 
-fn build_command_with_attachments(
+fn build_command_for(
     option: &VideoBatchOption,
+    input: &std::path::Path,
+    output: &std::path::Path,
     existing_attachments: usize,
 ) -> Vec<String> {
-    let mut args = Vec::new();
-    args.push("ffmpeg".to_string());
-    args.push("-hide_banner".to_string());
-    args.push("-nostdin".to_string());
-    args.push(if option.overwrite { "-y" } else { "-n" }.to_string());
+    let mut args = base_args(option.overwrite);
 
     // 输入先于所有编码选项。
     args.push("-i".to_string());
-    args.push(option.input.to_string_lossy().into_owned());
+    args.push(input.to_string_lossy().into_owned());
     for group in &option.subtitles {
         args.push("-i".to_string());
         args.push(group.subtitle.to_string_lossy().into_owned());
@@ -72,53 +98,10 @@ fn build_command_with_attachments(
         args.extend(["-c:s", "copy", "-c:t", "copy", "-c:d", "copy"].map(str::to_owned));
         args.extend(advance);
     } else {
-        if preset.codec == "copy" {
-            args.push("-c:v".to_string());
-            args.push("copy".to_string());
-        } else {
-            args.push("-c:v".to_string());
-            args.push(preset.codec.clone());
-            if !preset.speed.is_empty() {
-                args.push("-preset".to_string());
-                args.push(preset.speed.clone());
-            }
-            if preset.codec.starts_with("libx") || preset.codec == "h264" || preset.codec == "hevc"
-            {
-                args.push("-crf".to_string());
-                args.push(format!("{}", preset.crf.round() as u64));
-            }
-            if let Some(scale) = scale_filter(&preset.resolution) {
-                args.push("-vf".to_string());
-                args.push(scale.to_string());
-            }
-        }
-        match preset.audio.as_str() {
-            "none" => {
-                args.push("-an".to_string());
-            }
-            "aac192" => {
-                args.push("-c:a".to_string());
-                args.push("aac".to_string());
-                args.push("-b:a".to_string());
-                args.push("192k".to_string());
-            }
-            _ => {
-                args.push("-c:a".to_string());
-                args.push("copy".to_string());
-            }
-        }
+        encode::append_encoding(&mut args, preset);
         args.extend(["-c:s", "copy", "-c:t", "copy", "-c:d", "copy"].map(str::to_owned));
-        if preset.faststart {
-            args.push("-movflags".to_string());
-            args.push("+faststart".to_string());
-        }
-        if !preset.metadata {
-            args.push("-map_metadata".to_string());
-            args.push("-1".to_string());
-        }
-        if !preset.args.trim().is_empty()
-            && let Ok(extra) = parse_advance(preset.args.trim())
-        {
+        encode::append_container_options(&mut args, preset);
+        if let Ok(extra) = parse_advance(&preset.args) {
             args.extend(extra);
         }
     }
@@ -137,186 +120,26 @@ fn build_command_with_attachments(
         args.push(format!("-disposition:{stream}"));
         args.push(if group.default_track { "default" } else { "0" }.to_string());
     }
-    let mut attach_index = existing_attachments;
-    for group in &option.subtitles {
-        if group.font.as_os_str().is_empty() {
-            continue;
-        }
-        args.push("-attach".to_string());
-        args.push(group.font.to_string_lossy().into_owned());
-        args.push(format!("-metadata:s:t:{attach_index}"));
-        args.push("mimetype=application/x-truetype-font".to_string());
-        attach_index += 1;
-    }
-    let mut extra_fonts = option.font_files.clone();
-    if extra_fonts.is_empty() && !option.fonts_path.as_os_str().is_empty() {
-        extra_fonts = crate::media::scan_fonts(&option.fonts_path).unwrap_or_default();
-    }
-    for font in extra_fonts {
-        args.push("-attach".to_string());
-        args.push(font.to_string_lossy().into_owned());
-        args.push(format!("-metadata:s:t:{attach_index}"));
-        args.push("mimetype=application/x-truetype-font".to_string());
-        attach_index += 1;
+    let extra_fonts = if option.font_files.is_empty() && !option.fonts_path.as_os_str().is_empty() {
+        crate::media::scan_fonts(&option.fonts_path).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let subtitle_fonts = option
+        .subtitles
+        .iter()
+        .map(|group| &group.font)
+        .filter(|path| !path.as_os_str().is_empty());
+    for (index, font) in subtitle_fonts
+        .chain(option.font_files.iter())
+        .chain(extra_fonts.iter())
+        .enumerate()
+    {
+        append_attachment(&mut args, font, existing_attachments + index);
     }
 
-    args.push(option.output.to_string_lossy().into_owned());
+    args.push(output.to_string_lossy().into_owned());
     args
-}
-
-const FORBIDDEN_ADVANCE_OPTIONS: &[&str] = &[
-    "-i",
-    "-y",
-    "-stdin",
-    "-progress",
-    "-L",
-    "-h",
-    "-?",
-    "-help",
-    "--help",
-    "-version",
-    "-buildconf",
-    "-formats",
-    "-muxers",
-    "-demuxers",
-    "-devices",
-    "-codecs",
-    "-decoders",
-    "-encoders",
-    "-bsfs",
-    "-protocols",
-    "-filters",
-    "-pix_fmts",
-    "-layouts",
-    "-sample_fmts",
-    "-dispositions",
-    "-colors",
-    "-sources",
-    "-sinks",
-    "-hwaccels",
-    "-report",
-    "-print_graphs_file",
-    "-vstats",
-    "-vstats_file",
-    "-sdp_file",
-];
-
-const FLAG_ONLY_ADVANCE_OPTIONS: &[&str] = &[
-    "-an",
-    "-vn",
-    "-sn",
-    "-dn",
-    "-shortest",
-    "-bitexact",
-    "-copyinkf",
-    "-autorotate",
-    "-autoscale",
-    "-stats",
-    "-nostats",
-    "-qphist",
-    "-psnr",
-    "-re",
-];
-
-/// 解析高级参数文本：支持单/双引号和反斜杠转义，不展开变量，不经 shell。
-pub fn parse_advance(raw: &str) -> Result<Vec<String>, String> {
-    let mut args = Vec::new();
-    let mut current = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut has_token = false;
-    for ch in raw.chars() {
-        if escaped {
-            current.push(ch);
-            has_token = true;
-            escaped = false;
-            continue;
-        }
-        if in_single {
-            if ch == '\'' {
-                in_single = false;
-            } else {
-                current.push(ch);
-            }
-            has_token = true;
-            continue;
-        }
-        if in_double {
-            match ch {
-                '"' => in_double = false,
-                '\\' => escaped = true,
-                _ => current.push(ch),
-            }
-            has_token = true;
-            continue;
-        }
-        match ch {
-            '\\' => {
-                escaped = true;
-                has_token = true;
-            }
-            '\'' => {
-                in_single = true;
-                has_token = true;
-            }
-            '"' => {
-                in_double = true;
-                has_token = true;
-            }
-            c if c.is_whitespace() => {
-                if has_token {
-                    args.push(std::mem::take(&mut current));
-                    has_token = false;
-                }
-            }
-            c => {
-                current.push(c);
-                has_token = true;
-            }
-        }
-    }
-    if escaped {
-        return Err("高级参数末尾有未完成的转义".into());
-    }
-    if in_single || in_double {
-        return Err("高级参数引号未闭合".into());
-    }
-    if has_token {
-        args.push(current);
-    }
-    validate_advance_args(&args)?;
-    Ok(args)
-}
-
-fn validate_advance_args(args: &[String]) -> Result<(), String> {
-    for (index, arg) in args.iter().enumerate() {
-        if FORBIDDEN_ADVANCE_OPTIONS.contains(&arg.as_str())
-            || arg == "-dump_attachment"
-            || arg.starts_with("-dump_attachment:")
-        {
-            return Err(format!("高级参数不允许使用 {arg}"));
-        }
-        if arg.starts_with('-') {
-            continue;
-        }
-        let previous_is_option = index > 0 && args[index - 1].starts_with('-');
-        let previous_is_flag =
-            index > 0 && FLAG_ONLY_ADVANCE_OPTIONS.contains(&args[index - 1].as_str());
-        if index == 0 || !previous_is_option || previous_is_flag {
-            return Err(format!("高级参数不能包含额外输出文件: {arg}"));
-        }
-    }
-    Ok(())
-}
-
-fn scale_filter(resolution: &str) -> Option<&'static str> {
-    match resolution {
-        "1080p" => Some("scale=1920:-2"),
-        "720p" => Some("scale=1280:-2"),
-        "portrait" => Some("scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"),
-        _ => None,
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -342,213 +165,9 @@ fn source_ext(input: &std::path::Path, fallback: &str) -> String {
         .unwrap_or_else(|| clean_format(fallback))
 }
 
-/// 为批次里的每个输入文件分别生成命令与输出路径。
-/// 多文件时输出按文件名落到输出目录；单文件且输出带扩展名时按指定文件输出。
-/// 勾选提取/去轨道时会为同一输入追加独立子任务。
-pub fn build_batch_plan(
-    template: &VideoBatchOption,
-    inputs: &[std::path::PathBuf],
-    output_target: &std::path::Path,
-) -> Vec<PlannedJob> {
-    plan_batch(template, inputs, output_target, false)
-        .map(|(jobs, _)| jobs)
-        .unwrap_or_default()
-}
-
-/// 按目录规划 TUI 批次，保留没有生成子任务的跳过说明。
-pub fn plan_directory_batch(
-    template: &VideoBatchOption,
-    inputs: &[PathBuf],
-    output_dir: &std::path::Path,
-) -> Result<(Vec<PlannedJob>, Vec<String>), String> {
-    plan_batch(template, inputs, output_dir, true)
-}
-
-fn plan_batch(
-    template: &VideoBatchOption,
-    inputs: &[PathBuf],
-    output_target: &std::path::Path,
-    checked_directory: bool,
-) -> Result<(Vec<PlannedJob>, Vec<String>), String> {
-    let single_file_output = !checked_directory
-        && inputs.len() == 1
-        && !output_target.is_dir()
-        && output_target.extension().is_some();
-    let output_format = clean_format(&template.output_format);
-    let mut jobs = Vec::new();
-    let mut all_notes = Vec::new();
-    let needs_main = template.convert || template.add_subtitle || template.add_fonts;
-    for input in inputs {
-        let stem = input
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "output".into());
-        let main_output = if single_file_output {
-            output_target.to_path_buf()
-        } else if !output_format.is_empty() {
-            output_target.join(format!("{stem}.{output_format}"))
-        } else {
-            let name = input
-                .file_name()
-                .map(|n| n.to_os_string())
-                .unwrap_or_else(|| "output".into());
-            output_target.join(name)
-        };
-        let mut notes = Vec::new();
-        let mut probed = None;
-        if template.extract_audio
-            || template.extract_subtitle
-            || (checked_directory && template.add_fonts)
-        {
-            probed = crate::media::probe(input).ok();
-        }
-        let audio_suffix = clean_format(&template.extract_audio_format);
-        let audio_suffix = if audio_suffix.is_empty() {
-            "m4a"
-        } else {
-            &audio_suffix
-        };
-        let sub_suffix = clean_format(&template.extract_sub_format);
-        let sub_suffix = if sub_suffix.is_empty() {
-            source_ext(input, &template.input_format)
-        } else {
-            sub_suffix
-        };
-        let mut has_audio = template.extract_audio;
-        let mut has_sub = template.extract_subtitle;
-        if let Some(info) = &probed {
-            if checked_directory {
-                extract::validate_bulk(
-                    input,
-                    info,
-                    has_audio.then_some(audio_suffix),
-                    has_sub.then_some(sub_suffix.as_str()),
-                )?;
-            }
-            if has_audio && info.streams_of(crate::media::StreamKind::Audio).count() == 0 {
-                has_audio = false;
-                notes.push(format!(
-                    "{} 没有音轨，已跳过提取音频",
-                    input
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                ));
-            }
-            if has_sub && info.streams_of(crate::media::StreamKind::Subtitle).count() == 0 {
-                has_sub = false;
-                notes.push(format!(
-                    "{} 没有字幕流，已跳过提取字幕",
-                    input
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
-                ));
-            }
-        }
-        all_notes.extend(notes.iter().cloned());
-        if needs_main {
-            let mut each = template.clone();
-            each.input = input.clone();
-            each.output = main_output.clone();
-            let existing_attachments = probed.as_ref().map_or(0, |info| {
-                info.streams_of(crate::media::StreamKind::Attachment)
-                    .count()
-            });
-            let argv = build_command_with_attachments(&each, existing_attachments);
-            jobs.push(PlannedJob {
-                output: main_output,
-                argv,
-                label: String::new(),
-                notes,
-            });
-        }
-        if has_audio {
-            let output = output_target.join(format!("{stem}.{audio_suffix}"));
-            let argv = vec![
-                "ffmpeg".into(),
-                "-hide_banner".into(),
-                "-nostdin".into(),
-                if template.overwrite { "-y" } else { "-n" }.into(),
-                "-i".into(),
-                input.to_string_lossy().into_owned(),
-                "-map".into(),
-                "0:a".into(),
-                "-c".into(),
-                "copy".into(),
-                output.to_string_lossy().into_owned(),
-            ];
-            jobs.push(PlannedJob {
-                output,
-                argv,
-                label: "提取音频".into(),
-                notes: Vec::new(),
-            });
-        }
-        if has_sub {
-            let output = output_target.join(format!("{stem}.{sub_suffix}"));
-            let argv = vec![
-                "ffmpeg".into(),
-                "-hide_banner".into(),
-                "-nostdin".into(),
-                if template.overwrite { "-y" } else { "-n" }.into(),
-                "-i".into(),
-                input.to_string_lossy().into_owned(),
-                "-map".into(),
-                "0:s".into(),
-                "-c".into(),
-                "copy".into(),
-                output.to_string_lossy().into_owned(),
-            ];
-            jobs.push(PlannedJob {
-                output,
-                argv,
-                label: "提取字幕".into(),
-                notes: Vec::new(),
-            });
-        }
-        if template.remove_extracted && (has_audio || has_sub) {
-            let suffix = source_ext(input, &template.input_format);
-            let output = output_target.join(format!("{stem}.{suffix}"));
-            let mut argv = vec![
-                "ffmpeg".into(),
-                "-hide_banner".into(),
-                "-nostdin".into(),
-                if template.overwrite { "-y" } else { "-n" }.into(),
-                "-i".into(),
-                input.to_string_lossy().into_owned(),
-                "-map".into(),
-                "0".into(),
-            ];
-            if has_audio {
-                argv.push("-map".into());
-                argv.push("-0:a".into());
-            }
-            if has_sub {
-                argv.push("-map".into());
-                argv.push("-0:s".into());
-            }
-            argv.push("-c".into());
-            argv.push("copy".into());
-            argv.push(output.to_string_lossy().into_owned());
-            jobs.push(PlannedJob {
-                output,
-                argv,
-                label: "去轨道".into(),
-                notes: Vec::new(),
-            });
-        }
-    }
-    Ok((jobs, all_notes))
-}
-
 /// 提取任务：只重新封装勾选的流，不重新编码视频与音频。
 pub fn build_extract_command(option: &ExtractOption) -> Vec<String> {
-    let mut args = Vec::new();
-    args.push("ffmpeg".to_string());
-    args.push("-hide_banner".to_string());
-    args.push("-nostdin".to_string());
-    args.push(if option.overwrite { "-y" } else { "-n" }.to_string());
+    let mut args = base_args(option.overwrite);
     args.push("-i".to_string());
     args.push(option.input.to_string_lossy().into_owned());
 
@@ -568,84 +187,11 @@ pub fn build_extract_command(option: &ExtractOption) -> Vec<String> {
     args.push("copy".to_string());
 
     for (index, font) in option.fonts.iter().enumerate() {
-        args.push("-attach".to_string());
-        args.push(font.to_string_lossy().into_owned());
-        args.push(format!("-metadata:s:t:{index}"));
-        args.push("mimetype=application/x-truetype-font".to_string());
+        append_attachment(&mut args, font, index);
     }
 
     args.push(option.output.to_string_lossy().into_owned());
     args
-}
-
-/// 把 argv 重新排版成一行可读的命令，用于 TUI 展示。
-/// 这只做展示，不会被 shell 执行；需要执行时直接使用 build_command 返回的 argv。
-pub fn format_command(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| quote_arg(arg))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[cfg(windows)]
-fn quote_arg(arg: &str) -> String {
-    if arg.is_empty()
-        || arg
-            .chars()
-            .any(|ch| !ch.is_alphanumeric() && !"-_./:=+".contains(ch))
-    {
-        format!("'{}'", arg.replace('\'', "''"))
-    } else {
-        arg.to_owned()
-    }
-}
-
-#[cfg(not(windows))]
-fn quote_arg(arg: &str) -> String {
-    if arg.is_empty() {
-        return "\"\"".to_string();
-    }
-    let needs_quote = arg.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '"' | '\\'
-                    | '\''
-                    | '#'
-                    | '$'
-                    | '`'
-                    | ';'
-                    | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '('
-                    | ')'
-                    | '{'
-                    | '}'
-                    | '['
-                    | ']'
-                    | '*'
-                    | '?'
-                    | '!'
-                    | '~'
-            )
-    });
-    if !needs_quote {
-        return arg.to_string();
-    }
-    let mut out = String::from("\"");
-    for ch in arg.chars() {
-        match ch {
-            '"' | '\\' | '$' | '`' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]

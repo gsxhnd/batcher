@@ -60,7 +60,10 @@ pub fn finish_plan(jobs: &mut [PlannedJob]) -> Result<(), String> {
             candidate = parent.join(format!("{stem}-{count}{suffix}"));
         }
         let index = output_arg_index(&job.argv);
-        job.argv[index] = candidate.to_string_lossy().into_owned();
+        let Some(argument) = job.argv.get_mut(index) else {
+            return Err(format!("缺少输出参数：{}", job.output.display()));
+        };
+        *argument = candidate.to_string_lossy().into_owned();
         job.output = candidate;
     }
     let inputs: HashSet<&Path> = jobs.iter().flat_map(|job| input_paths(&job.argv)).collect();
