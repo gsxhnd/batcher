@@ -12,12 +12,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use batcher_core::media;
-use batcher_core::model::{LogLevel, LogLine, Status, SubtitleGroup};
+use batcher_core::model::{LogLevel, LogLine, Status};
 use batcher_core::store::Store;
 use cpui::{App, Context, Offscreen, Theme, Ui, Window};
 
-use crate::app::{EXTRACT_TASK, NEW_TASK, SHORTCUTS, Shell};
-use crate::engine::Engine;
+use crate::app::{EXTRACT_TASK, NEW_TASK, SHORTCUTS, Shell, empty_subtitle_group};
+use crate::engine::{Engine, SubtitleSpec};
 use crate::i18n::Lang;
 use crate::model::Page;
 use crate::settings;
@@ -142,7 +142,12 @@ impl App for WithDialog {
 }
 
 fn render_dialog(shell: Shell, theme: Theme, key: &'static str, name: &str) {
-    let mut target = Offscreen::new(1180.0, 760.0, 2.0).expect("离屏渲染目标");
+    render_dialog_sized(shell, theme, key, name, 760.0);
+}
+
+/// 表单很长时用更高的窗口渲染，才能在一张图里看全所有分区。
+fn render_dialog_sized(shell: Shell, theme: Theme, key: &'static str, name: &str, height: f32) {
+    let mut target = Offscreen::new(1180.0, height, 2.0).expect("离屏渲染目标");
     let mut ctx = Context::new(theme);
     let mut app = WithDialog { shell, key };
     // 弹窗状态在帧末生效，滑入动画要跑完才会停在最终位置。
@@ -203,12 +208,13 @@ fn build_shell_with(with_tasks: bool) -> Shell {
         return Shell::new(engine);
     }
 
-    let group = SubtitleGroup {
-        subtitle: workspace.join("sub.srt"),
-        font: PathBuf::new(),
+    let subtitle = SubtitleSpec {
+        same_name: false,
+        suffix: String::new(),
+        file: workspace.join("sub.srt"),
         language: "zho".into(),
-        default_track: true,
         title: "简体中文".into(),
+        default_track: true,
     };
     let first = engine
         .create_task(
@@ -216,7 +222,10 @@ fn build_shell_with(with_tasks: bool) -> Shell {
             workspace.join("result").to_str().unwrap(),
             "电影批处理",
             0,
-            vec![group],
+            true,
+            vec![subtitle],
+            false,
+            Vec::new(),
             false,
         )
         .unwrap();
@@ -226,6 +235,9 @@ fn build_shell_with(with_tasks: bool) -> Shell {
             workspace.join("result").to_str().unwrap(),
             "纪录片",
             1,
+            false,
+            Vec::new(),
+            false,
             Vec::new(),
             false,
         )
@@ -367,4 +379,36 @@ fn snapshots_render_every_page() {
     render_dialog(shell, dark, NEW_TASK, "new-task-dark");
     render_dialog(build_shell(), dark, EXTRACT_TASK, "extract-dark");
     render_dialog(build_shell(), dark, SHORTCUTS, "shortcuts-dark");
+
+    // 新建任务表单：展开字幕与字体，核对多条字幕流和字体清单的排版。
+    let mut form = build_shell_with(false);
+    let workspace = form.engine.workspace_dir.clone();
+    let fonts = workspace.join("fonts");
+    std::fs::create_dir_all(&fonts).unwrap();
+    for name in [
+        "SourceHanSansSC-Regular.otf",
+        "SourceHanSansTC-Regular.otf",
+        "NotoSans-Regular.ttf",
+    ] {
+        std::fs::write(fonts.join(name), b"font").unwrap();
+    }
+    form.draft.source = workspace.to_string_lossy().into_owned();
+    form.draft.output = workspace.join("result").to_string_lossy().into_owned();
+    form.draft.add_subtitle = true;
+    let mut group = empty_subtitle_group();
+    group.suffix = "zh.srt".into();
+    group.default = true;
+    let mut traditional = empty_subtitle_group();
+    traditional.language = 1;
+    traditional.suffix = "zh-Hant.srt".into();
+    form.draft.groups = vec![group, traditional];
+    form.draft.add_fonts = true;
+    form.draft.fonts_dir = fonts.to_string_lossy().into_owned();
+    render_dialog_sized(
+        form,
+        dark,
+        NEW_TASK,
+        "new-task-subtitles-fonts-dark",
+        1500.0,
+    );
 }

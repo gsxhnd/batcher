@@ -7,6 +7,8 @@ mod execution;
 mod task;
 mod workspace;
 
+pub use task::SubtitleSpec;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;

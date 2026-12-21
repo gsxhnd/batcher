@@ -8,8 +8,21 @@ use batcher_core::plan::TaskPlan;
 
 fn test_engine(name: &str) -> (Engine, PathBuf) {
     let root = std::env::temp_dir().join(format!("batcher-gui-{name}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
     let store = Store::open_dir(&root).unwrap();
     (Engine::new(store), root)
+}
+
+fn same_name(suffix: &str, default_track: bool) -> SubtitleSpec {
+    SubtitleSpec {
+        same_name: true,
+        suffix: suffix.into(),
+        file: PathBuf::new(),
+        language: "zho".into(),
+        title: "简体中文".into(),
+        default_track,
+    }
 }
 
 #[test]
@@ -19,7 +32,17 @@ fn rejects_gui_batch_and_extraction_that_would_overwrite_the_source() {
     fs::write(&input, b"video").unwrap();
     let path = input.to_str().unwrap();
     let batch_error = engine
-        .create_task(path, path, "任务", 0, Vec::new(), true)
+        .create_task(
+            path,
+            path,
+            "任务",
+            0,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            true,
+        )
         .unwrap_err();
     let extract_error = engine
         .create_extract_task(path, path, true, false, false, true)
@@ -28,6 +51,135 @@ fn rejects_gui_batch_and_extraction_that_would_overwrite_the_source() {
     assert!(extract_error.contains("输出与输入是同一个文件"));
     assert!(engine.store.list_tasks().unwrap().is_empty());
     assert_eq!(fs::read(input).unwrap(), b"video");
+}
+
+#[test]
+fn same_name_subtitles_resolve_per_video_and_fonts_are_attached() {
+    let (mut engine, dir) = test_engine("subtitle-fonts");
+    let output = dir.join("result");
+    fs::create_dir_all(&output).unwrap();
+    for name in ["ep01.mkv", "ep02.mkv"] {
+        fs::write(dir.join(name), b"video").unwrap();
+        fs::write(dir.join(name.replace(".mkv", ".zh.srt")), b"sub").unwrap();
+    }
+    let fonts = dir.join("fonts");
+    fs::create_dir_all(&fonts).unwrap();
+    fs::write(fonts.join("SourceHan.otf"), b"font").unwrap();
+
+    let id = engine
+        .create_task(
+            dir.to_str().unwrap(),
+            output.to_str().unwrap(),
+            "队列",
+            0,
+            true,
+            vec![same_name("zh.srt", true)],
+            true,
+            vec![fonts.join("SourceHan.otf")],
+            false,
+        )
+        .unwrap();
+    let task = engine.task(&id).unwrap();
+    assert_eq!(task.commands.len(), 2);
+    for (command, stem) in task.commands.iter().zip(["ep01", "ep02"]) {
+        let subtitle = dir.join(format!("{stem}.zh.srt"));
+        assert!(
+            command
+                .windows(2)
+                .any(|pair| pair[0] == "-i" && pair[1] == subtitle.to_string_lossy()),
+            "{stem} 应该带上自己的同名字幕"
+        );
+        assert!(command.windows(2).any(|pair| pair[0] == "-attach"));
+        assert!(command.iter().any(|arg| arg == "title=简体中文"));
+    }
+}
+
+#[test]
+fn subtitle_and_font_options_are_validated() {
+    let (mut engine, dir) = test_engine("subtitle-validation");
+    let input = dir.join("clip.mkv");
+    fs::write(&input, b"video").unwrap();
+    let source = dir.to_str().unwrap();
+    let output = dir.join("result");
+    let output = output.to_str().unwrap();
+
+    let no_subtitle = engine
+        .create_task(
+            source,
+            output,
+            "队列",
+            0,
+            true,
+            Vec::new(),
+            false,
+            Vec::new(),
+            false,
+        )
+        .unwrap_err();
+    assert!(no_subtitle.contains("至少添加一条字幕"));
+
+    let empty_suffix = engine
+        .create_task(
+            source,
+            output,
+            "队列",
+            0,
+            true,
+            vec![same_name("", false)],
+            false,
+            Vec::new(),
+            false,
+        )
+        .unwrap_err();
+    assert!(empty_suffix.contains("后缀"));
+
+    let two_defaults = engine
+        .create_task(
+            source,
+            output,
+            "队列",
+            0,
+            true,
+            vec![same_name("zh.srt", true), same_name("zh-Hant.srt", true)],
+            false,
+            Vec::new(),
+            false,
+        )
+        .unwrap_err();
+    assert!(two_defaults.contains("默认字幕"));
+
+    let missing_font = engine
+        .create_task(
+            source,
+            output,
+            "队列",
+            0,
+            false,
+            Vec::new(),
+            true,
+            Vec::new(),
+            false,
+        )
+        .unwrap_err();
+    assert!(missing_font.contains("字体"));
+
+    let mp4 = dir.join("clip.mp4");
+    fs::write(&mp4, b"video").unwrap();
+    let wrong_container = engine
+        .create_task(
+            mp4.to_str().unwrap(),
+            output,
+            "队列",
+            0,
+            false,
+            Vec::new(),
+            true,
+            vec![dir.join("SourceHan.otf")],
+            false,
+        )
+        .unwrap_err();
+    assert!(wrong_container.contains("mkv/mka"));
+    assert!(engine.store.list_tasks().unwrap().is_empty());
 }
 
 #[test]

@@ -183,12 +183,14 @@ impl App for Shell {
     }
 }
 
-/// 供视图层复用的字幕组默认值。
+/// 供视图层复用的字幕流默认值：默认按视频同名 + 后缀匹配。
 pub fn empty_subtitle_group() -> SubtitleDraft {
     SubtitleDraft {
-        subtitle: String::new(),
-        font: String::new(),
+        same_name: true,
+        suffix: "srt".into(),
+        file: String::new(),
         language: 0,
+        title: String::new(),
         default: false,
     }
 }

@@ -303,22 +303,80 @@ pub fn stream_kind_counts(lang: Lang, info: &MediaInfo) -> String {
 
 // ---- 表单草稿 ----
 
-pub struct SubtitleDraft {
-    pub subtitle: String,
-    pub font: String,
-    pub language: usize,
-    pub default: bool,
+/// 内置字幕语言：ISO 639-2 代码与默认轨道名称。
+pub struct LanguageOption {
+    pub code: &'static str,
+    /// 轨道名称（title）的默认值，用户可以覆盖。
+    pub title: &'static str,
+    zh: &'static str,
+    en: &'static str,
 }
 
-pub const LANGUAGES: [&str; 4] = ["zho", "eng", "jpn", ""];
+/// 简体中文用 `zho`、繁体中文用 `chi`（ISO 639-2 的两个中文代码），
+/// 轨道名称再区分简繁，播放器里能直接分辨。
+pub const LANGUAGES: [LanguageOption; 5] = [
+    LanguageOption {
+        code: "zho",
+        title: "简体中文",
+        zh: "简体中文",
+        en: "Simplified Chinese",
+    },
+    LanguageOption {
+        code: "chi",
+        title: "繁体中文",
+        zh: "繁体中文",
+        en: "Traditional Chinese",
+    },
+    LanguageOption {
+        code: "eng",
+        title: "English",
+        zh: "English",
+        en: "English",
+    },
+    LanguageOption {
+        code: "jpn",
+        title: "日本語",
+        zh: "日本語",
+        en: "Japanese",
+    },
+    LanguageOption {
+        code: "",
+        title: "",
+        zh: "跟随原字幕",
+        en: "Follow source subtitles",
+    },
+];
 
 pub fn language_label(lang: Lang, index: usize) -> &'static str {
-    match index {
-        0 => tr(lang, "简体中文", "Simplified Chinese"),
-        1 => "English",
-        2 => "日本語",
-        _ => tr(lang, "跟随原字幕", "Follow source subtitles"),
-    }
+    LANGUAGES
+        .get(index)
+        .map(|option| tr(lang, option.zh, option.en))
+        .unwrap_or_else(|| tr(lang, "跟随原字幕", "Follow source subtitles"))
+}
+
+pub fn language_code(index: usize) -> &'static str {
+    LANGUAGES.get(index).map(|option| option.code).unwrap_or("")
+}
+
+pub fn language_title(index: usize) -> &'static str {
+    LANGUAGES
+        .get(index)
+        .map(|option| option.title)
+        .unwrap_or("")
+}
+
+/// 一条字幕流的表单状态。
+pub struct SubtitleDraft {
+    /// 勾选后按「视频同名 + 后缀」在视频所在目录匹配字幕文件。
+    pub same_name: bool,
+    /// 同名匹配用的后缀，例如 `srt`、`zh.srt`。
+    pub suffix: String,
+    /// 不勾选同名时直接指定的字幕文件。
+    pub file: String,
+    pub language: usize,
+    /// 轨道名称；留空时使用所选语言的默认名称。
+    pub title: String,
+    pub default: bool,
 }
 
 pub struct TaskDraft {
@@ -326,8 +384,19 @@ pub struct TaskDraft {
     pub output: String,
     pub queue_name: String,
     pub preset: usize,
-    pub burn_subtitles: bool,
+    /// 「添加字幕」操作开关。
+    pub add_subtitle: bool,
+    /// 字幕流列表，可添加多条。
     pub groups: Vec<SubtitleDraft>,
+    /// 「内嵌字体」操作开关。
+    pub add_fonts: bool,
+    pub fonts_dir: String,
+    /// 上一次扫描过的字体目录，避免每帧重复读盘。
+    pub fonts_scanned: String,
+    /// 会打包进视频容器的字体文件。
+    pub font_files: Vec<PathBuf>,
+    /// 扫描字体目录时的错误说明。
+    pub fonts_error: String,
     pub overwrite: bool,
 }
 
@@ -338,9 +407,32 @@ impl TaskDraft {
             output: output.to_string(),
             queue_name: String::new(),
             preset: 0,
-            burn_subtitles: true,
+            add_subtitle: false,
             groups: Vec::new(),
+            add_fonts: false,
+            fonts_dir: String::new(),
+            fonts_scanned: String::new(),
+            font_files: Vec::new(),
+            fonts_error: String::new(),
             overwrite: false,
+        }
+    }
+
+    /// 字体目录变化时重新扫描，列出将被打包进视频容器的字体文件。
+    pub fn sync_fonts(&mut self, dir: &Path) {
+        let dir = dir.to_string_lossy().into_owned();
+        if dir == self.fonts_scanned {
+            return;
+        }
+        self.fonts_scanned = dir.clone();
+        self.font_files.clear();
+        self.fonts_error.clear();
+        if self.fonts_dir.trim().is_empty() {
+            return;
+        }
+        match batcher_core::media::scan_fonts(&dir) {
+            Ok(files) => self.font_files = files,
+            Err(error) => self.fonts_error = error.to_string(),
         }
     }
 }

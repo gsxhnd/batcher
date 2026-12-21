@@ -1,35 +1,49 @@
-use batcher_core::model::{Preset, Status, SubtitleGroup};
+use std::path::PathBuf;
 
-use crate::model::{LANGUAGES, Page};
+use batcher_core::model::{Preset, Status};
+
+use crate::engine::SubtitleSpec;
+use crate::model::{Page, language_code, language_title};
 
 use super::Shell;
 
 impl Shell {
     /// 把表单内容交给 engine 建任务；按设置决定是否立即开始。
     pub(super) fn enqueue_from_draft(&mut self) -> Result<bool, String> {
-        let groups: Vec<SubtitleGroup> = self
+        let subtitles: Vec<SubtitleSpec> = self
             .draft
             .groups
             .iter()
-            .filter(|group| !group.subtitle.trim().is_empty())
-            .map(|group| SubtitleGroup {
-                subtitle: group.subtitle.trim().into(),
-                font: group.font.trim().into(),
-                language: LANGUAGES
-                    .get(group.language)
-                    .copied()
-                    .unwrap_or("zho")
-                    .to_string(),
-                default_track: group.default,
-                title: String::new(),
+            .map(|group| {
+                let title = group.title.trim();
+                SubtitleSpec {
+                    same_name: group.same_name,
+                    suffix: group.suffix.trim().trim_start_matches('.').to_string(),
+                    file: PathBuf::from(group.file.trim()),
+                    language: language_code(group.language).to_string(),
+                    title: if title.is_empty() {
+                        language_title(group.language).to_string()
+                    } else {
+                        title.to_string()
+                    },
+                    default_track: group.default,
+                }
             })
             .collect();
+        let font_files = if self.draft.add_fonts {
+            self.draft.font_files.clone()
+        } else {
+            Vec::new()
+        };
         let id = self.engine.create_task(
             &self.draft.source,
             &self.draft.output,
             &self.draft.queue_name,
             self.draft.preset,
-            groups,
+            self.draft.add_subtitle,
+            subtitles,
+            self.draft.add_fonts,
+            font_files,
             self.draft.overwrite,
         )?;
         self.selected_task = self.engine.tasks.len().saturating_sub(1);
