@@ -1,5 +1,5 @@
-use serde::Deserialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -8,7 +8,8 @@ const VIDEO_EXTENSIONS: &[&str] = &[
 ];
 
 /// 流类型。附件与数据流也保留，界面自行决定是否展示。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum StreamKind {
     Video,
     Audio,
@@ -43,7 +44,8 @@ impl StreamKind {
 }
 
 /// 一条流的完整信息。`index` 是 ffprobe 报告的绝对流序号，`-map 0:<index>` 可直接引用。
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct StreamInfo {
     pub index: i64,
     pub kind: Option<StreamKind>,
@@ -339,21 +341,7 @@ pub fn scan_inputs(
     source: impl AsRef<Path>,
     output: impl AsRef<Path>,
 ) -> std::io::Result<Vec<PathBuf>> {
-    let source = source.as_ref();
-    let output = output.as_ref();
-    if !source.is_dir() {
-        return Ok(vec![source.to_path_buf()]);
-    }
-    let output_dir = if output.is_absolute() {
-        output.to_path_buf()
-    } else {
-        source.join(output)
-    };
-    let files = scan_videos(source)?;
-    Ok(files
-        .into_iter()
-        .filter(|path| !path.starts_with(&output_dir))
-        .collect())
+    scan_inputs_with(source, output, true, "")
 }
 
 /// 按表单选项扫描输入：
@@ -377,53 +365,67 @@ pub fn scan_inputs_with(
     } else {
         source.join(output)
     };
-    let wanted = input_format
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
-    let mut files = Vec::new();
-    if recursive {
-        scan_into(source, &mut files)?;
-    } else {
-        scan_into_depth(source, &mut files, 1)?;
-    }
-    files.retain(|path| {
-        if path.starts_with(&output_dir) {
-            return false;
-        }
-        if wanted.is_empty() {
-            return true;
-        }
-        path.extension()
-            .and_then(|ext| ext.to_str())
-            .map(|ext| ext.eq_ignore_ascii_case(&wanted))
-            .unwrap_or(false)
-    });
-    files.sort();
-    Ok(files)
+    let wanted = input_format.trim().trim_start_matches('.');
+    let root = source.canonicalize()?;
+    let output = crate::command::scan_path_key(&output_dir)?;
+    // 输出就设在源目录时，仍然扫描；后续逐条检查输出是否与输入重合。
+    let exclude = (output != root).then_some(output.as_path());
+    scan_tree(source, recursive, wanted, exclude)
 }
 
-fn scan_into_depth(dir: &Path, files: &mut Vec<PathBuf>, depth: usize) -> std::io::Result<()> {
-    if depth == 0 {
-        return Ok(());
-    }
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            scan_into_depth(&path, files, depth - 1)?;
+fn scan_tree(
+    dir: &Path,
+    recursive: bool,
+    wanted: &str,
+    exclude: Option<&Path>,
+) -> std::io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut visited = HashSet::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let key = dir.canonicalize()?;
+        if exclude.is_some_and(|output| key.starts_with(output)) || !visited.insert(key) {
             continue;
         }
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if VIDEO_EXTENSIONS
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(ext))
+        let mut subdirs = Vec::new();
+        for entry in std::fs::read_dir(&dir)? {
+            let path = entry?.path();
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+            {
+                continue;
+            }
+            if path.is_dir() {
+                if recursive {
+                    subdirs.push(path);
+                }
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        if wanted.is_empty() {
+                            VIDEO_EXTENSIONS
+                                .iter()
+                                .any(|video| video.eq_ignore_ascii_case(ext))
+                        } else {
+                            ext.eq_ignore_ascii_case(wanted)
+                        }
+                    })
+                && !exclude.is_some_and(|output| {
+                    path.canonicalize()
+                        .is_ok_and(|real| real.starts_with(output))
+                })
             {
                 files.push(path);
             }
         }
+        subdirs.sort_by(|a, b| b.cmp(a));
+        dirs.extend(subdirs);
     }
-    Ok(())
+    files.sort();
+    Ok(files)
 }
 
 /// 扫描目录下的字体文件（ttf/otf/ttc），按路径排序。
@@ -447,30 +449,7 @@ pub fn scan_fonts(dir: impl AsRef<Path>) -> std::io::Result<Vec<PathBuf>> {
 
 /// 递归扫描目录下已知扩展名的视频文件，按路径排序。
 pub fn scan_videos(dir: impl AsRef<Path>) -> std::io::Result<Vec<PathBuf>> {
-    let mut files = Vec::new();
-    scan_into(dir.as_ref(), &mut files)?;
-    files.sort();
-    Ok(files)
-}
-
-fn scan_into(dir: &Path, files: &mut Vec<PathBuf>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let path = entry.path();
-        if path.is_dir() {
-            scan_into(&path, files)?;
-            continue;
-        }
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if VIDEO_EXTENSIONS
-                .iter()
-                .any(|candidate| candidate.eq_ignore_ascii_case(ext))
-            {
-                files.push(path);
-            }
-        }
-    }
-    Ok(())
+    scan_tree(dir.as_ref(), true, "", None)
 }
 
 /// 调用 ffprobe 读取媒体信息。ffprobe 缺失或失败时返回错误，调用方可以降级显示。

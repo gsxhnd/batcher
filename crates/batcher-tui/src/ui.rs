@@ -19,9 +19,11 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use batcher_core::command::format_command;
 use batcher_core::media::{MediaInfo, StreamKind, format_bitrate, format_size};
-use batcher_core::model::{LogLevel, Status, Task};
+use batcher_core::model::{LogLevel, Status};
 
-use crate::app::{App, Draft, FieldKey, Mode, Page, relative_name};
+use crate::app::{App, Draft, FieldKey, Mode, Page, THEMES, TaskRow};
+
+use crate::extract::FIELD_LABELS;
 
 /// 统一调色板。
 mod theme {
@@ -67,16 +69,6 @@ fn pad(text: &str, width: usize) -> String {
     }
 }
 
-/// 左侧补空格到指定显示宽度（右对齐）。
-fn pad_left(text: &str, width: usize) -> String {
-    let used = dw(text);
-    if used >= width {
-        text.to_string()
-    } else {
-        format!("{}{text}", " ".repeat(width - used))
-    }
-}
-
 /// 截断到指定显示宽度，超出部分用 `…` 收尾。
 fn fit(text: &str, max: usize) -> String {
     if max == 0 {
@@ -102,41 +94,100 @@ fn fit(text: &str, max: usize) -> String {
     out
 }
 
+fn frame_areas(area: Rect) -> std::rc::Rc<[Rect]> {
+    Layout::vertical([
+        Constraint::Length(3),
+        Constraint::Min(5),
+        Constraint::Length(1),
+    ])
+    .split(area)
+}
+
+fn apply_palette(frame: &mut Frame, theme: usize) {
+    if theme == 0 {
+        return;
+    }
+    let recolor = |color: Color, background: bool| {
+        if theme == 3 {
+            return match color {
+                ACCENT | ACCENT_DIM => Color::Rgb(27, 82, 168),
+                TEXT => Color::Rgb(28, 37, 53),
+                MUTED | FAINT | BORDER => Color::Rgb(86, 97, 116),
+                SELECT_BG | BAR_BG => Color::Rgb(218, 229, 247),
+                STATUS_BG => Color::Rgb(229, 236, 246),
+                OK => Color::Rgb(22, 110, 61),
+                WARN => Color::Rgb(136, 80, 9),
+                ERR => Color::Rgb(179, 37, 59),
+                CMD => Color::Rgb(93, 45, 169),
+                Color::Black if !background => Color::White,
+                Color::Reset if background => Color::Rgb(249, 251, 254),
+                _ => color,
+            };
+        }
+        match (theme, color) {
+            (1, ACCENT | ACCENT_DIM) => Color::Rgb(79, 211, 162),
+            (2, ACCENT | ACCENT_DIM) => Color::Rgb(181, 149, 247),
+            (4, ACCENT | ACCENT_DIM) => Color::Rgb(252, 151, 83),
+            (5, ACCENT | ACCENT_DIM) => Color::Rgb(192, 201, 215),
+            (1 | 2, SELECT_BG) => {
+                if theme == 1 {
+                    Color::Rgb(35, 65, 58)
+                } else {
+                    Color::Rgb(57, 45, 81)
+                }
+            }
+            _ => color,
+        }
+    };
+    for cell in &mut frame.buffer_mut().content {
+        cell.fg = recolor(cell.fg, false);
+        cell.bg = recolor(cell.bg, true);
+    }
+}
 pub fn render(frame: &mut Frame, app: &App) {
     let area = frame.area();
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(3),
-            Constraint::Min(5),
-            Constraint::Length(1),
-        ])
-        .split(area);
+    let chunks = frame_areas(area);
 
     render_header(frame, app, chunks[0]);
     match app.page {
         Page::Queue => render_queue(frame, app, chunks[1]),
-        Page::Workspace => render_workspace(frame, app, chunks[1]),
         Page::Presets => render_presets(frame, app, chunks[1]),
     }
     render_status(frame, app, chunks[2]);
 
-    if app.mode == Mode::Normal {
-        return;
+    if app.mode != Mode::Normal {
+        frame
+            .buffer_mut()
+            .set_style(area, Style::default().add_modifier(Modifier::DIM));
     }
-    // 弹窗打开时把主界面压暗，焦点落在弹窗上。
-    frame
-        .buffer_mut()
-        .set_style(area, Style::default().add_modifier(Modifier::DIM));
     match app.mode {
         Mode::NewTask => render_new_task(frame, app),
         Mode::Extract => render_extract(frame, app),
         Mode::PresetEdit => render_preset_edit(frame, app),
         Mode::ConfirmDelete => render_confirm(frame, app),
         Mode::ConfirmDeletePreset => render_confirm_preset(frame, app),
-        Mode::Help => render_help(frame),
+        Mode::Help => render_help(frame, app),
+        Mode::Preview => render_preview(frame, app),
+        Mode::ConfirmOverwrite => render_simple_dialog(
+            frame,
+            "覆盖已有文件",
+            &format!("{}\nEnter 确认一次覆盖并重试 · Esc 取消", app.text_input),
+        ),
+        Mode::ConfirmQuit => render_simple_dialog(
+            frame,
+            "中止任务并退出？",
+            "当前任务正在执行。\nEnter 中止并退出 · Esc 返回",
+        ),
+        Mode::Rename => render_simple_dialog(
+            frame,
+            "重命名任务",
+            &format!("{}▏\nEnter 保存 · Esc 取消", app.text_input),
+        ),
+        Mode::Theme => render_theme(frame, app),
+        Mode::Probe => render_probe(frame, app),
         Mode::Normal => {}
     }
+    apply_palette(frame, app.theme);
 }
 
 /// 圆角面板边框。`focused` 时用强调色描边。
@@ -205,17 +256,13 @@ fn status_color(status: Status) -> Color {
         Status::Paused => WARN,
         Status::Done => OK,
         Status::Failed => ERR,
+        Status::Skipped | Status::Cancelled => MUTED,
     }
 }
 
 fn status_badge(status: Status) -> Span<'static> {
-    let (label, color) = match status {
-        Status::Queued => ("等待", IDLE),
-        Status::Running => ("执行", RUN),
-        Status::Paused => ("暂停", WARN),
-        Status::Done => ("完成", OK),
-        Status::Failed => ("失败", ERR),
-    };
+    let label = status.label();
+    let color = status_color(status);
     Span::styled(
         format!(" {label} "),
         Style::default().fg(Color::Black).bg(color),
@@ -260,8 +307,7 @@ fn kv(key: &str, value: impl Into<String>, avail: u16) -> Line<'static> {
 fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let pages = [
         ("1", "任务队列", Page::Queue),
-        ("2", "文件工作区", Page::Workspace),
-        ("3", "转码预设", Page::Presets),
+        ("2/p", "转码预设", Page::Presets),
     ];
     let running = app
         .tasks
@@ -322,202 +368,259 @@ fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-fn render_queue(frame: &mut Frame, app: &App, area: Rect) {
-    let (list_area, detail_area) = split_panes(area, 40);
-
-    // 列表行：状态符 + 标题 + 进度条 + 百分比，标题按剩余宽度截断。
-    let inner = list_area.width.saturating_sub(2) as usize;
-    let bar_width = if inner >= 34 { 10 } else { 6 };
-    let fixed = 2 + bar_width + 5 + 1;
-    let title_room = inner.saturating_sub(fixed).max(4);
-    let items: Vec<ListItem> = app
-        .tasks
+fn queue_rows(app: &App, list: Rect) -> (Vec<(usize, TaskRow)>, usize, usize) {
+    let rows = app.task_rows();
+    let selected = rows
         .iter()
-        .map(|task| {
-            let color = status_color(task.status);
-            let mut spans = vec![
-                Span::styled(
-                    format!("{} ", task.status.marker()),
-                    Style::default().fg(color).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(fit(&task.title, title_room), Style::default().fg(TEXT)),
-                Span::raw(" "),
-            ];
-            spans.extend(progress_bar(task.progress(), bar_width, color));
-            spans.push(Span::styled(
-                format!(" {:>3.0}%", task.progress() * 100.0),
-                Style::default().fg(MUTED),
-            ));
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-    let list = List::new(items)
-        .block(panel(&format!("任务列表 · {} 个", app.tasks.len()), false))
-        .highlight_style(Style::default().bg(SELECT_BG).add_modifier(Modifier::BOLD))
-        .highlight_symbol("▎");
-    let mut state = ListState::default();
-    if !app.tasks.is_empty() {
-        state.select(Some(app.selected.min(app.tasks.len() - 1)));
-        frame.render_stateful_widget(list, list_area, &mut state);
-    } else {
-        // 空列表里 List 什么都不画，面板会是一片空白；给一段引导语。
-        let empty = Paragraph::new(vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  队列是空的",
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled("  按 n 新建任务", Style::default().fg(MUTED))),
-            Line::from(Span::styled(
-                "  按 2 到文件工作区挑视频",
-                Style::default().fg(MUTED),
-            )),
-        ])
-        .block(panel("任务列表 · 0 个", false));
-        frame.render_widget(empty, list_area);
-    }
-
-    let title = match app.detail_tab {
-        0 => "命令",
-        1 => "运行日志",
-        _ => "子任务",
-    };
-    let detail_inner = detail_area.width.saturating_sub(2);
-    let detail = match app.selected_task() {
-        Some(task) => task_detail_lines(task, app.detail_tab, detail_inner),
-        None => vec![
-            Line::from(""),
-            Line::from(Span::styled(
-                "  还没有任务",
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            )),
-            Line::from(Span::styled(
-                "  按 n 新建任务，或在文件工作区里选择视频后创建。",
-                Style::default().fg(MUTED),
-            )),
-        ],
-    };
-    frame.render_widget(
-        Paragraph::new(detail)
-            .block(panel(title, true))
-            .wrap(Wrap { trim: false }),
-        detail_area,
-    );
+        .position(|row| *row == (app.selected, app.row))
+        .unwrap_or(0);
+    let visible = list.height.saturating_sub(2) as usize;
+    let start = selected
+        .saturating_sub(visible / 2)
+        .min(rows.len().saturating_sub(visible));
+    (rows, selected, start)
 }
 
-fn task_detail_lines(task: &Task, detail_tab: usize, width: u16) -> Vec<Line<'static>> {
-    let color = status_color(task.status);
-    let title_room = (width as usize).saturating_sub(KEY_W + 6);
-    let mut lines = vec![
+pub fn queue_hit(area: Rect, app: &App, x: u16, y: u16) -> (Option<(usize, TaskRow)>, bool) {
+    let (list, detail) = split_panes(frame_areas(area)[1], 40);
+    let position = ratatui::layout::Position::new(x, y);
+    let row = if list.contains(position) && y > list.y && y + 1 < list.bottom() {
+        let (rows, _, start) = queue_rows(app, list);
+        rows.get(start + (y - list.y - 1) as usize).copied()
+    } else {
+        None
+    };
+    (row, detail.contains(position))
+}
+
+fn render_queue(frame: &mut Frame, app: &App, area: Rect) {
+    let (list, detail) = split_panes(area, 40);
+    let (rows, selected, start) = queue_rows(app, list);
+    let label = format!("任务列表 · {} 个", app.tasks.len());
+    if rows.is_empty() {
+        frame.render_widget(
+            Paragraph::new("  队列是空的 · 按 n 新建").block(panel(&label, !app.detail_focus)),
+            list,
+        );
+    } else {
+        let room = (list.width as usize).saturating_sub(16);
+        let items: Vec<_> = rows
+            .iter()
+            .skip(start)
+            .take(list.height.saturating_sub(2) as usize)
+            .map(|&(index, row)| {
+                let task = &app.tasks[index];
+                let (name, status, progress) = match row {
+                    TaskRow::Batch => (
+                        format!(
+                            "{} {}",
+                            if app.expanded.contains(&task.id) {
+                                "▾"
+                            } else {
+                                "▸"
+                            },
+                            task.title
+                        ),
+                        task.status,
+                        task.progress(),
+                    ),
+                    TaskRow::Item(item) => {
+                        let sub = &task.subtasks[item];
+                        (format!("  ├ {}", sub.name), sub.status, sub.fraction())
+                    }
+                    TaskRow::Attempt(item, attempt) => {
+                        let state = &task.attempts[item][attempt];
+                        (
+                            format!("    └ 第 {} 次 · {}", attempt + 1, state.duration),
+                            state.status,
+                            f32::from(state.status == Status::Done),
+                        )
+                    }
+                };
+                let color = status_color(status);
+                ListItem::new(Line::from(vec![
+                    Span::styled(format!("{} ", status.marker()), Style::default().fg(color)),
+                    Span::raw(fit(&name, room)),
+                    Span::styled(
+                        format!("  {:>3.0}%", progress * 100.0),
+                        Style::default().fg(color),
+                    ),
+                ]))
+            })
+            .collect();
+        let mut state = ListState::default().with_selected(Some(selected.saturating_sub(start)));
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(panel(&label, !app.detail_focus))
+                .highlight_style(Style::default().bg(SELECT_BG).add_modifier(Modifier::BOLD))
+                .highlight_symbol("▎"),
+            list,
+            &mut state,
+        );
+    }
+    let Some(task) = app.selected_task() else {
+        frame.render_widget(
+            Paragraph::new(format!(
+                "启动目录：{}\nn 新建批处理 · E 逐轨提取",
+                app.startup_dir.display()
+            ))
+            .wrap(Wrap { trim: false })
+            .block(panel("任务详情", false)),
+            detail,
+        );
+        return;
+    };
+    let block = panel(
+        if app.detail_tab == 0 {
+            "命令 · Tab 切换日志"
+        } else {
+            "运行日志 · Tab 切换命令"
+        },
+        app.detail_focus,
+    );
+    let inner = block.inner(detail);
+    frame.render_widget(block, detail);
+    let layout = Layout::vertical([Constraint::Length(inner.height.min(5)), Constraint::Min(0)])
+        .split(inner);
+    let width = inner.width;
+    let is_batch = app.row == TaskRow::Batch;
+    let mut status = task.status;
+    let mut elapsed = task.elapsed.as_str();
+    let mut fraction = task.progress();
+    let mut title = task.title.clone();
+    let mut logs = task.logs.as_slice();
+    let mut command = task.command.as_slice();
+    if let Some(index) = app.row.item()
+        && let Some(sub) = task.subtasks.get(index)
+    {
+        status = sub.status;
+        elapsed = &sub.duration;
+        fraction = sub.fraction();
+        title = sub.name.clone();
+        command = task
+            .commands
+            .get(index)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if let Some(attempts) = task.attempts.get(index)
+            && let Some(attempt) = match app.row {
+                TaskRow::Attempt(_, n) => attempts.get(n),
+                _ => attempts.last(),
+            }
+        {
+            logs = &attempt.logs;
+            if let TaskRow::Attempt(_, n) = app.row {
+                title = format!("{title} · 第 {} 次", n + 1);
+                elapsed = &attempt.duration;
+                status = attempt.status;
+                fraction = f32::from(status == Status::Done);
+            }
+        } else {
+            logs = &[];
+        }
+    }
+    let header = vec![
         Line::from(vec![
-            key_span("任务"),
-            Span::styled(
-                fit(&task.title, title_room),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            ),
+            Span::raw(fit(&title, width.saturating_sub(12) as usize)),
             Span::raw("  "),
-            status_badge(task.status),
-        ]),
-        Line::from(vec![
-            key_span("进度"),
-            Span::styled(
-                format!("{:.0}%  ", task.progress() * 100.0),
-                Style::default().fg(color),
-            ),
-            Span::styled(format!("耗时 {}", task.elapsed), Style::default().fg(MUTED)),
+            status_badge(status),
         ]),
         Line::from({
-            let mut spans = vec![key_span("")];
-            spans.extend(progress_bar(task.progress(), 24, color));
+            let mut spans = vec![key_span(if is_batch {
+                "主任务进度"
+            } else {
+                "子任务进度"
+            })];
+            spans.extend(progress_bar(
+                fraction,
+                (width as usize).saturating_sub(26).min(14),
+                status_color(status),
+            ));
+            spans.push(Span::raw(format!(
+                " {:.0}%  ·  {}",
+                fraction * 100.0,
+                task.speed
+            )));
             spans
         }),
-        kv("队列", task.queue.clone(), width),
-        kv("输出", task.output.clone(), width),
-        kv("速度", task.speed.clone(), width),
         kv(
-            "子任务",
-            format!("{} / {} 完成", task.done(), task.total()),
+            if is_batch {
+                "主任务耗时"
+            } else {
+                "子任务耗时"
+            },
+            if elapsed.is_empty() { "—" } else { elapsed },
             width,
         ),
-        Line::from(""),
+        kv(
+            "输出",
+            app.row
+                .item()
+                .and_then(|index| task.outputs.get(index))
+                .unwrap_or(&task.output),
+            width,
+        ),
+        if app.detail_tab == 1 {
+            kv("当前命令", format_command(command), width)
+        } else {
+            kv(
+                "子任务",
+                format!(
+                    "完成 {} / {}  失败 {}",
+                    task.done(),
+                    task.total(),
+                    task.failed()
+                ),
+                width,
+            )
+        },
     ];
-    match detail_tab {
-        0 => {
-            lines.push(Line::from(Span::styled(
-                "当前命令",
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            )));
-            if task.command.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "这个任务没有命令",
-                    Style::default().fg(MUTED),
-                )));
-            } else {
-                for chunk in wrap_command(&format_command(&task.command), width.saturating_sub(1)) {
-                    lines.push(Line::from(Span::styled(chunk, Style::default().fg(WARN))));
-                }
-            }
-        }
-        1 => {
-            if task.logs.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "暂无日志",
-                    Style::default().fg(MUTED),
-                )));
-            }
-            let text_room = (width as usize).saturating_sub(14);
-            for log in &task.logs {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("{} ", log.time), Style::default().fg(FAINT)),
-                    Span::styled(
-                        format!("{:<5}", level_label(log.level)),
-                        Style::default()
-                            .fg(level_color(log.level))
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(fit(&log.text, text_room), Style::default().fg(TEXT)),
-                ]));
-            }
-        }
-        _ => {
-            if task.subtasks.is_empty() {
-                lines.push(Line::from(Span::styled(
-                    "这个任务没有子任务",
-                    Style::default().fg(MUTED),
-                )));
-            }
-            let name_room = (width as usize).saturating_sub(2 + 12 + 5 + 10).max(6);
-            for sub in &task.subtasks {
-                let color = status_color(sub.status);
-                let mut spans = vec![
-                    Span::styled(
-                        format!("{} ", sub.status.marker()),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(fit(&sub.name, name_room), Style::default().fg(TEXT)),
-                    Span::raw(" "),
-                ];
-                spans.extend(progress_bar(sub.fraction(), 12, color));
-                spans.push(Span::styled(
-                    format!(" {:>3.0}%", sub.fraction() * 100.0),
-                    Style::default().fg(MUTED),
-                ));
-                if sub.duration != "—" && !sub.duration.is_empty() {
-                    spans.push(Span::styled(
-                        format!("  {}", sub.duration),
-                        Style::default().fg(FAINT),
-                    ));
-                }
-                lines.push(Line::from(spans));
-            }
+    frame.render_widget(Paragraph::new(header), layout[0]);
+    let mut lines = Vec::new();
+    if app.detail_tab == 0 {
+        lines.extend(
+            wrap_command(&format_command(command), width)
+                .into_iter()
+                .map(|line| Line::styled(line, Style::default().fg(WARN))),
+        );
+    } else {
+        for log in logs {
+            let prefix = format!("{} {:<5} ", log.time, level_label(log.level));
+            let mut parts = wrap_command(&log.text, width.saturating_sub(15)).into_iter();
+            let color = level_color(log.level);
+            lines.push(Line::from(vec![
+                Span::styled(prefix, Style::default().fg(FAINT)),
+                Span::styled(parts.next().unwrap_or_default(), Style::default().fg(color)),
+            ]));
+            lines.extend(parts.map(|line| {
+                Line::styled(format!("              {line}"), Style::default().fg(color))
+            }));
         }
     }
-    lines
+    if lines.is_empty() {
+        lines.push(Line::from(if app.detail_tab == 0 {
+            "没有可显示的命令"
+        } else {
+            "暂无运行日志"
+        }));
+    }
+    let limit = lines.len().saturating_sub(layout[1].height as usize);
+    let scroll = if app.detail_tab == 0 {
+        (app.detail_scroll as usize).min(limit)
+    } else {
+        limit.saturating_sub(app.detail_scroll as usize)
+    };
+    frame.render_widget(
+        Paragraph::new(lines).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        layout[1],
+    );
 }
-
 /// 把长命令按显示宽度折行，优先在空格处断开。
 fn wrap_command(command: &str, width: u16) -> Vec<String> {
-    let width = width.max(20) as usize;
+    if width == 0 {
+        return Vec::new();
+    }
+    let width = width as usize;
     let mut lines = Vec::new();
     let mut current = String::new();
     for word in command.split(' ') {
@@ -535,175 +638,28 @@ fn wrap_command(command: &str, width: u16) -> Vec<String> {
         lines.push(current);
     }
     lines
-}
-
-fn render_workspace(frame: &mut Frame, app: &App, area: Rect) {
-    let (list_area, info_area) = split_panes(area, 55);
-
-    // 列表行：类别符 + 文件名 + 右对齐大小 + 产物标记。
-    let inner = list_area.width.saturating_sub(2) as usize;
-    let show_size = inner >= 34;
-    let size_w = if show_size { 10 } else { 0 };
-    let name_room = inner.saturating_sub(2 + size_w + 6).max(6);
-    let items: Vec<ListItem> = app
-        .workspace_files
-        .iter()
-        .map(|path| {
-            let product = app.is_product(path);
-            let mut spans = vec![
-                Span::styled(
-                    if product { "◆ " } else { "▶ " },
-                    Style::default().fg(if product { WARN } else { FAINT }),
-                ),
-                Span::styled(
-                    fit(&relative_name(path), name_room),
-                    Style::default().fg(if product { MUTED } else { TEXT }),
-                ),
-            ];
-            if show_size {
-                let size = app
-                    .file_size(path)
-                    .map(|bytes| format_size(Some(bytes)))
-                    .unwrap_or_else(|| "—".into());
-                spans.push(Span::styled(
-                    pad_left(&size, size_w),
-                    Style::default().fg(FAINT),
-                ));
+        .into_iter()
+        .flat_map(|line| {
+            let mut parts = Vec::new();
+            let mut part = String::new();
+            let mut used = 0;
+            for ch in line.chars() {
+                let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                if used + char_width > width && !part.is_empty() {
+                    parts.push(std::mem::take(&mut part));
+                    used = 0;
+                }
+                part.push(ch);
+                used += char_width;
             }
-            spans.push(Span::styled(
-                if product { " 产物" } else { "" },
-                Style::default().fg(WARN),
-            ));
-            ListItem::new(Line::from(spans))
+            if !part.is_empty() {
+                parts.push(part);
+            }
+            parts
         })
-        .collect();
-    let list = List::new(items)
-        .block(panel(
-            &format!(
-                "工作区 · {} · {} 个文件",
-                fit(
-                    &app.workspace_root_display(),
-                    (inner as usize).saturating_sub(18).max(8)
-                ),
-                app.workspace_files.len()
-            ),
-            false,
-        ))
-        .highlight_style(Style::default().bg(SELECT_BG).add_modifier(Modifier::BOLD))
-        .highlight_symbol("▎");
-    let mut state = ListState::default();
-    if !app.workspace_files.is_empty() {
-        state.select(Some(
-            app.workspace_selected.min(app.workspace_files.len() - 1),
-        ));
-        frame.render_stateful_widget(list, list_area, &mut state);
-    } else {
-        frame.render_widget(
-            Paragraph::new(vec![
-                Line::from(""),
-                Line::from(Span::styled(
-                    "  这个目录里没有视频",
-                    Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-                )),
-                Line::from(Span::styled("  按 r 重新扫描", Style::default().fg(MUTED))),
-            ])
-            .block(panel(
-                &format!("工作区 · {}", app.workspace_root_display()),
-                false,
-            )),
-            list_area,
-        );
-    }
-
-    let width = info_area.width.saturating_sub(2);
-    let mut lines = vec![];
-    if let Some(path) = app.workspace_files.get(app.workspace_selected) {
-        let product = app.is_product(path);
-        lines.push(Line::from(vec![
-            Span::styled(
-                if product { "◆ " } else { "▶ " },
-                Style::default().fg(if product { WARN } else { ACCENT }),
-            ),
-            Span::styled(
-                fit(&relative_name(path), (width as usize).saturating_sub(4)),
-                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        lines.push(Line::from(Span::styled(
-            fit(&path.to_string_lossy(), (width as usize).saturating_sub(2)),
-            Style::default().fg(FAINT),
-        )));
-        if product {
-            lines.push(Line::from(Span::styled(
-                "产物：只能查看，不能作为任务源",
-                Style::default().fg(WARN),
-            )));
-        }
-        lines.push(Line::from(""));
-        match (&app.workspace_info, &app.workspace_probe_error) {
-            (Some(info), _) => {
-                lines.push(kv("时长", info.duration_text(), width));
-                lines.push(kv(
-                    "分辨率",
-                    info.resolution().unwrap_or_else(|| "未知".into()),
-                    width,
-                ));
-                lines.push(kv(
-                    "视频编码",
-                    info.video_codec
-                        .clone()
-                        .unwrap_or_else(|| "无视频流".into()),
-                    width,
-                ));
-                lines.push(kv(
-                    "音频编码",
-                    info.audio_codec
-                        .clone()
-                        .unwrap_or_else(|| "无音频流".into()),
-                    width,
-                ));
-                lines.push(kv("字幕流", format!("{} 条", info.subtitle_count), width));
-                lines.push(kv("总码率", format_bitrate(info.bit_rate), width));
-                lines.push(kv("大小", format_size(info.size), width));
-                lines.extend(stream_lines(info, width));
-            }
-            (None, Some(error)) => {
-                lines.push(Line::from(Span::styled(
-                    fit(&format!("探测失败: {error}"), width as usize),
-                    Style::default().fg(ERR),
-                )));
-            }
-            (None, None) => {
-                lines.push(Line::from(Span::styled(
-                    "按 Enter 探测媒体信息",
-                    Style::default().fg(MUTED),
-                )));
-            }
-        }
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "e 创建提取任务 · n 新建转码任务",
-            Style::default().fg(FAINT),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            "工作区没有发现视频文件。",
-            Style::default().fg(MUTED),
-        )));
-        lines.push(Line::from(Span::styled(
-            "按 r 重新扫描。",
-            Style::default().fg(MUTED),
-        )));
-    }
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(panel("文件信息", true))
-            .wrap(Wrap { trim: true }),
-        info_area,
-    );
+        .collect()
 }
 
-/// 流清单：树形连接线 + 编码标题 + 规格行 + 元数据行。
 fn stream_lines(info: &MediaInfo, width: u16) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from("")];
     lines.push(Line::from(Span::styled(
@@ -807,11 +763,11 @@ fn render_presets(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(MUTED),
         )));
         lines.push(Line::from(""));
-        lines.push(kv("编码器", preset.codec.clone(), width));
-        lines.push(kv("CRF", format!("{:.0}", preset.crf), width));
-        lines.push(kv("速度", preset.speed.clone(), width));
-        lines.push(kv("分辨率", preset.resolution.clone(), width));
-        lines.push(kv("音频", preset.audio.clone(), width));
+        lines.extend(
+            wrap_command(&batcher_core::preset_args(preset), width)
+                .into_iter()
+                .map(Line::from),
+        );
         lines.push(kv(
             "类型",
             if preset.builtin {
@@ -823,7 +779,7 @@ fn render_presets(frame: &mut Frame, app: &App, area: Rect) {
         ));
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "a 新建  c 复制  e 编辑  d 删除自定义",
+            "a 新建  c 复制  e 编辑  d 删除  J/K 排序",
             Style::default().fg(FAINT),
         )));
     } else {
@@ -870,12 +826,13 @@ fn field_line(index: usize, current: usize, label: &str, value: &str, width: u16
 }
 
 fn render_preset_edit(frame: &mut Frame, app: &App) {
-    let area = centered_lines(64, 5, frame.area());
+    let area = centered_lines(85, 8, frame.area());
     frame.render_widget(Clear, area);
     let width = area.width.saturating_sub(2);
     let fields = [
         ("预设名称", app.preset_draft.name.as_str()),
         ("说明", app.preset_draft.description.as_str()),
+        ("FFmpeg 参数", app.preset_draft.args.as_str()),
     ];
     let mut lines = vec![Line::from("")];
     for (index, (label, value)) in fields.iter().enumerate() {
@@ -889,7 +846,7 @@ fn render_preset_edit(frame: &mut Frame, app: &App) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Tab 切换字段 · Enter 保存 · Esc 取消",
+        "Tab 切换字段 · Ctrl+S 保存 · Esc 取消",
         Style::default().fg(FAINT),
     )));
     frame.render_widget(
@@ -947,7 +904,7 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
     let used: usize = spans.iter().map(|span| dw(&span.content)).sum();
     let room = (area.width as usize).saturating_sub(used);
     spans.push(Span::styled(
-        fit(&app.status_line(), room),
+        fit(app.status_line(), room),
         Style::default().fg(MUTED),
     ));
     frame.render_widget(
@@ -972,16 +929,11 @@ fn task_modal_area(area: Rect) -> Rect {
     }
 }
 
-fn field_index(draft: &Draft, key: FieldKey) -> usize {
+fn field_index(draft: &Draft, key: FieldKey, group: Option<usize>) -> Option<usize> {
     draft
         .field_list()
         .iter()
-        .position(|field| field.key == key)
-        .unwrap_or(0)
-}
-
-fn subtitle_field_index(group: usize, offset: usize) -> usize {
-    crate::task_form::FIXED_FIELD_COUNT + group * 4 + offset
+        .position(|field| field.key == key && group.is_none_or(|group| field.group == Some(group)))
 }
 
 fn source_has_text(value: &str) -> bool {
@@ -1047,7 +999,7 @@ fn task_field_value(draft: &Draft, key: FieldKey, group: Option<usize>) -> (Stri
 
 fn task_field_extra(draft: &Draft, field: crate::task_form::Field) -> &'static str {
     match field.key {
-        FieldKey::OpConvert => "重新编码，可选用预设或手写参数",
+        FieldKey::OpConvert => "重新编码，勾选后显示转码选项",
         FieldKey::OpSubtitle => "封装外挂字幕，新字幕排在原字幕之前",
         FieldKey::OpFonts => "把字体文件夹里的字体打进容器",
         FieldKey::OpExtractAudio => "把视频里的音轨原样复制成独立文件，不重编码",
@@ -1165,6 +1117,68 @@ fn task_field_line(
     }
 }
 
+fn extract_track_line(
+    draft: &Draft,
+    index: usize,
+    field: crate::task_form::Field,
+    width: usize,
+) -> Line<'static> {
+    let Some(candidate) = field
+        .group
+        .and_then(|group| draft.extract_candidates.get(group))
+    else {
+        return Line::from("");
+    };
+    let focused = index == draft.field;
+    let checked = draft.is_extract_picked(candidate);
+    let kind = candidate.stream.kind.unwrap_or(StreamKind::Other);
+    let file = candidate
+        .input
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let mut details = Vec::new();
+    let headline = candidate.stream.headline();
+    if !headline.is_empty() {
+        details.push(headline);
+    }
+    let spec = candidate.stream.spec_line();
+    if !spec.is_empty() {
+        details.push(spec);
+    }
+    let meta = candidate.stream.meta_line();
+    if !meta.is_empty() {
+        details.push(meta);
+    }
+    let detail = details.join(" · ");
+    let lead = if focused { "▌ " } else { "  " };
+    let check = if checked { "[✔] " } else { "[ ] " };
+    let title = format!("{} #{} ", kind.label(), candidate.stream.index);
+    let body = format!("{file} · {detail}");
+    let plain = format!("{lead}{check}{title}{body}");
+    if dw(&plain) <= width {
+        Line::from(vec![
+            Span::styled(lead, Style::default().fg(ACCENT)),
+            Span::styled(check, Style::default().fg(if checked { OK } else { FAINT })),
+            Span::styled(
+                title,
+                Style::default()
+                    .fg(if focused { ACCENT } else { TEXT })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                body,
+                Style::default().fg(if focused { TEXT } else { MUTED }),
+            ),
+        ])
+    } else {
+        Line::from(Span::styled(
+            fit(&plain, width),
+            Style::default().fg(if focused { ACCENT } else { TEXT }),
+        ))
+    }
+}
+
 fn task_modal_chips(draft: &Draft) -> Line<'static> {
     let mut spans = Vec::new();
     spans.push(Span::raw("  "));
@@ -1210,16 +1224,31 @@ fn task_modal_summary(draft: &Draft) -> String {
         parts.push("提取字幕");
     }
     let mut summary = if parts.is_empty() {
-        "先勾选要做的事，路径、预设和字幕都在这一页".to_string()
+        "先勾选要做的事，路径和输出都在这一页".to_string()
     } else {
         let mut summary = format!("这次会做：{}", parts.join("、"));
         if draft.add_subtitle {
             summary.push_str(&format!("，{} 组字幕", draft.groups.len()));
         }
+        if draft.extraction_enabled() {
+            if !draft.extract_probe_done {
+                summary.push_str("；正在探测音频/字幕流");
+            } else if draft.extract_probe_error.is_none() {
+                let selected = draft
+                    .extract_candidates
+                    .iter()
+                    .filter(|candidate| {
+                        draft.extract_candidate_enabled(candidate)
+                            && draft.is_extract_picked(candidate)
+                    })
+                    .count();
+                summary.push_str(&format!("，已选 {selected} 条轨道"));
+            }
+        }
         summary
     };
-    if draft.remove_extracted && (draft.extract_audio || draft.extract_subtitle) {
-        summary.push_str("；并在输出目录额外生成去掉该轨道的视频，原视频不动");
+    if draft.remove_extracted && draft.extraction_enabled() {
+        summary.push_str("；并在输出目录额外生成去掉所选轨道的视频，原视频不动");
     }
     summary
 }
@@ -1267,9 +1296,10 @@ fn render_new_task(frame: &mut Frame, app: &App) {
         FieldKey::OpExtractAudio,
         FieldKey::OpExtractSubtitle,
     ] {
-        let idx = field_index(draft, key);
-        let field = draft.field_list()[idx];
-        content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
+        if let Some(idx) = field_index(draft, key, None) {
+            let field = draft.field_list()[idx];
+            content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
+        }
     }
 
     add_head(
@@ -1285,47 +1315,53 @@ fn render_new_task(frame: &mut Frame, app: &App) {
         FieldKey::OutputPath,
         FieldKey::OutputFormat,
     ] {
-        let idx = field_index(draft, key);
-        let field = draft.field_list()[idx];
-        content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
+        if let Some(idx) = field_index(draft, key, None) {
+            let field = draft.field_list()[idx];
+            content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
+        }
     }
 
-    let transcode_note = if draft.convert {
-        "enter 展开预设列表，也可以直接改高级参数"
-    } else {
-        "未勾选转码时，这里的参数不会写入命令"
-    };
-    add_head(&mut content, "转码", transcode_note);
-    for key in [FieldKey::Preset, FieldKey::Advance] {
-        let idx = field_index(draft, key);
-        let field = draft.field_list()[idx];
-        let line = if key == FieldKey::Preset {
-            let labels = draft.preset_labels(&app.presets);
-            let selected = labels
-                .get(draft.preset)
-                .cloned()
-                .unwrap_or_else(|| "手动输入".into());
-            let hint = if draft.picking {
-                "↑/↓ 选择"
-            } else {
-                "enter 选择"
+    // 没有勾选转码时不显示转码区（预设和高级参数也不在字段清单里）。
+    if draft.convert {
+        add_head(
+            &mut content,
+            "转码",
+            "enter 展开预设列表，也可以直接改高级参数",
+        );
+        for key in [FieldKey::Preset, FieldKey::Advance] {
+            let Some(idx) = field_index(draft, key, None) else {
+                continue;
             };
-            let text = format!(
-                "{} {}  {}  {}",
-                if idx == draft.field { "▌ " } else { "  " },
-                pad(field.label(), 14),
-                selected,
-                hint
-            );
-            Line::from(Span::styled(
-                fit(&text, inner_w),
-                Style::default().fg(if idx == draft.field { ACCENT } else { TEXT }),
-            ))
-        } else {
-            task_field_line(draft, idx, field, inner_w)
-        };
-        content.push((Some(idx), line));
-        if key == FieldKey::Preset {
+            let field = draft.field_list()[idx];
+            let line = if key == FieldKey::Preset {
+                let labels = draft.preset_labels(&app.presets);
+                let selected = labels
+                    .get(draft.preset)
+                    .cloned()
+                    .unwrap_or_else(|| "手动输入".into());
+                let hint = if draft.picking {
+                    "↑/↓ 选择"
+                } else {
+                    "enter 选择"
+                };
+                let text = format!(
+                    "{} {}  {}  {}",
+                    if idx == draft.field { "▌ " } else { "  " },
+                    pad(field.label(), 14),
+                    selected,
+                    hint
+                );
+                Line::from(Span::styled(
+                    fit(&text, inner_w),
+                    Style::default().fg(if idx == draft.field { ACCENT } else { TEXT }),
+                ))
+            } else {
+                task_field_line(draft, idx, field, inner_w)
+            };
+            content.push((Some(idx), line));
+            if key != FieldKey::Preset {
+                continue;
+            }
             if idx == draft.field && draft.picking {
                 let labels = draft.preset_labels(&app.presets);
                 const WINDOW: usize = 7;
@@ -1389,30 +1425,106 @@ fn render_new_task(frame: &mut Frame, app: &App) {
             "字体",
             "留空使用 fonts；目录里的字体都会作为附件写入",
         );
-        let idx = field_index(draft, FieldKey::FontsPath);
-        let field = draft.field_list()[idx];
-        content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
+        if let Some(idx) = field_index(draft, FieldKey::FontsPath, None) {
+            let field = draft.field_list()[idx];
+            content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
+        }
     }
 
-    if draft.extract_audio || draft.extract_subtitle {
+    if draft.extraction_enabled() {
         add_head(
             &mut content,
             "提取",
-            "只做流复制，不重编码；后缀要能装下原编码，否则该子任务会失败",
+            "先探测源文件，再勾选要提取的音频/字幕流；只做流复制，不重编码",
         );
-        if draft.extract_audio {
-            let idx = field_index(draft, FieldKey::ExtractAudioFormat);
+        if draft.extract_audio
+            && let Some(idx) = field_index(draft, FieldKey::ExtractAudioFormat, None)
+        {
             let field = draft.field_list()[idx];
             content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
         }
-        if draft.extract_subtitle {
-            let idx = field_index(draft, FieldKey::ExtractSubFormat);
+        if draft.extract_subtitle
+            && let Some(idx) = field_index(draft, FieldKey::ExtractSubFormat, None)
+        {
             let field = draft.field_list()[idx];
             content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
         }
-        let idx = field_index(draft, FieldKey::RemoveExtracted);
-        let field = draft.field_list()[idx];
-        content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
+        if let Some(idx) = field_index(draft, FieldKey::RemoveExtracted, None) {
+            let field = draft.field_list()[idx];
+            content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
+        }
+
+        let info_line = |text: String, color: Color| {
+            Line::from(Span::styled(
+                format!("  {}", fit(&text, inner_w.saturating_sub(4))),
+                Style::default().fg(color),
+            ))
+        };
+        if draft.source.trim().is_empty() {
+            content.push((
+                None,
+                info_line("填写源路径后自动探测音频/字幕流".into(), MUTED),
+            ));
+        } else if let Some(error) = &draft.extract_probe_error {
+            content.push((None, info_line(format!("探测失败：{error}"), ERR)));
+        } else if !draft.extract_probe_done || draft.extract_probe_pending {
+            content.push((None, info_line("正在探测音频/字幕流…".into(), WARN)));
+        }
+        if draft.extract_probe_done && draft.extract_probe_error.is_none() {
+            for note in &draft.extract_probe_notes {
+                content.push((None, info_line(format!("部分文件探测失败：{note}"), WARN)));
+            }
+            let has_audio = draft
+                .extract_candidates
+                .iter()
+                .any(|candidate| candidate.stream.kind == Some(StreamKind::Audio));
+            let has_subtitle = draft
+                .extract_candidates
+                .iter()
+                .any(|candidate| candidate.stream.kind == Some(StreamKind::Subtitle));
+            let mut missing = Vec::new();
+            if draft.extract_audio && !has_audio {
+                missing.push("未探测到可提取的音频流");
+            }
+            if draft.extract_subtitle && !has_subtitle {
+                missing.push("未探测到可提取的字幕流");
+            }
+            if !missing.is_empty() {
+                content.push((None, info_line(missing.join("；"), MUTED)));
+            }
+            let track_fields = draft
+                .field_list()
+                .into_iter()
+                .enumerate()
+                .filter(|(_, field)| field.key == FieldKey::ExtractTrack)
+                .collect::<Vec<_>>();
+            if !track_fields.is_empty() {
+                let selected = track_fields
+                    .iter()
+                    .filter(|(_, field)| {
+                        field
+                            .group
+                            .and_then(|group| draft.extract_candidates.get(group))
+                            .is_some_and(|candidate| draft.is_extract_picked(candidate))
+                    })
+                    .count();
+                let color = if selected == 0 { WARN } else { MUTED };
+                content.push((
+                    None,
+                    info_line(
+                        format!(
+                            "已选择 {}/{} 条 · 空格勾选要提取的轨道",
+                            selected,
+                            track_fields.len()
+                        ),
+                        color,
+                    ),
+                ));
+                for (idx, field) in track_fields {
+                    content.push((Some(idx), extract_track_line(draft, idx, field, inner_w)));
+                }
+            }
+        }
     }
 
     if draft.add_subtitle {
@@ -1432,7 +1544,7 @@ fn render_new_task(frame: &mut Frame, app: &App) {
         }
         for (group_idx, group) in draft.groups.iter().enumerate() {
             let open = draft.focus_group() == Some(group_idx);
-            let suffix_idx = subtitle_field_index(group_idx, 0);
+            let suffix_idx = field_index(draft, FieldKey::SubSuffix, Some(group_idx));
             if !open {
                 let mut text = format!(
                     "  ▸ 字幕 {}  .{}  {}  {}",
@@ -1445,7 +1557,7 @@ fn render_new_task(frame: &mut Frame, app: &App) {
                     text.push_str("  默认");
                 }
                 content.push((
-                    Some(suffix_idx),
+                    suffix_idx,
                     Line::from(Span::styled(
                         fit(&text, inner_w),
                         Style::default().fg(MUTED),
@@ -1460,8 +1572,15 @@ fn render_new_task(frame: &mut Frame, app: &App) {
                     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
                 )),
             ));
-            for offset in 0..4 {
-                let idx = subtitle_field_index(group_idx, offset);
+            for key in [
+                FieldKey::SubSuffix,
+                FieldKey::SubLang,
+                FieldKey::SubTitle,
+                FieldKey::SubDefault,
+            ] {
+                let Some(idx) = field_index(draft, key, Some(group_idx)) else {
+                    continue;
+                };
                 let field = draft.field_list()[idx];
                 content.push((Some(idx), task_field_line(draft, idx, field, inner_w)));
             }
@@ -1477,13 +1596,21 @@ fn render_new_task(frame: &mut Frame, app: &App) {
     ];
     let hint = if draft.picking {
         "↑/↓ 选择预设 · enter 确定 · esc 返回"
+    } else if draft.extraction_enabled() {
+        "↑/↓ 切换 · 空格 勾选操作或提取流 · ctrl+s 预览命令"
     } else {
-        "↑/↓ 切换 · enter 下一项 · ctrl+s 确认创建 · ctrl+n / ctrl+d 增删字幕"
+        "↑/↓ 切换 · enter 下一项 · ctrl+s 预览命令 · ctrl+n / ctrl+d 增删字幕"
     };
-    let footer_lines = vec![Line::from(Span::styled(
+    let mut footer_lines = vec![Line::from(Span::styled(
         fit(&format!("  {hint}"), inner_w),
         Style::default().fg(FAINT),
     ))];
+    if app.status.starts_with("× ") {
+        footer_lines.push(Line::styled(
+            fit(&app.status, inner_w),
+            Style::default().fg(ERR),
+        ));
+    }
     let inner_h = area.height.saturating_sub(2) as usize;
     let pinned = header_lines.len() + footer_lines.len();
     let window = inner_h.saturating_sub(pinned).max(1);
@@ -1499,11 +1626,12 @@ fn render_new_task(frame: &mut Frame, app: &App) {
             .min(content.len() - window)
     };
     let end = (start + window).min(content.len());
-    let title = if content.len() > window {
-        format!("新建任务  {}-{} / {}", start + 1, end, content.len())
+    let title = if app.edit_id.is_some() {
+        "编辑任务"
     } else {
-        "新建任务".to_string()
+        "新建任务"
     };
+    let title = format!("{title}  {}-{} / {}", start + 1, end, content.len());
     let mut lines: Vec<Line> = header_lines;
     lines.extend(content[start..end].iter().map(|(_, line)| line.clone()));
     lines.extend(footer_lines);
@@ -1514,47 +1642,233 @@ fn render_new_task(frame: &mut Frame, app: &App) {
 }
 
 fn render_extract(frame: &mut Frame, app: &App) {
-    let area = centered_lines(68, 6, frame.area());
+    let area = centered_lines(90, frame.area().height.saturating_sub(4), frame.area());
     frame.render_widget(Clear, area);
-    let width = area.width.saturating_sub(2);
-    let fields = [
-        ("源文件", app.extract.source.as_str()),
-        ("输出文件", app.extract.output.as_str()),
-    ];
-    let mut lines = vec![Line::from(Span::styled(
-        "只重新封装视频/音频/字幕流，不重新编码。",
-        Style::default().fg(MUTED),
-    ))];
-    lines.push(Line::from(""));
-    for (index, (label, value)) in fields.iter().enumerate() {
-        lines.push(field_line(index, app.extract.field, label, value, width));
+    let block = panel("逐轨提取", true);
+    let inner = block.inner(area);
+    let width = inner.width;
+    let form = &app.extract;
+    let mut lines: Vec<_> = FIELD_LABELS
+        .iter()
+        .zip(form.values())
+        .enumerate()
+        .map(|(index, (label, value))| field_line(index, form.focus, label, &value, width))
+        .collect();
+    lines.extend(form.tracks.iter().enumerate().map(|(index, track)| {
+        let name = track.path.file_name().unwrap_or_default().to_string_lossy();
+        let marker = if form.focus == index + FIELD_LABELS.len() {
+            "▶"
+        } else {
+            " "
+        };
+        let kind = track.stream.kind.unwrap_or(StreamKind::Other);
+        Line::from(fit(
+            &format!(
+                "{marker} [{}] {name} · #{} {} · {} · {}",
+                if track.checked { "×" } else { " " },
+                track.stream.index,
+                kind.label(),
+                track.stream.headline(),
+                track.stream.meta_line()
+            ),
+            width as usize,
+        ))
+    }));
+    let layout = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(2),
+    ])
+    .split(inner);
+    let count = form.tracks.iter().filter(|track| track.checked).count();
+    let note = if form.probing() {
+        "正在探测…"
+    } else {
+        form.notes
+            .last()
+            .map_or("在流清单中按空格选择", String::as_str)
+    };
+    frame.render_widget(block, area);
+    frame.render_widget(
+        Paragraph::new(fit(
+            &format!("已勾选 {count}/{} 条 · {note}", form.tracks.len()),
+            width as usize,
+        )),
+        layout[0],
+    );
+    let scroll = form
+        .focus
+        .saturating_sub(layout[1].height.saturating_sub(1) as usize);
+    frame.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), layout[1]);
+    frame.render_widget(
+        Paragraph::new(app.status_line()).wrap(Wrap { trim: true }),
+        layout[2],
+    );
+}
+
+fn render_preview(frame: &mut Frame, app: &App) {
+    let Some(task) = &app.pending_task else {
+        return;
+    };
+    let area = centered_lines(92, frame.area().height.saturating_sub(4), frame.area());
+    frame.render_widget(Clear, area);
+    let title = if app.edit_id.is_some() {
+        "确认更新任务"
+    } else {
+        "确认入队"
+    };
+    let block = panel(title, true);
+    let layout = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(0),
+        Constraint::Length(1),
+    ])
+    .split(block.inner(area));
+    frame.render_widget(block, area);
+    let width = layout[0].width as usize;
+    let header = format!(
+        "{} · {} 条命令 · {} 条提示",
+        task.queue,
+        task.commands.len(),
+        task.logs.len()
+    );
+    frame.render_widget(Paragraph::new(fit(&header, width)), layout[0]);
+    let (list, detail) = split_panes(layout[1], 40);
+    let selected = app.preview_row.unwrap_or(0);
+    let mut state = ListState::default().with_selected(Some(selected));
+    let items: Vec<_> = task
+        .subtasks
+        .iter()
+        .enumerate()
+        .map(|(index, task)| ListItem::new(format!("{:>3} {}", index + 1, task.name)))
+        .collect();
+    frame.render_stateful_widget(
+        List::new(items)
+            .block(panel("子任务", true))
+            .highlight_symbol("▸ ")
+            .highlight_style(Style::default().bg(SELECT_BG)),
+        list,
+        &mut state,
+    );
+    let mut lines = Vec::new();
+    let room = detail.width.saturating_sub(2);
+    if let Some(argv) = task.commands.get(selected) {
+        for path in batcher_core::command::input_paths(argv) {
+            lines.extend(
+                wrap_command(&format!("输入：{}", path.display()), room)
+                    .into_iter()
+                    .map(Line::from),
+            );
+        }
+        lines.extend(
+            wrap_command(&format!("输出：{}", task.outputs[selected]), room)
+                .into_iter()
+                .map(Line::from),
+        );
+        if app.preview_expanded {
+            lines.push(Line::from(""));
+            lines.extend(
+                wrap_command(&format_command(argv), room)
+                    .into_iter()
+                    .map(|line| Line::styled(line, Style::default().fg(WARN))),
+            );
+        }
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled(
-        "Tab 切换字段 · Enter 创建 · Esc 取消",
-        Style::default().fg(FAINT),
-    )));
+    for note in &task.logs {
+        lines.extend(
+            wrap_command(&format!("提示：{}", note.text), room)
+                .into_iter()
+                .map(Line::from),
+        );
+    }
+    let scroll = app.preview_scroll.min(
+        lines
+            .len()
+            .saturating_sub(detail.height.saturating_sub(2) as usize) as u16,
+    );
     frame.render_widget(
         Paragraph::new(lines)
-            .block(panel("提取任务", true))
-            .wrap(Wrap { trim: true }),
+            .scroll((scroll, 0))
+            .block(panel("输入、输出与命令", false)),
+        detail,
+    );
+    let hint = if app.edit_id.is_some() {
+        "Ctrl+S/y 更新 · Esc 返回"
+    } else {
+        "Ctrl+S/y 入队 · s 入队并开始 · Esc 返回"
+    };
+    frame.render_widget(Paragraph::new(hint), layout[2]);
+}
+
+fn render_simple_dialog(frame: &mut Frame, title: &str, text: &str) {
+    let area = centered_lines(78, 8, frame.area());
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: false })
+            .block(panel(title, true)),
         area,
     );
 }
 
+fn render_probe(frame: &mut Frame, app: &App) {
+    let area = centered_lines(85, frame.area().height.saturating_sub(4), frame.area());
+    frame.render_widget(Clear, area);
+    let width = area.width.saturating_sub(2);
+    let mut lines = Vec::new();
+    match &app.probe {
+        Some(Ok(info)) => {
+            lines.push(kv("容器", info.format.clone(), width));
+            lines.push(kv("时长", info.duration_text(), width));
+            lines.push(kv("大小", format_size(info.size), width));
+            lines.push(kv("码率", format_bitrate(info.bit_rate), width));
+            lines.extend(stream_lines(info, width));
+        }
+        Some(Err(error)) => lines.push(Line::from(error.clone())),
+        None => {}
+    }
+    let scroll = app.preview_scroll.min(
+        lines
+            .len()
+            .saturating_sub(area.height.saturating_sub(2) as usize) as u16,
+    );
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .block(panel("媒体信息", true)),
+        area,
+    );
+}
+
+fn render_theme(frame: &mut Frame, app: &App) {
+    let area = centered_lines(50, THEMES.len() as u16 + 3, frame.area());
+    frame.render_widget(Clear, area);
+    let items: Vec<_> = THEMES.iter().map(|theme| ListItem::new(*theme)).collect();
+    let mut state = ListState::default().with_selected(Some(app.theme));
+    frame.render_stateful_widget(
+        List::new(items)
+            .highlight_symbol("▸ ")
+            .highlight_style(Style::default().bg(SELECT_BG))
+            .block(panel("主题 · ↑/↓ 预览 · Enter 保存", true)),
+        area,
+        &mut state,
+    );
+}
 fn render_confirm(frame: &mut Frame, app: &App) {
     let area = centered_lines(50, 5, frame.area());
     frame.render_widget(Clear, area);
-    let title = app
-        .selected_task()
-        .map(|task| task.title.clone())
-        .unwrap_or_else(|| "任务".into());
+    let (kind, title) = app.selected_task().map_or(("任务", ""), |task| {
+        match app.row.item().and_then(|index| task.subtasks.get(index)) {
+            Some(item) => ("子任务", item.name.as_str()),
+            None => ("主任务", task.title.as_str()),
+        }
+    });
     let lines = vec![
         Line::from(""),
         Line::from(vec![
-            Span::styled("确认删除任务 ", Style::default().fg(TEXT)),
+            Span::styled(format!("确认删除{kind} "), Style::default().fg(TEXT)),
             Span::styled(
-                format!("「{}」", fit(&title, 24)),
+                format!("「{}」", fit(title, 24)),
                 Style::default().fg(ERR).add_modifier(Modifier::BOLD),
             ),
             Span::styled("？", Style::default().fg(TEXT)),
@@ -1571,63 +1885,61 @@ fn render_confirm(frame: &mut Frame, app: &App) {
     ];
     frame.render_widget(
         Paragraph::new(lines)
-            .block(danger_panel("删除任务"))
+            .block(danger_panel(&format!("删除{kind}")))
             .wrap(Wrap { trim: true }),
         area,
     );
 }
 
-fn render_help(frame: &mut Frame) {
-    let area = centered_lines(64, 23, frame.area());
+fn render_help(frame: &mut Frame, app: &App) {
+    let area = centered_lines(86, 26, frame.area());
     frame.render_widget(Clear, area);
-    let section = |title: &str| {
-        Line::from(Span::styled(
-            title.to_string(),
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ))
-    };
-    let row = |key: &str, desc: &str| {
-        Line::from(vec![
-            Span::styled(format!("  {}", pad(key, 12)), Style::default().fg(WARN)),
-            Span::styled(desc.to_string(), Style::default().fg(TEXT)),
-        ])
-    };
-    let lines = vec![
-        section("通用"),
-        row("1 / 2 / 3", "切换页面"),
-        row("n", "新建任务"),
-        row("e", "提取任务（工作区）"),
-        row("Ctrl+S", "新建任务时确认创建"),
-        row("Ctrl+N / Ctrl+D", "新建任务时增删字幕组"),
-        row("r", "从数据库重新加载"),
-        row("q / Ctrl+C", "退出"),
-        Line::from(""),
-        section("任务队列"),
-        row("j / k", "上下选择任务"),
-        row("x", "开始选中任务"),
-        row("p", "暂停选中任务"),
-        row("d", "删除选中任务"),
-        row("Tab", "切换命令 / 日志 / 子任务"),
-        Line::from(""),
-        section("预设"),
-        row("a", "新建预设"),
-        row("c", "复制当前预设"),
-        row("e", "编辑预设"),
-        row("d", "删除自定义预设"),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  Esc / Enter 关闭",
-            Style::default().fg(FAINT),
-        )),
+    let rows = [
+        (
+            "n / a",
+            "新建批处理，默认使用启动目录；提取音频/字幕先探测再勾选具体轨道",
+        ),
+        ("E", "逐轨提取；Ctrl+R 探测，空格勾选，Ctrl+A 全选或清空"),
+        (
+            "Ctrl+S",
+            "打开入队预览；y 仅入队，s 入队并开始，Esc 返回修改",
+        ),
+        ("1 / 2 / p", "任务队列 / 转码预设"),
+        ("x / c", "开始等待任务 / 取消当前任务；暂停时 x 中止"),
+        (
+            "r / s / o",
+            "失败后重试 / 跳过 / 确认覆盖一次；主任务 r 重试余下项",
+        ),
+        ("N / e", "重命名 / 编辑主任务"),
+        ("d", "删除主任务或子任务"),
+        ("Enter / f", "展开主任务与执行记录 / 定位当前子任务"),
+        ("y / i", "复制命令 / 查看源文件的媒体信息"),
+        ("Tab", "切换命令与日志焦点；↑/↓ 或滚轮滚动，Esc 返回列表"),
+        ("鼠标", "左键选中行，右键查看输出；拖选文字可复制"),
+        ("t", "切换主题，实时预览并保存"),
+        ("q / Ctrl+C", "退出 / 中止并退出"),
     ];
+    let width = area.width.saturating_sub(2);
+    let mut lines = Vec::new();
+    for (key, text) in rows {
+        lines.extend(
+            wrap_command(&format!("{} {text}", pad(key, 15)), width)
+                .into_iter()
+                .map(Line::from),
+        );
+    }
+    let scroll = app.preview_scroll.min(
+        lines
+            .len()
+            .saturating_sub(area.height.saturating_sub(2) as usize) as u16,
+    );
     frame.render_widget(
-        Paragraph::new(Text::from(lines))
-            .block(panel("快捷键", true))
-            .wrap(Wrap { trim: true }),
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .block(panel("快捷键 · Esc 返回", true)),
         area,
     );
 }
-
 /// 固定行数的居中弹窗：高度按内容给，不随终端高度拉伸。
 fn centered_lines(percent_x: u16, lines: u16, area: Rect) -> Rect {
     let height = (lines + 2).min(area.height.saturating_sub(2)).max(3);

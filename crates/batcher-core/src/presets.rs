@@ -71,6 +71,9 @@ pub fn builtin_presets() -> Vec<Preset> {
 
 /// 把结构化预设转换成 ffmpeg 高级参数文本，供 TUI 的「高级参数」字段预览/编辑。
 pub fn preset_args(preset: &Preset) -> String {
+    if let Some(args) = &preset.command_args {
+        return args.clone();
+    }
     let mut args: Vec<String> = Vec::new();
     if preset.codec == "copy" {
         args.push("-c:v".into());

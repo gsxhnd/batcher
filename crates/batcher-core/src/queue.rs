@@ -56,6 +56,7 @@ pub struct QueueJob {
     pub overwrite: bool,
     /// 输入媒体总时长（秒）。提供后进度事件才能给出百分比。
     pub duration: Option<f64>,
+    probe_input: bool,
 }
 
 impl QueueJob {
@@ -65,6 +66,7 @@ impl QueueJob {
             output: None,
             overwrite: false,
             duration: None,
+            probe_input: false,
         }
     }
 
@@ -74,12 +76,19 @@ impl QueueJob {
             output: Some(output),
             overwrite,
             duration: None,
+            probe_input: false,
         }
     }
 
     /// 附带输入总时长，用于把 ffmpeg 的 out_time 换算成百分比。
     pub fn with_duration(mut self, duration: Option<f64>) -> Self {
         self.duration = duration.filter(|value| value.is_finite() && *value > 0.0);
+        self
+    }
+
+    /// 在执行线程探测输入时长，避免阻塞 TUI 的按键和重绘。
+    pub fn with_input_probe(mut self) -> Self {
+        self.probe_input = true;
         self
     }
 }
@@ -290,13 +299,31 @@ pub fn spawn_jobs(
                 });
                 return;
             }
-            let job_duration = job.duration;
+            let job_duration = job.duration.or_else(|| {
+                if !job.probe_input {
+                    return None;
+                }
+                crate::command::input_paths(&job.argv)
+                    .next()
+                    .and_then(|path| crate::media::probe(path).ok())
+                    .and_then(|info| info.duration)
+            });
             let mut argv = job.argv;
             let mut commit = job
                 .output
                 .map(|output| OutputCommit::new(output, job.overwrite));
             let mut temp_path: Option<PathBuf> = None;
             if let Some(commit) = &mut commit {
+                if !job.overwrite && commit.final_path().symlink_metadata().is_ok() {
+                    let _ = events.send(QueueEvent::Failed {
+                        task_id: worker_id,
+                        message: crate::output::OutputError::Exists(
+                            commit.final_path().to_path_buf(),
+                        )
+                        .to_string(),
+                    });
+                    return;
+                }
                 if let Err(error) = commit.prepare_parent() {
                     let _ = events.send(QueueEvent::Failed {
                         task_id: worker_id,
@@ -304,9 +331,29 @@ pub fn spawn_jobs(
                     });
                     return;
                 }
-                let temp = commit.temp_path();
-                if let Some(last) = argv.last_mut() {
-                    *last = temp.to_string_lossy().into_owned();
+                let output_index = crate::command::output_arg_index(&argv);
+                let temp = match commit.reserve_temp() {
+                    Ok(temp) => temp,
+                    Err(error) => {
+                        let _ = events.send(QueueEvent::Failed {
+                            task_id: worker_id,
+                            message: error.to_string(),
+                        });
+                        return;
+                    }
+                };
+                argv[output_index] = temp.to_string_lossy().into_owned();
+                if is_ffmpeg(&argv[0]) {
+                    // 这里只覆盖本次独占创建的临时文件；正式文件仍由提交器保护。
+                    if let Some(flag) = argv
+                        .iter_mut()
+                        .take_while(|arg| arg.as_str() != "-i")
+                        .find(|arg| arg.as_str() == "-n")
+                    {
+                        *flag = "-y".into();
+                    } else {
+                        argv.insert(1, "-y".into());
+                    }
                 }
                 temp_path = Some(temp);
             }
@@ -350,6 +397,9 @@ pub fn spawn_jobs(
             let stdout = child.stdout.take();
             {
                 let mut guard = worker_child.lock().unwrap();
+                if worker_stop.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                }
                 *guard = Some(child);
             }
 
@@ -406,12 +456,19 @@ pub fn spawn_jobs(
                 let _ = reader.join();
             }
 
-            let status = {
-                let mut guard = worker_child.lock().unwrap();
-                guard
+            // 等待进程结束时不长时间持有锁，停止请求仍能调用 kill。
+            let status = loop {
+                let result = worker_child
+                    .lock()
+                    .unwrap()
                     .as_mut()
-                    .map(|child| child.wait())
-                    .unwrap_or(Ok(std::process::ExitStatus::default()))
+                    .map(|child| child.try_wait());
+                match result {
+                    Some(Ok(None)) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                    Some(Ok(Some(status))) => break Ok(status),
+                    Some(Err(error)) => break Err(error),
+                    None => break Err(std::io::Error::other("进程句柄丢失")),
+                }
             };
 
             if worker_cancelled.load(Ordering::SeqCst) {

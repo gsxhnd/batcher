@@ -2,6 +2,20 @@ use std::path::PathBuf;
 
 use crate::model::{ExtractOption, Preset, VideoBatchOption};
 
+mod extract;
+mod paths;
+
+pub use extract::{build_remove_tracks_job, build_track_job, supports_track};
+pub(crate) use paths::path_key as scan_path_key;
+pub use paths::{check_output, finish_plan, input_paths};
+
+pub(crate) fn output_arg_index(argv: &[String]) -> usize {
+    argv.iter()
+        .take_while(|arg| *arg != "-i")
+        .position(|arg| arg.starts_with("-dump_attachment:"))
+        .map_or(argv.len().saturating_sub(1), |index| index + 1)
+}
+
 /// 把一次批次的选项规划成 ffmpeg 参数列表。
 /// 规则与 Go 版一致：
 /// - 所有输入（视频、字幕）位于编码选项之前；
@@ -9,6 +23,13 @@ use crate::model::{ExtractOption, Preset, VideoBatchOption};
 /// - 不经过 shell，返回的每一项就是 argv 的一个参数；
 /// - 默认禁止覆盖输出，显式 overwrite 才加 -y，否则加 -n。
 pub fn build_command(option: &VideoBatchOption) -> Vec<String> {
+    build_command_with_attachments(option, 0)
+}
+
+fn build_command_with_attachments(
+    option: &VideoBatchOption,
+    existing_attachments: usize,
+) -> Vec<String> {
     let mut args = Vec::new();
     args.push("ffmpeg".to_string());
     args.push("-hide_banner".to_string());
@@ -23,21 +44,21 @@ pub fn build_command(option: &VideoBatchOption) -> Vec<String> {
         args.push(group.subtitle.to_string_lossy().into_owned());
     }
 
-    // 视频与原音轨默认映射；每个字幕组作为一条附加字幕流。
-    args.push("-map".to_string());
-    args.push("0:v:0".to_string());
-    args.push("-map".to_string());
-    args.push("0:a?".to_string());
-    args.push("-map".to_string());
-    args.push("0:s?".to_string());
+    // 新字幕放在原字幕前，元数据序号无需依赖原始字幕的数量。
     for (index, _) in option.subtitles.iter().enumerate() {
         let input_index = index + 1;
         args.push("-map".to_string());
         args.push(format!("{input_index}:s?"));
     }
+    args.extend(["-map".into(), "0".into()]);
 
     let advance = if option.convert {
-        parse_advance(&option.advance).unwrap_or_default()
+        let raw = if option.advance.trim().is_empty() {
+            option.preset.command_args.as_deref().unwrap_or_default()
+        } else {
+            &option.advance
+        };
+        parse_advance(raw).unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -48,11 +69,7 @@ pub fn build_command(option: &VideoBatchOption) -> Vec<String> {
         args.push("-c".to_string());
         args.push("copy".to_string());
     } else if !advance.is_empty() {
-        // 高级参数/预设文本完全描述输出侧选项。
-        if !option.subtitles.is_empty() {
-            args.push("-c:s".to_string());
-            args.push("copy".to_string());
-        }
+        args.extend(["-c:s", "copy", "-c:t", "copy", "-c:d", "copy"].map(str::to_owned));
         args.extend(advance);
     } else {
         if preset.codec == "copy" {
@@ -90,10 +107,7 @@ pub fn build_command(option: &VideoBatchOption) -> Vec<String> {
                 args.push("copy".to_string());
             }
         }
-        if !option.subtitles.is_empty() {
-            args.push("-c:s".to_string());
-            args.push("mov_text".to_string());
-        }
+        args.extend(["-c:s", "copy", "-c:t", "copy", "-c:d", "copy"].map(str::to_owned));
         if preset.faststart {
             args.push("-movflags".to_string());
             args.push("+faststart".to_string());
@@ -120,10 +134,10 @@ pub fn build_command(option: &VideoBatchOption) -> Vec<String> {
             args.push(format!("-metadata:s:{stream}"));
             args.push(format!("title={}", group.title));
         }
-        args.push(format!("-disposition:s:{stream}"));
+        args.push(format!("-disposition:{stream}"));
         args.push(if group.default_track { "default" } else { "0" }.to_string());
     }
-    let mut attach_index = 0usize;
+    let mut attach_index = existing_attachments;
     for group in &option.subtitles {
         if group.font.as_os_str().is_empty() {
             continue;
@@ -336,9 +350,33 @@ pub fn build_batch_plan(
     inputs: &[std::path::PathBuf],
     output_target: &std::path::Path,
 ) -> Vec<PlannedJob> {
-    let single_file_output = inputs.len() == 1 && output_target.extension().is_some();
+    plan_batch(template, inputs, output_target, false)
+        .map(|(jobs, _)| jobs)
+        .unwrap_or_default()
+}
+
+/// 按目录规划 TUI 批次，保留没有生成子任务的跳过说明。
+pub fn plan_directory_batch(
+    template: &VideoBatchOption,
+    inputs: &[PathBuf],
+    output_dir: &std::path::Path,
+) -> Result<(Vec<PlannedJob>, Vec<String>), String> {
+    plan_batch(template, inputs, output_dir, true)
+}
+
+fn plan_batch(
+    template: &VideoBatchOption,
+    inputs: &[PathBuf],
+    output_target: &std::path::Path,
+    checked_directory: bool,
+) -> Result<(Vec<PlannedJob>, Vec<String>), String> {
+    let single_file_output = !checked_directory
+        && inputs.len() == 1
+        && !output_target.is_dir()
+        && output_target.extension().is_some();
     let output_format = clean_format(&template.output_format);
     let mut jobs = Vec::new();
+    let mut all_notes = Vec::new();
     let needs_main = template.convert || template.add_subtitle || template.add_fonts;
     for input in inputs {
         let stem = input
@@ -358,12 +396,35 @@ pub fn build_batch_plan(
         };
         let mut notes = Vec::new();
         let mut probed = None;
-        if template.extract_audio || template.extract_subtitle {
+        if template.extract_audio
+            || template.extract_subtitle
+            || (checked_directory && template.add_fonts)
+        {
             probed = crate::media::probe(input).ok();
         }
+        let audio_suffix = clean_format(&template.extract_audio_format);
+        let audio_suffix = if audio_suffix.is_empty() {
+            "m4a"
+        } else {
+            &audio_suffix
+        };
+        let sub_suffix = clean_format(&template.extract_sub_format);
+        let sub_suffix = if sub_suffix.is_empty() {
+            source_ext(input, &template.input_format)
+        } else {
+            sub_suffix
+        };
         let mut has_audio = template.extract_audio;
         let mut has_sub = template.extract_subtitle;
         if let Some(info) = &probed {
+            if checked_directory {
+                extract::validate_bulk(
+                    input,
+                    info,
+                    has_audio.then_some(audio_suffix),
+                    has_sub.then_some(sub_suffix.as_str()),
+                )?;
+            }
             if has_audio && info.streams_of(crate::media::StreamKind::Audio).count() == 0 {
                 has_audio = false;
                 notes.push(format!(
@@ -385,11 +446,16 @@ pub fn build_batch_plan(
                 ));
             }
         }
+        all_notes.extend(notes.iter().cloned());
         if needs_main {
             let mut each = template.clone();
             each.input = input.clone();
             each.output = main_output.clone();
-            let argv = build_command(&each);
+            let existing_attachments = probed.as_ref().map_or(0, |info| {
+                info.streams_of(crate::media::StreamKind::Attachment)
+                    .count()
+            });
+            let argv = build_command_with_attachments(&each, existing_attachments);
             jobs.push(PlannedJob {
                 output: main_output,
                 argv,
@@ -398,15 +464,7 @@ pub fn build_batch_plan(
             });
         }
         if has_audio {
-            let suffix = {
-                let value = clean_format(&template.extract_audio_format);
-                if value.is_empty() {
-                    "m4a".to_string()
-                } else {
-                    value
-                }
-            };
-            let output = output_target.join(format!("{stem}.{suffix}"));
+            let output = output_target.join(format!("{stem}.{audio_suffix}"));
             let argv = vec![
                 "ffmpeg".into(),
                 "-hide_banner".into(),
@@ -428,15 +486,7 @@ pub fn build_batch_plan(
             });
         }
         if has_sub {
-            let suffix = {
-                let value = clean_format(&template.extract_sub_format);
-                if value.is_empty() {
-                    source_ext(input, &template.input_format)
-                } else {
-                    value
-                }
-            };
-            let output = output_target.join(format!("{stem}.{suffix}"));
+            let output = output_target.join(format!("{stem}.{sub_suffix}"));
             let argv = vec![
                 "ffmpeg".into(),
                 "-hide_banner".into(),
@@ -489,7 +539,7 @@ pub fn build_batch_plan(
             });
         }
     }
-    jobs
+    Ok((jobs, all_notes))
 }
 
 /// 提取任务：只重新封装勾选的流，不重新编码视频与音频。
@@ -537,6 +587,20 @@ pub fn format_command(args: &[String]) -> String {
         .join(" ")
 }
 
+#[cfg(windows)]
+fn quote_arg(arg: &str) -> String {
+    if arg.is_empty()
+        || arg
+            .chars()
+            .any(|ch| !ch.is_alphanumeric() && !"-_./:=+".contains(ch))
+    {
+        format!("'{}'", arg.replace('\'', "''"))
+    } else {
+        arg.to_owned()
+    }
+}
+
+#[cfg(not(windows))]
 fn quote_arg(arg: &str) -> String {
     if arg.is_empty() {
         return "\"\"".to_string();
@@ -546,6 +610,8 @@ fn quote_arg(arg: &str) -> String {
             || matches!(
                 c,
                 '"' | '\\'
+                    | '\''
+                    | '#'
                     | '$'
                     | '`'
                     | ';'
@@ -571,7 +637,7 @@ fn quote_arg(arg: &str) -> String {
     let mut out = String::from("\"");
     for ch in arg.chars() {
         match ch {
-            '"' | '\\' => {
+            '"' | '\\' | '$' | '`' => {
                 out.push('\\');
                 out.push(ch);
             }
@@ -641,6 +707,13 @@ mod tests {
     fn subtitle_and_font_share_the_same_command() {
         let args = build_command(&option());
         assert!(args.windows(2).any(|w| w[0] == "-attach"));
+        let maps: Vec<_> = args
+            .windows(2)
+            .filter(|w| w[0] == "-map")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(maps, ["1:s?", "0"]);
+        assert!(args.iter().any(|arg| arg == "-disposition:s:0"));
         assert!(args.iter().any(|a| a == "-c:s"));
         assert!(
             args.iter()
@@ -666,6 +739,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(not(windows))]
     fn format_command_quotes_for_display_only() {
         let command = format_command(&build_command(&option()));
         assert!(command.contains("\"/videos/clip one.mp4\""));

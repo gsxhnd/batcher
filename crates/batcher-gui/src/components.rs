@@ -197,7 +197,7 @@ pub fn segmented_progress(ui: &mut Ui<'_>, task: &Task, height: f32) {
                 Status::Running => running,
                 Status::Failed => failed,
                 Status::Paused => paused,
-                Status::Queued => queued,
+                Status::Queued | Status::Skipped | Status::Cancelled => queued,
             };
             p.rounded(Rect::new(x, 0.0, segment, height), radius, track);
             let filled = segment * fraction.clamp(0.0, 1.0);

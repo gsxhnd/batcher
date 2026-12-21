@@ -154,8 +154,8 @@ fn queue_overview(ui: &mut Ui<'_>, lang: Lang, tasks: &[Task]) {
         let index = match task.status {
             Status::Queued | Status::Paused => 0,
             Status::Running => 1,
-            Status::Done => 2,
-            Status::Failed => 3,
+            Status::Done | Status::Skipped => 2,
+            Status::Failed | Status::Cancelled => 3,
         };
         counts[index] += 1;
     }
@@ -280,7 +280,9 @@ fn task_card(ui: &mut Ui<'_>, lang: Lang, task: &Task, selected: bool) -> bool {
         Status::Queued => tr(lang, "尚未开始", "Not started").to_string(),
         Status::Done => tf!(lang, "耗时 {}", "Took {}", task.elapsed),
         Status::Running => format!("{} · {}", task.elapsed, task.speed),
-        Status::Paused | Status::Failed => tf!(lang, "已用 {}", "Elapsed {}", task.elapsed),
+        Status::Paused | Status::Failed | Status::Skipped | Status::Cancelled => {
+            tf!(lang, "已用 {}", "Elapsed {}", task.elapsed)
+        }
     };
     let (_, response) = ui
         .container(
@@ -401,7 +403,9 @@ fn queue_detail(ui: &mut Ui<'_>, lang: Lang, task: &Task, tab: &mut usize) -> De
         Status::Running => (tr(lang, "中止", "Stop"), IconName::Pause),
         Status::Paused => (tr(lang, "继续", "Resume"), IconName::Play),
         Status::Failed => (tr(lang, "重试", "Retry"), IconName::RotateCcw),
-        Status::Done => (tr(lang, "再次运行", "Run Again"), IconName::RotateCcw),
+        Status::Done | Status::Skipped | Status::Cancelled => {
+            (tr(lang, "再次运行", "Run Again"), IconName::RotateCcw)
+        }
     };
     ui.scroll().fill().children(|ui| {
         ui.column().w_fill().p(14).gap(12).children(|ui| {

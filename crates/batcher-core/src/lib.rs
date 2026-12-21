@@ -7,8 +7,8 @@ pub mod queue;
 pub mod store;
 
 pub use command::{
-    PlannedJob, build_batch_plan, build_command, build_extract_command, format_command,
-    parse_advance,
+    PlannedJob, build_batch_plan, build_command, build_extract_command, build_remove_tracks_job,
+    build_track_job, format_command, parse_advance,
 };
 pub use media::{
     MediaInfo, ProbeError, StreamInfo, StreamKind, format_bitrate, format_duration, format_size,

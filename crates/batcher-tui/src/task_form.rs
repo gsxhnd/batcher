@@ -5,10 +5,9 @@
 
 use std::path::{Path, PathBuf};
 
+use batcher_core::media::{StreamInfo, StreamKind};
 use batcher_core::model::Preset;
 use batcher_core::presets::preset_args;
-
-pub const FIXED_FIELD_COUNT: usize = 17;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKey {
@@ -33,6 +32,7 @@ pub enum FieldKey {
     SubLang,
     SubTitle,
     SubDefault,
+    ExtractTrack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +72,7 @@ impl Field {
             FieldKey::SubLang => "语言缩写",
             FieldKey::SubTitle => "轨道标题",
             FieldKey::SubDefault => "默认字幕流",
+            FieldKey::ExtractTrack => "提取轨道",
         }
     }
 
@@ -84,14 +85,15 @@ impl Field {
             | FieldKey::OpExtractSubtitle
             | FieldKey::Recursive
             | FieldKey::RemoveExtracted
-            | FieldKey::SubDefault => FieldKind::Bool,
+            | FieldKey::SubDefault
+            | FieldKey::ExtractTrack => FieldKind::Bool,
             FieldKey::Preset => FieldKind::Choice,
             _ => FieldKind::Text,
         }
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SubtitleDraft {
     pub suffix: String,
     pub lang: String,
@@ -137,7 +139,25 @@ impl SubtitleDraft {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtractCandidate {
+    pub input: PathBuf,
+    pub stream: StreamInfo,
+}
+
+impl ExtractCandidate {
+    pub fn matches(&self, pick: &ExtractPick) -> bool {
+        self.input == pick.input && self.stream.index == pick.stream.index
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ExtractPick {
+    pub input: PathBuf,
+    pub stream: StreamInfo,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Draft {
     pub convert: bool,
     pub add_subtitle: bool,
@@ -158,12 +178,25 @@ pub struct Draft {
     pub extract_sub_format: String,
     pub remove_extracted: bool,
     pub groups: Vec<SubtitleDraft>,
+    /// 用户勾选、确认要逐轨提取的流；随创建表单一起持久化。
+    #[serde(default)]
+    pub extract_picks: Vec<ExtractPick>,
+    /// 最近一次探测到的音频/字幕流，仅用于当前表单，不落盘。
+    #[serde(skip)]
+    pub extract_candidates: Vec<ExtractCandidate>,
+    #[serde(skip)]
+    pub extract_probe_pending: bool,
+    #[serde(skip)]
+    pub extract_probe_done: bool,
+    #[serde(skip)]
+    pub extract_probe_error: Option<String>,
+    #[serde(skip)]
+    pub extract_probe_notes: Vec<String>,
     /// 当前字段下标（与 field_list 对应）。
     pub field: usize,
     /// 预设列表是否展开。
     pub picking: bool,
     output_manual: bool,
-    queue_manual: bool,
 }
 
 impl Default for Draft {
@@ -199,103 +232,143 @@ impl Draft {
             extract_sub_format: String::new(),
             remove_extracted: false,
             groups: vec![SubtitleDraft::default_group()],
+            extract_picks: Vec::new(),
+            extract_candidates: Vec::new(),
+            extract_probe_pending: false,
+            extract_probe_done: false,
+            extract_probe_error: None,
+            extract_probe_notes: Vec::new(),
             field: 0,
             picking: false,
             output_manual: false,
-            queue_manual: false,
+        }
+    }
+
+    pub fn has_main_job(&self) -> bool {
+        self.convert || self.add_subtitle || self.add_fonts
+    }
+
+    pub fn extraction_enabled(&self) -> bool {
+        self.extract_audio || self.extract_subtitle
+    }
+
+    pub fn extract_candidate_enabled(&self, candidate: &ExtractCandidate) -> bool {
+        match candidate.stream.kind {
+            Some(StreamKind::Audio) => self.extract_audio,
+            Some(StreamKind::Subtitle) => self.extract_subtitle,
+            _ => false,
+        }
+    }
+
+    pub fn is_extract_picked(&self, candidate: &ExtractCandidate) -> bool {
+        self.extract_picks
+            .iter()
+            .any(|pick| candidate.matches(pick))
+    }
+
+    pub fn toggle_extract_candidate(&mut self, index: usize) {
+        let Some(candidate) = self.extract_candidates.get(index).cloned() else {
+            return;
+        };
+        if !self.extract_candidate_enabled(&candidate) {
+            return;
+        }
+        if let Some(position) = self
+            .extract_picks
+            .iter()
+            .position(|pick| candidate.matches(pick))
+        {
+            self.extract_picks.remove(position);
+        } else {
+            self.extract_picks.push(ExtractPick {
+                input: candidate.input,
+                stream: candidate.stream,
+            });
         }
     }
 
     pub fn field_list(&self) -> Vec<Field> {
-        let mut fields = vec![
-            Field {
-                key: FieldKey::OpConvert,
-                group: None,
-            },
-            Field {
-                key: FieldKey::OpSubtitle,
-                group: None,
-            },
-            Field {
-                key: FieldKey::OpFonts,
-                group: None,
-            },
-            Field {
-                key: FieldKey::OpExtractAudio,
-                group: None,
-            },
-            Field {
-                key: FieldKey::OpExtractSubtitle,
-                group: None,
-            },
-            Field {
-                key: FieldKey::BatchName,
-                group: None,
-            },
-            Field {
-                key: FieldKey::InputPath,
-                group: None,
-            },
-            Field {
-                key: FieldKey::InputFormat,
-                group: None,
-            },
-            Field {
-                key: FieldKey::Recursive,
-                group: None,
-            },
-            Field {
-                key: FieldKey::OutputPath,
-                group: None,
-            },
-            Field {
+        let mut fields: Vec<Field> = [
+            FieldKey::OpConvert,
+            FieldKey::OpSubtitle,
+            FieldKey::OpFonts,
+            FieldKey::OpExtractAudio,
+            FieldKey::OpExtractSubtitle,
+            FieldKey::BatchName,
+            FieldKey::InputPath,
+            FieldKey::InputFormat,
+            FieldKey::Recursive,
+            FieldKey::OutputPath,
+        ]
+        .into_iter()
+        .map(|key| Field { key, group: None })
+        .collect();
+        // 没有主视频任务（只提取）时输出后缀不起作用；不勾选转码时不显示预设和高级参数。
+        if self.has_main_job() {
+            fields.push(Field {
                 key: FieldKey::OutputFormat,
                 group: None,
-            },
-            Field {
-                key: FieldKey::Preset,
-                group: None,
-            },
-            Field {
-                key: FieldKey::Advance,
-                group: None,
-            },
-            Field {
-                key: FieldKey::FontsPath,
-                group: None,
-            },
-            Field {
-                key: FieldKey::ExtractAudioFormat,
-                group: None,
-            },
-            Field {
-                key: FieldKey::ExtractSubFormat,
-                group: None,
-            },
-            Field {
-                key: FieldKey::RemoveExtracted,
-                group: None,
-            },
-        ];
-        for group in 0..self.groups.len() {
-            fields.push(Field {
-                key: FieldKey::SubSuffix,
-                group: Some(group),
-            });
-            fields.push(Field {
-                key: FieldKey::SubLang,
-                group: Some(group),
-            });
-            fields.push(Field {
-                key: FieldKey::SubTitle,
-                group: Some(group),
-            });
-            fields.push(Field {
-                key: FieldKey::SubDefault,
-                group: Some(group),
             });
         }
+        if self.convert {
+            fields.extend(
+                [FieldKey::Preset, FieldKey::Advance].map(|key| Field { key, group: None }),
+            );
+        }
+        if self.add_fonts {
+            fields.push(Field {
+                key: FieldKey::FontsPath,
+                group: None,
+            });
+        }
+        if self.extract_audio {
+            fields.push(Field {
+                key: FieldKey::ExtractAudioFormat,
+                group: None,
+            });
+        }
+        if self.extract_subtitle {
+            fields.push(Field {
+                key: FieldKey::ExtractSubFormat,
+                group: None,
+            });
+        }
+        if self.extraction_enabled() {
+            fields.push(Field {
+                key: FieldKey::RemoveExtracted,
+                group: None,
+            });
+            for (index, candidate) in self.extract_candidates.iter().enumerate() {
+                if self.extract_candidate_enabled(candidate) {
+                    fields.push(Field {
+                        key: FieldKey::ExtractTrack,
+                        group: Some(index),
+                    });
+                }
+            }
+        }
+        if self.add_subtitle {
+            for group in 0..self.groups.len() {
+                for key in [
+                    FieldKey::SubSuffix,
+                    FieldKey::SubLang,
+                    FieldKey::SubTitle,
+                    FieldKey::SubDefault,
+                ] {
+                    fields.push(Field {
+                        key,
+                        group: Some(group),
+                    });
+                }
+            }
+        }
         fields
+    }
+
+    pub fn field_index(&self, key: FieldKey, group: Option<usize>) -> Option<usize> {
+        self.field_list().iter().position(|field| {
+            field.key == key && group.is_none_or(|group| field.group == Some(group))
+        })
     }
 
     pub fn focus(&self) -> Field {
@@ -341,18 +414,29 @@ impl Draft {
             FieldKey::FontsPath => self.add_fonts,
             FieldKey::ExtractAudioFormat => self.extract_audio,
             FieldKey::ExtractSubFormat => self.extract_subtitle,
-            FieldKey::RemoveExtracted => self.extract_audio || self.extract_subtitle,
+            FieldKey::RemoveExtracted => self.extraction_enabled(),
             FieldKey::SubSuffix => self.add_subtitle,
             FieldKey::SubLang | FieldKey::SubTitle | FieldKey::SubDefault => {
                 self.add_subtitle && field.group == focus_group
             }
+            FieldKey::ExtractTrack => field
+                .group
+                .and_then(|group| self.extract_candidates.get(group))
+                .is_some_and(|candidate| self.extract_candidate_enabled(candidate)),
             _ => true,
         }
     }
 
     pub fn focus_group(&self) -> Option<usize> {
-        let fields = self.field_list();
-        fields.get(self.field).and_then(|field| field.group)
+        let field = self.focus();
+        if matches!(
+            field.key,
+            FieldKey::SubSuffix | FieldKey::SubLang | FieldKey::SubTitle | FieldKey::SubDefault
+        ) {
+            field.group
+        } else {
+            None
+        }
     }
 
     pub fn next_focus(&mut self, delta: i32) {
@@ -375,15 +459,32 @@ impl Draft {
     }
 
     pub fn toggle_focus(&mut self) {
-        let key = self.focus().key;
-        match key {
+        let field = self.focus();
+        match field.key {
             FieldKey::OpConvert => self.convert = !self.convert,
             FieldKey::OpSubtitle => self.add_subtitle = !self.add_subtitle,
             FieldKey::OpFonts => self.add_fonts = !self.add_fonts,
-            FieldKey::OpExtractAudio => self.extract_audio = !self.extract_audio,
-            FieldKey::OpExtractSubtitle => self.extract_subtitle = !self.extract_subtitle,
+            FieldKey::OpExtractAudio => {
+                self.extract_audio = !self.extract_audio;
+                if !self.extract_audio {
+                    self.extract_picks
+                        .retain(|pick| pick.stream.kind != Some(StreamKind::Audio));
+                }
+            }
+            FieldKey::OpExtractSubtitle => {
+                self.extract_subtitle = !self.extract_subtitle;
+                if !self.extract_subtitle {
+                    self.extract_picks
+                        .retain(|pick| pick.stream.kind != Some(StreamKind::Subtitle));
+                }
+            }
             FieldKey::Recursive => self.recursive = !self.recursive,
             FieldKey::RemoveExtracted => self.remove_extracted = !self.remove_extracted,
+            FieldKey::ExtractTrack => {
+                if let Some(index) = field.group {
+                    self.toggle_extract_candidate(index);
+                }
+            }
             FieldKey::SubDefault => {
                 if let Some(group) = self.focus_group()
                     && let Some(item) = self.groups.get_mut(group)
@@ -399,7 +500,11 @@ impl Draft {
     pub fn add_subtitle_group(&mut self) {
         self.add_subtitle = true;
         self.groups.push(SubtitleDraft::default_group());
-        self.field = FIXED_FIELD_COUNT + (self.groups.len() - 1) * 4;
+        let group = self.groups.len() - 1;
+        self.field = self
+            .field_index(FieldKey::SubSuffix, Some(group))
+            .unwrap_or(0);
+        self.normalize_focus();
     }
 
     pub fn remove_focus_subtitle_group(&mut self) -> bool {
@@ -410,9 +515,6 @@ impl Draft {
             return false;
         }
         self.groups.remove(group);
-        let fields = self.field_list();
-        let start = FIXED_FIELD_COUNT + group * 4;
-        self.field = start.min(fields.len().saturating_sub(1));
         self.normalize_focus();
         true
     }
@@ -524,67 +626,51 @@ impl Draft {
     }
 
     pub fn edit_text(&mut self, ch: Option<char>) {
+        self.update_text(|text| {
+            if let Some(ch) = ch {
+                text.push(ch);
+            } else {
+                text.pop();
+            }
+        });
+    }
+
+    pub fn clear_focused_text(&mut self) {
+        self.update_text(String::clear);
+    }
+
+    fn update_text(&mut self, change: impl FnOnce(&mut String)) {
         let field = self.focus();
+        let value = match field.key {
+            FieldKey::BatchName => &mut self.queue,
+            FieldKey::InputPath => &mut self.source,
+            FieldKey::InputFormat => &mut self.input_format,
+            FieldKey::OutputPath => &mut self.output,
+            FieldKey::OutputFormat => &mut self.output_format,
+            FieldKey::Advance => &mut self.advance,
+            FieldKey::FontsPath => &mut self.fonts_path,
+            FieldKey::ExtractAudioFormat => &mut self.extract_audio_format,
+            FieldKey::ExtractSubFormat => &mut self.extract_sub_format,
+            FieldKey::SubSuffix | FieldKey::SubLang | FieldKey::SubTitle => {
+                let Some(group) = field.group.and_then(|index| self.groups.get_mut(index)) else {
+                    return;
+                };
+                match field.key {
+                    FieldKey::SubSuffix => &mut group.suffix,
+                    FieldKey::SubLang => &mut group.lang,
+                    _ => &mut group.title,
+                }
+            }
+            _ => return,
+        };
+        change(value);
         match field.key {
-            FieldKey::BatchName => {
-                if let Some(ch) = ch {
-                    self.queue.push(ch);
-                } else {
-                    self.queue.pop();
-                }
-                self.queue_manual = !self.queue.is_empty();
-            }
-            FieldKey::InputPath => {
-                if let Some(ch) = ch {
-                    self.source.push(ch);
-                } else {
-                    self.source.pop();
-                }
-                self.sync_defaults();
-            }
-            FieldKey::InputFormat => edit_string(&mut self.input_format, ch),
-            FieldKey::OutputPath => {
-                if let Some(ch) = ch {
-                    self.output.push(ch);
-                } else {
-                    self.output.pop();
-                }
-                self.output_manual = !self.output.trim().is_empty();
-                if !self.output_manual {
-                    self.sync_defaults();
-                }
-            }
-            FieldKey::OutputFormat => edit_string(&mut self.output_format, ch),
-            FieldKey::Advance => edit_string(&mut self.advance, ch),
-            FieldKey::FontsPath => edit_string(&mut self.fonts_path, ch),
-            FieldKey::ExtractAudioFormat => edit_string(&mut self.extract_audio_format, ch),
-            FieldKey::ExtractSubFormat => edit_string(&mut self.extract_sub_format, ch),
-            FieldKey::SubSuffix | FieldKey::SubLang | FieldKey::SubTitle | FieldKey::SubDefault => {
-                if let Some(group) = field.group
-                    && let Some(item) = self.groups.get_mut(group)
-                {
-                    match field.key {
-                        FieldKey::SubSuffix => edit_string(&mut item.suffix, ch),
-                        FieldKey::SubLang => edit_string(&mut item.lang, ch),
-                        FieldKey::SubTitle => edit_string(&mut item.title, ch),
-                        _ => {}
-                    }
-                }
-            }
+            FieldKey::InputPath => self.sync_defaults(),
+            FieldKey::OutputPath => self.output_manual = !self.output.trim().is_empty(),
             _ => {}
         }
     }
 }
-
-fn edit_string(target: &mut String, ch: Option<char>) {
-    match ch {
-        Some(ch) => target.push(ch),
-        None => {
-            target.pop();
-        }
-    }
-}
-
 pub fn is_iso639_code(value: &str) -> bool {
     value.len() == 3 && value.chars().all(|ch| ch.is_ascii_lowercase())
 }

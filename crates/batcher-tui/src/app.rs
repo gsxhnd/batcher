@@ -1,26 +1,29 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use batcher_core::command::{build_batch_plan, build_extract_command, parse_advance};
-use batcher_core::media::{self, MediaInfo, scan_fonts, scan_inputs_with, scan_videos};
+use batcher_core::command::{
+    build_remove_tracks_job, build_track_job, finish_plan, parse_advance, plan_directory_batch,
+};
+use batcher_core::media::{StreamKind, scan_fonts, scan_inputs_with};
 use batcher_core::model::{
-    ExtractOption, LogLevel, LogLine, Preset, Status, Subtask, SubtitleGroup, Task,
-    VideoBatchOption,
+    LogLevel, LogLine, Preset, Status, Subtask, SubtitleGroup, Task, VideoBatchOption,
 };
 use batcher_core::presets::builtin_presets;
-use batcher_core::queue::{self, QueueEvent, QueueJob, RunHandle};
+use batcher_core::queue::QueueEvent;
 use batcher_core::store::Store;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[allow(unused_imports)]
 pub use crate::task_form::{Draft, Field, FieldKey, FieldKind, SubtitleDraft, is_iso639_code};
 
+use crate::execution::ActiveBatch;
+use crate::extract::{ExtractForm, TaskProbe};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Page {
     Queue,
-    Workspace,
     Presets,
 }
 
@@ -31,43 +34,38 @@ pub enum Mode {
     Extract,
     PresetEdit,
     ConfirmDelete,
+    Preview,
+    ConfirmOverwrite,
+    ConfirmQuit,
+    Rename,
+    Theme,
+    Probe,
     ConfirmDeletePreset,
     Help,
-}
-
-#[derive(Clone, Debug)]
-pub struct ExtractForm {
-    pub source: String,
-    pub output: String,
-    pub field: usize,
-}
-
-impl ExtractForm {
-    fn for_file(path: &Path) -> Self {
-        let name = path
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "extracted".into());
-        Self {
-            source: path.to_string_lossy().into_owned(),
-            output: format!("result/{name}.mkv"),
-            field: 0,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
 pub struct PresetDraft {
     pub name: String,
     pub description: String,
+    pub args: String,
     pub field: usize,
 }
 
 impl PresetDraft {
+    fn value_mut(&mut self) -> &mut String {
+        match self.field {
+            0 => &mut self.name,
+            1 => &mut self.description,
+            _ => &mut self.args,
+        }
+    }
+
     fn from_preset(preset: &Preset) -> Self {
         Self {
             name: preset.name.clone(),
             description: preset.description.clone(),
+            args: batcher_core::preset_args(preset),
             field: 0,
         }
     }
@@ -85,20 +83,31 @@ pub struct App {
     pub draft: Draft,
     pub extract: ExtractForm,
     pub detail_tab: usize,
-    pub workspace_dir: PathBuf,
-    pub workspace_files: Vec<PathBuf>,
-    pub workspace_selected: usize,
-    pub workspace_info: Option<MediaInfo>,
-    pub workspace_probe_error: Option<String>,
+    pub startup_dir: PathBuf,
+    pub pending_task: Option<Task>,
+    pub preview_return: Mode,
+    pub edit_id: Option<String>,
+    pub preview_scroll: u16,
+    pub preview_row: Option<usize>,
+    pub preview_expanded: bool,
+    pub detail_scroll: u16,
+    pub detail_focus: bool,
+    pub expanded: HashSet<String>,
+    pub row: TaskRow,
+    pub text_input: String,
+    pub theme: usize,
+    pub theme_before: usize,
+    pub probe: Option<Result<batcher_core::media::MediaInfo, String>>,
+    pub clipboard: Option<String>,
+    pub preset_new: Option<Preset>,
     pub status: String,
     pub should_quit: bool,
     pub events: mpsc::Receiver<QueueEvent>,
     pub event_tx: mpsc::Sender<QueueEvent>,
-    pub runs: HashMap<String, RunHandle>,
-    /// 运行中任务的开始时刻，用来算总耗时。
-    pub started_at: HashMap<String, Instant>,
-    /// 扫描工作区时缓存的文件大小，渲染时不再碰磁盘。
-    pub workspace_sizes: HashMap<PathBuf, u64>,
+    pub active: Option<ActiveBatch>,
+    pub scheduled: VecDeque<String>,
+    pub dirty_tasks: HashSet<String>,
+    pub task_probe: TaskProbe,
 }
 
 impl App {
@@ -112,37 +121,56 @@ impl App {
             preset_draft: PresetDraft {
                 name: String::new(),
                 description: String::new(),
+                args: String::new(),
                 field: 0,
             },
             selected: 0,
             page: Page::Queue,
             mode: Mode::Normal,
             draft: Draft::default(),
-            extract: ExtractForm {
-                source: String::new(),
-                output: String::new(),
-                field: 0,
-            },
+            extract: ExtractForm::default(),
             detail_tab: 0,
-            workspace_dir: PathBuf::from("."),
-            workspace_files: Vec::new(),
-            workspace_selected: 0,
-            workspace_info: None,
-            workspace_probe_error: None,
+            startup_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            pending_task: None,
+            preview_return: Mode::NewTask,
+            edit_id: None,
+            preview_scroll: 0,
+            preview_row: None,
+            preview_expanded: true,
+            detail_scroll: 0,
+            detail_focus: false,
+            expanded: HashSet::new(),
+            row: TaskRow::Batch,
+            text_input: String::new(),
+            theme: 0,
+            theme_before: 0,
+            probe: None,
+            clipboard: None,
+            preset_new: None,
+
             status: "就绪".into(),
             should_quit: false,
             events,
             event_tx,
-            runs: HashMap::new(),
-            started_at: HashMap::new(),
-            workspace_sizes: HashMap::new(),
+            active: None,
+            scheduled: VecDeque::new(),
+            dirty_tasks: HashSet::new(),
+            task_probe: TaskProbe::default(),
         };
         app.reload();
         app
     }
 
     pub fn reload(&mut self) {
-        self.tasks = self.store.list_tasks().unwrap_or_default();
+        match self.store.list_tasks() {
+            Ok(mut tasks) => {
+                for task in &mut tasks {
+                    normalize_task(task);
+                }
+                self.tasks = tasks;
+            }
+            Err(error) => self.status = format!("读取任务失败：{error}"),
+        }
         let data_dir = self
             .store
             .path()
@@ -159,92 +187,16 @@ impl App {
         if let Some(first) = self.store.warnings().into_iter().next() {
             self.status = first;
         }
-        self.workspace_dir = self
+        self.theme = self
             .store
-            .get_meta("workspaceDir")
+            .get_meta("tuiTheme")
             .ok()
             .flatten()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
-        self.refresh_workspace();
-        if self.selected >= self.tasks.len() {
-            self.selected = self.tasks.len().saturating_sub(1);
-        }
-    }
-
-    pub fn refresh_workspace(&mut self) {
-        self.workspace_files = scan_videos(&self.workspace_dir).unwrap_or_default();
-        // 大小在扫描时一次性读出来，渲染热路径不碰磁盘。
-        self.workspace_sizes = self
-            .workspace_files
-            .iter()
-            .filter_map(|path| {
-                std::fs::metadata(path)
-                    .ok()
-                    .map(|meta| (path.clone(), meta.len()))
-            })
-            .collect();
-        if self.workspace_selected >= self.workspace_files.len() {
-            self.workspace_selected = self.workspace_files.len().saturating_sub(1);
-        }
-        self.update_workspace_info();
-    }
-
-    /// 扫描时缓存的文件大小。
-    pub fn file_size(&self, path: &Path) -> Option<u64> {
-        self.workspace_sizes.get(path).copied()
-    }
-
-    /// 位于输出目录（`<工作区>/result`）下的产物：只能查看，不能作为任务源。
-    pub fn is_product(&self, path: &Path) -> bool {
-        path.starts_with(self.workspace_dir.join("result"))
-    }
-
-    /// 每个事件循环调用一次：给运行中的任务刷新总耗时。
-    pub fn tick(&mut self) {
-        for task in &mut self.tasks {
-            if task.status != Status::Running {
-                continue;
-            }
-            if let Some(started) = self.started_at.get(&task.id) {
-                task.elapsed = format_elapsed(started.elapsed());
-            }
-        }
-    }
-
-    /// 结束计时并返回最终耗时文本。
-    fn take_elapsed(&mut self, task_id: &str) -> Option<String> {
-        self.started_at
-            .remove(task_id)
-            .map(|started| format_elapsed(started.elapsed()))
-    }
-
-    pub fn update_workspace_info(&mut self) {
-        self.workspace_info = None;
-        self.workspace_probe_error = None;
-        let Some(path) = self.workspace_files.get(self.workspace_selected).cloned() else {
-            return;
-        };
-        match media::probe(&path) {
-            Ok(info) => self.workspace_info = Some(info),
-            Err(error) => self.workspace_probe_error = Some(error.to_string()),
-        }
-    }
-
-    fn move_workspace_selection(&mut self, delta: i32) {
-        if self.workspace_files.is_empty() {
-            self.workspace_selected = 0;
-            return;
-        }
-        let len = self.workspace_files.len() as i32;
-        let mut next = self.workspace_selected as i32 + delta;
-        if next < 0 {
-            next = len - 1;
-        } else if next >= len {
-            next = 0;
-        }
-        self.workspace_selected = next as usize;
-        self.update_workspace_info();
+            .and_then(|value| value.parse().ok())
+            .filter(|index| *index < THEMES.len())
+            .unwrap_or(0);
+        self.selected = self.selected.min(self.tasks.len().saturating_sub(1));
+        self.row = TaskRow::Batch;
     }
 
     pub fn selected_task(&self) -> Option<&Task> {
@@ -261,99 +213,60 @@ impl App {
             Mode::NewTask => self.handle_new_task_key(key),
             Mode::Extract => self.handle_extract_key(key),
             Mode::PresetEdit => self.handle_preset_edit_key(key),
-            Mode::ConfirmDelete => self.handle_confirm_key(key),
             Mode::ConfirmDeletePreset => self.handle_confirm_preset_key(key),
-            Mode::Help => {
-                if matches!(key.code, KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q')) {
-                    self.mode = Mode::Normal;
-                }
-            }
+            _ => self.handle_dialog_key(key),
         }
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent) {
-        if self.page == Page::Workspace {
-            match key.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.move_workspace_selection(1);
-                    return;
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.move_workspace_selection(-1);
-                    return;
-                }
-                KeyCode::Enter => {
-                    self.update_workspace_info();
-                    self.status = "已重新探测选中文件".into();
-                    return;
-                }
-                KeyCode::Char('e') => {
-                    self.open_extract_form();
-                    return;
-                }
-                _ => {}
-            }
-        }
         if self.page == Page::Presets {
             match key.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    self.move_preset_selection(1);
+                KeyCode::Esc => {
+                    self.page = Page::Queue;
                     return;
                 }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    self.move_preset_selection(-1);
-                    return;
-                }
-                KeyCode::Char('a') => {
-                    self.create_preset();
-                    return;
-                }
-                KeyCode::Char('c') => {
-                    self.duplicate_preset();
-                    return;
-                }
-                KeyCode::Char('e') => {
-                    self.open_preset_edit();
-                    return;
-                }
-                KeyCode::Char('d') => {
-                    if self
-                        .presets
-                        .get(self.preset_selected)
-                        .map(|p| !p.builtin)
-                        .unwrap_or(false)
-                    {
-                        self.mode = Mode::ConfirmDeletePreset;
-                    } else {
-                        self.status = "内置预设不可删除".into();
-                    }
+                KeyCode::Down | KeyCode::Char('j') => return self.move_preset_selection(1),
+                KeyCode::Up | KeyCode::Char('k') => return self.move_preset_selection(-1),
+                KeyCode::Char('J') => return self.reorder_preset(1),
+                KeyCode::Char('K') => return self.reorder_preset(-1),
+                KeyCode::Char('a') => return self.create_preset(),
+                KeyCode::Char('c') => return self.duplicate_preset(),
+                KeyCode::Char('e') | KeyCode::Enter => return self.open_preset_edit(),
+                KeyCode::Char('d') if !self.presets.is_empty() => {
+                    self.mode = Mode::ConfirmDeletePreset;
                     return;
                 }
                 _ => {}
             }
         }
         match key.code {
+            KeyCode::Char('q') if self.active.as_ref().is_some_and(ActiveBatch::is_running) => {
+                self.mode = Mode::ConfirmQuit
+            }
             KeyCode::Char('q') => self.should_quit = true,
             KeyCode::Char('1') => self.page = Page::Queue,
-            KeyCode::Char('2') => self.page = Page::Workspace,
-            KeyCode::Char('3') => self.page = Page::Presets,
-            KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Char('n') => self.open_new_task(),
-            KeyCode::Char('d') if !self.tasks.is_empty() => self.mode = Mode::ConfirmDelete,
-            KeyCode::Char('x') => self.start_selected(),
-            KeyCode::Char('p') => self.pause_selected(),
-            KeyCode::Char('r') => {
-                self.reload();
-                self.status = "已从数据库重新加载".into();
+            KeyCode::Char('2' | '3' | 'p') => self.page = Page::Presets,
+            KeyCode::Char('?') => {
+                self.preview_scroll = 0;
+                self.mode = Mode::Help;
             }
-            KeyCode::Tab => self.detail_tab = (self.detail_tab + 1) % 3,
-            KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
-            KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
+            KeyCode::Char('n' | 'a') => self.open_new_task(),
+            KeyCode::Char('E') => self.open_extract_form(),
+            KeyCode::Char('t') => {
+                self.theme_before = self.theme;
+                self.mode = Mode::Theme;
+            }
+            _ if self.page == Page::Queue => self.handle_queue_key(key.code),
             _ => {}
         }
     }
 
     fn handle_new_task_key(&mut self, key: KeyEvent) {
+        self.dispatch_new_task_key(key);
+        self.sync_new_task_probe();
+    }
+
+    fn dispatch_new_task_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if self.draft.picking {
             match key.code {
@@ -367,7 +280,7 @@ impl App {
                     let before = self.draft.field;
                     self.draft.next_focus(1);
                     if self.draft.field == before {
-                        self.save_new_task();
+                        self.plan_new_task();
                     }
                 }
                 KeyCode::BackTab => {
@@ -376,7 +289,7 @@ impl App {
                 }
                 KeyCode::Char('s') if ctrl => {
                     self.draft.picking = false;
-                    self.save_new_task();
+                    self.plan_new_task();
                 }
                 KeyCode::Char('n') if ctrl => {
                     self.draft.picking = false;
@@ -393,10 +306,11 @@ impl App {
         if ctrl {
             match key.code {
                 KeyCode::Char('s') => {
-                    self.save_new_task();
+                    self.plan_new_task();
                 }
                 KeyCode::Char('n') => self.draft.add_subtitle_group(),
                 KeyCode::Char('d') => self.remove_subtitle_group(),
+                KeyCode::Char('u') => self.draft.clear_focused_text(),
                 _ => {}
             }
             return;
@@ -416,7 +330,7 @@ impl App {
                 let before = self.draft.field;
                 self.draft.next_focus(1);
                 if self.draft.field == before {
-                    self.save_new_task();
+                    self.plan_new_task();
                 }
             }
             KeyCode::Backspace => {
@@ -470,13 +384,42 @@ impl App {
     }
 
     pub fn open_new_task(&mut self) {
-        let source = self.workspace_dir.to_string_lossy().into_owned();
-        self.draft = Draft::for_source(source);
+        self.edit_id = None;
+        self.draft = Draft::for_source(self.startup_dir.to_string_lossy().into_owned());
+        if let Ok(inputs) = scan_inputs_with(&self.startup_dir, &self.draft.output, false, "") {
+            let mut suffixes = std::collections::BTreeMap::new();
+            for path in inputs {
+                if let Some(suffix) = path.extension().and_then(|suffix| suffix.to_str()) {
+                    *suffixes.entry(suffix.to_ascii_lowercase()).or_insert(0) += 1;
+                }
+            }
+            if let Some((suffix, _)) = suffixes.into_iter().max_by_key(|(_, count)| *count) {
+                self.draft.input_format = suffix;
+            }
+        }
+        self.reset_new_task_probe();
         self.mode = Mode::NewTask;
     }
 
+    fn focus_extract_stream(&mut self, kind: StreamKind) {
+        if let Some(index) = self
+            .draft
+            .extract_candidates
+            .iter()
+            .position(|candidate| candidate.stream.kind == Some(kind))
+            && let Some(field) =
+                self.draft.field_list().iter().position(|field| {
+                    field.key == FieldKey::ExtractTrack && field.group == Some(index)
+                })
+        {
+            self.draft.field = field;
+            self.draft.normalize_focus();
+        }
+    }
+
     /// 校验当前表单并创建任务。失败时弹窗保持打开，错误写到状态栏并把光标移到出错字段。
-    pub fn save_new_task(&mut self) -> bool {
+    pub fn plan_new_task(&mut self) -> bool {
+        self.sync_new_task_probe();
         if !self.draft.any_operation() {
             return self.new_task_error("请至少勾选一项操作", Some(FieldKey::OpConvert));
         }
@@ -488,18 +431,22 @@ impl App {
                 Some(FieldKey::OutputFormat),
             );
         }
-        let suffix_checks = [
-            (self.draft.resolved_input_format(), FieldKey::InputFormat),
-            (output_format.clone(), FieldKey::OutputFormat),
-            (
+        let mut suffix_checks = vec![(self.draft.resolved_input_format(), FieldKey::InputFormat)];
+        if self.draft.has_main_job() {
+            suffix_checks.push((output_format.clone(), FieldKey::OutputFormat));
+        }
+        if self.draft.extract_audio {
+            suffix_checks.push((
                 self.draft.resolved_extract_audio_format(),
                 FieldKey::ExtractAudioFormat,
-            ),
-            (
+            ));
+        }
+        if self.draft.extract_subtitle {
+            suffix_checks.push((
                 self.draft.resolved_extract_sub_format(),
                 FieldKey::ExtractSubFormat,
-            ),
-        ];
+            ));
+        }
         for (suffix, key) in suffix_checks {
             if suffix.is_empty() {
                 continue;
@@ -513,7 +460,7 @@ impl App {
             }
         }
         if self.draft.add_fonts {
-            let fonts_path = PathBuf::from(self.draft.resolved_fonts_path());
+            let fonts_path = self.startup_dir.join(self.draft.resolved_fonts_path());
             if !fonts_path.is_dir() {
                 return self.new_task_error("字体目录不存在", Some(FieldKey::FontsPath));
             }
@@ -572,26 +519,82 @@ impl App {
         }
         let output_text = self.draft.output.trim();
         let output = if output_text.is_empty() {
-            crate::task_form::default_output_dir(&source_text)
+            crate::task_form::default_output_dir(
+                &self.startup_dir.join(&source_text).to_string_lossy(),
+            )
         } else {
-            PathBuf::from(output_text)
+            self.startup_dir.join(output_text)
         };
         if output.exists() && !output.is_dir() {
             return self.new_task_error("输出路径不是目录", Some(FieldKey::OutputPath));
         }
-        let source = PathBuf::from(&source_text);
+        let source = self.startup_dir.join(&source_text);
+        let source = source.canonicalize().unwrap_or(source);
         let input_format = self.draft.resolved_input_format();
         let inputs = if source.is_file() {
             vec![source.clone()]
         } else if source.is_dir() {
-            scan_inputs_with(&source, &output, self.draft.recursive, &input_format)
-                .unwrap_or_default()
+            match scan_inputs_with(&source, &output, self.draft.recursive, &input_format) {
+                Ok(inputs) => inputs,
+                Err(error) => {
+                    return self.new_task_error(
+                        format!("扫描源目录失败：{error}"),
+                        Some(FieldKey::InputPath),
+                    );
+                }
+            }
         } else {
             Vec::new()
         };
         if inputs.is_empty() {
             return self.new_task_error("未找到匹配的视频文件", Some(FieldKey::InputPath));
         }
+
+        if self.draft.extraction_enabled() {
+            if let Some(error) = self.draft.extract_probe_error.clone() {
+                return self.new_task_error(format!("探测失败：{error}；取消提取后仍可继续"), None);
+            }
+            if !self.draft.extract_probe_done {
+                if self.task_probe.rx.is_none() {
+                    self.task_probe.due = None;
+                    if let Some(params) = self.new_task_probe_params() {
+                        self.start_new_task_probe(params);
+                    }
+                }
+                return self.new_task_error("正在探测音频/字幕流，请稍候再按 Ctrl+S 预览", None);
+            }
+            let has_audio = self
+                .draft
+                .extract_candidates
+                .iter()
+                .any(|candidate| candidate.stream.kind == Some(StreamKind::Audio));
+            let has_subtitle = self
+                .draft
+                .extract_candidates
+                .iter()
+                .any(|candidate| candidate.stream.kind == Some(StreamKind::Subtitle));
+            let picked_audio = self
+                .draft
+                .extract_picks
+                .iter()
+                .any(|pick| pick.stream.kind == Some(StreamKind::Audio));
+            let picked_subtitle = self
+                .draft
+                .extract_picks
+                .iter()
+                .any(|pick| pick.stream.kind == Some(StreamKind::Subtitle));
+            if self.draft.extract_audio && has_audio && !picked_audio {
+                self.focus_extract_stream(StreamKind::Audio);
+                self.status = "× 请先勾选要提取的音频流（空格勾选）".into();
+                return false;
+            }
+            if self.draft.extract_subtitle && has_subtitle && !picked_subtitle {
+                self.focus_extract_stream(StreamKind::Subtitle);
+                self.status = "× 请先勾选要提取的字幕流（空格勾选）".into();
+                return false;
+            }
+        }
+
         let preset = if self.draft.preset > 0 {
             self.presets.get(self.draft.preset - 1).cloned()
         } else {
@@ -603,8 +606,10 @@ impl App {
         template.convert = self.draft.convert;
         template.add_subtitle = self.draft.add_subtitle;
         template.add_fonts = self.draft.add_fonts;
-        template.extract_audio = self.draft.extract_audio;
-        template.extract_subtitle = self.draft.extract_subtitle;
+        // 音频/字幕改成探测后逐轨勾选，不再让核心层按类别批量提取。
+        template.extract_audio = false;
+        template.extract_subtitle = false;
+        template.remove_extracted = false;
         template.recursive = self.draft.recursive;
         template.input_format = input_format.clone();
         template.output_format = self.draft.resolved_output_format();
@@ -614,34 +619,105 @@ impl App {
             String::new()
         };
         template.fonts_path = if self.draft.add_fonts {
-            PathBuf::from(self.draft.resolved_fonts_path())
+            self.startup_dir.join(self.draft.resolved_fonts_path())
         } else {
             PathBuf::new()
         };
         template.font_files = font_files;
-        template.extract_audio_format = if self.draft.extract_audio {
-            self.draft.resolved_extract_audio_format()
+        let subtitles = if self.draft.add_subtitle {
+            subtitle_lookups(&inputs)
         } else {
-            String::new()
+            HashMap::new()
         };
-        template.extract_sub_format = if self.draft.extract_subtitle {
-            self.draft.resolved_extract_sub_format()
-        } else {
-            String::new()
-        };
-        template.remove_extracted = self.draft.remove_extracted
-            && (self.draft.extract_audio || self.draft.extract_subtitle);
+        let selected_picks = self
+            .draft
+            .extract_candidates
+            .iter()
+            .filter(|candidate| {
+                self.draft.extract_candidate_enabled(candidate)
+                    && self.draft.is_extract_picked(candidate)
+            })
+            .map(|candidate| crate::task_form::ExtractPick {
+                input: candidate.input.clone(),
+                stream: candidate.stream.clone(),
+            })
+            .collect::<Vec<_>>();
         let mut jobs = Vec::new();
-        for input in &inputs {
-            let mut each = template.clone();
-            each.input = input.clone();
-            if self.draft.add_subtitle {
-                each.subtitles = resolve_subtitles_for_video(input, &self.draft.groups);
-            } else {
-                each.subtitles.clear();
+        let mut notes = self.draft.extract_probe_notes.clone();
+        if self.draft.extraction_enabled() {
+            if self.draft.extract_audio
+                && !self
+                    .draft
+                    .extract_candidates
+                    .iter()
+                    .any(|candidate| candidate.stream.kind == Some(StreamKind::Audio))
+            {
+                notes.push("没有探测到可提取的音频流，已跳过提取音频".into());
             }
-            let plan = build_batch_plan(&each, std::slice::from_ref(input), &output);
-            jobs.extend(plan);
+            if self.draft.extract_subtitle
+                && !self
+                    .draft
+                    .extract_candidates
+                    .iter()
+                    .any(|candidate| candidate.stream.kind == Some(StreamKind::Subtitle))
+            {
+                notes.push("没有探测到可提取的字幕流，已跳过提取字幕".into());
+            }
+        }
+        for input in &inputs {
+            if self.draft.has_main_job() {
+                let mut each = template.clone();
+                if let Some(lookup) = input.parent().and_then(|parent| subtitles.get(parent)) {
+                    let (groups, missing) =
+                        resolve_subtitles_for_video(input, &self.draft.groups, lookup);
+                    each.subtitles = groups;
+                    notes.extend(missing);
+                }
+                match plan_directory_batch(&each, std::slice::from_ref(input), &output) {
+                    Ok((plan, skipped)) => {
+                        jobs.extend(plan);
+                        notes.extend(skipped);
+                    }
+                    Err(error) => return self.new_task_error(error, None),
+                }
+            }
+            let input_picks = selected_picks
+                .iter()
+                .filter(|pick| pick.input == *input)
+                .collect::<Vec<_>>();
+            for pick in &input_picks {
+                let (requested, field_key) = match pick.stream.kind {
+                    Some(StreamKind::Audio) => (
+                        self.draft.resolved_extract_audio_format(),
+                        FieldKey::ExtractAudioFormat,
+                    ),
+                    Some(StreamKind::Subtitle) => (
+                        self.draft.resolved_extract_sub_format(),
+                        FieldKey::ExtractSubFormat,
+                    ),
+                    _ => continue,
+                };
+                match build_track_job(input, &pick.stream, &output, &requested) {
+                    Ok(job) => jobs.push(job),
+                    Err(error) => return self.new_task_error(error, Some(field_key)),
+                }
+            }
+            if self.draft.remove_extracted && !input_picks.is_empty() {
+                let streams = input_picks
+                    .iter()
+                    .map(|pick| pick.stream.clone())
+                    .collect::<Vec<_>>();
+                match build_remove_tracks_job(input, &streams, &output, &input_format) {
+                    Ok(job) => jobs.push(job),
+                    Err(error) => return self.new_task_error(error, None),
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return self.new_task_error(format!("没有可执行的子任务：{}", notes.join("；")), None);
+        }
+        if let Err(error) = finish_plan(&mut jobs) {
+            return self.new_task_error(error, Some(FieldKey::OutputPath));
         }
         let commands: Vec<Vec<String>> = jobs.iter().map(|job| job.argv.clone()).collect();
         let outputs: Vec<String> = jobs
@@ -657,13 +733,7 @@ impl App {
                 name
             }
         };
-        let id = format!(
-            "task-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-        );
+        let id = self.edit_id.clone().unwrap_or_else(|| new_id("task"));
         let mut task = Task::new(
             id,
             format!("{queue_name} · {}", preset.name),
@@ -679,10 +749,16 @@ impl App {
         if self.draft.add_fonts {
             ops.push("字体");
         }
-        if self.draft.extract_audio {
+        if selected_picks
+            .iter()
+            .any(|pick| pick.stream.kind == Some(StreamKind::Audio))
+        {
             ops.push("提取音频");
         }
-        if self.draft.extract_subtitle {
+        if selected_picks
+            .iter()
+            .any(|pick| pick.stream.kind == Some(StreamKind::Subtitle))
+        {
             ops.push("提取字幕");
         }
         task.summary = format!(
@@ -691,6 +767,13 @@ impl App {
             ops.join("+"),
             jobs.len()
         );
+        let preset_id = self
+            .draft
+            .preset
+            .checked_sub(1)
+            .and_then(|index| self.presets.get(index))
+            .map(|preset| &preset.id);
+        task.task_form = Some(serde_json::json!({"draft": self.draft, "preset": preset_id}));
         task.source = source.to_string_lossy().into_owned();
         task.output = output.to_string_lossy().into_owned();
         task.command = command;
@@ -722,88 +805,59 @@ impl App {
                 }
             })
             .collect();
-        let notes: Vec<String> = jobs
-            .iter()
-            .flat_map(|job| job.notes.iter().cloned())
-            .collect();
-        task.logs.push(LogLine {
-            time: batcher_core::model::now_string(),
-            level: LogLevel::Info,
-            text: if notes.is_empty() {
-                format!("已创建任务，包含 {} 个子任务", jobs.len())
-            } else {
-                format!(
-                    "已创建任务：{}；{}",
-                    format!("包含 {} 个子任务", jobs.len()),
-                    notes.join("；")
-                )
-            },
-        });
-        let id = task.id.clone();
-        if let Err(error) = self.store.save_task(&task) {
-            return self.new_task_error(format!("保存任务失败: {error}"), None);
+        for note in notes {
+            log(&mut task, LogLevel::Warn, note);
         }
-        self.tasks.push(task);
-        self.selected = self.tasks.len() - 1;
-        self.page = Page::Queue;
-        self.mode = Mode::Normal;
-        self.status = format!("已创建任务 {id}");
+        self.preview(task, Mode::NewTask);
         true
     }
 
-    fn handle_extract_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Esc => {
-                self.mode = Mode::Normal;
-                self.status = "已取消提取任务".into();
-            }
-            KeyCode::BackTab => self.extract.field = self.extract.field.saturating_sub(1),
-            KeyCode::Tab => self.extract.field = (self.extract.field + 1) % 2,
-            KeyCode::Enter => {
-                if self.extract.field < 1 {
-                    self.extract.field += 1;
-                } else {
-                    self.create_extract_task();
-                    self.mode = Mode::Normal;
-                }
-            }
-            KeyCode::Backspace => {
-                if self.extract.field == 0 {
-                    self.extract.source.pop();
-                } else {
-                    self.extract.output.pop();
-                }
-            }
-            KeyCode::Char(ch) => {
-                if self.extract.field == 0 {
-                    self.extract.source.push(ch);
-                } else {
-                    self.extract.output.push(ch);
-                }
-            }
-            _ => {}
-        }
+    pub fn preview(&mut self, task: Task, previous: Mode) {
+        self.pending_task = Some(task);
+        self.preview_scroll = 0;
+        self.preview_row = Some(0);
+        self.preview_expanded = true;
+        self.preview_return = previous;
+        self.mode = Mode::Preview;
+        self.status = "请核对本批次的输入与命令".into();
     }
 
-    fn open_extract_form(&mut self) {
-        let path = self
-            .workspace_files
-            .get(self.workspace_selected)
-            .cloned()
-            .unwrap_or_else(|| PathBuf::from(self.draft.source.trim()));
-        self.extract = ExtractForm::for_file(&path);
-        self.mode = Mode::Extract;
-    }
-
-    fn handle_confirm_key(&mut self, key: KeyEvent) {
-        match key.code {
-            KeyCode::Char('y') | KeyCode::Enter => {
-                self.delete_selected();
-                self.mode = Mode::Normal;
-            }
-            KeyCode::Char('n') | KeyCode::Esc => self.mode = Mode::Normal,
-            _ => {}
+    fn confirm_preview(&mut self, start: bool) -> bool {
+        let Some(task) = &self.pending_task else {
+            return false;
+        };
+        if self.edit_id.is_some() && self.is_active(&task.id) {
+            self.status = "此任务已开始执行，不能更新计划".into();
+            return false;
         }
+        if let Err(error) = self.store.save_task(task) {
+            self.status = format!("保存任务失败：{error}");
+            return false;
+        }
+        let Some(task) = self.pending_task.take() else {
+            return false;
+        };
+        let name = task.queue.clone();
+        if let Some(index) = self.tasks.iter().position(|old| old.id == task.id) {
+            self.scheduled.retain(|id| *id != task.id);
+            self.tasks[index] = task;
+            self.selected = index;
+            self.status = format!("已更新任务「{name}」");
+        } else {
+            self.tasks.push(task);
+            self.selected = self.tasks.len() - 1;
+            self.status = format!("已加入队列「{name}」");
+        }
+        self.edit_id = None;
+        self.row = TaskRow::Batch;
+        self.detail_scroll = 0;
+        self.detail_focus = false;
+        self.page = Page::Queue;
+        self.mode = Mode::Normal;
+        if start {
+            self.start_selected();
+        }
+        true
     }
 
     fn move_preset_selection(&mut self, delta: i32) {
@@ -821,94 +875,144 @@ impl App {
         self.preset_selected = next as usize;
     }
 
-    pub fn create_preset(&mut self) {
-        let id = self
-            .presets
-            .iter()
-            .map(|p| p.id.clone())
-            .max()
-            .unwrap_or_else(|| "p0".into());
-        let id = format!("{}-custom", id);
-        let mut preset = Preset::new(id, "自定义预设");
-        preset.description = "自定义转码配置".into();
-        self.presets.push(preset);
-        self.preset_selected = self.presets.len() - 1;
-        let _ = self.store.save_presets(&self.presets);
-        self.status = "已新建自定义预设".into();
+    fn create_preset(&mut self) {
+        self.preset_new = Some(Preset::new(new_id("preset"), ""));
+        self.preset_draft = PresetDraft {
+            name: String::new(),
+            description: String::new(),
+            args: String::new(),
+            field: 0,
+        };
+        self.mode = Mode::PresetEdit;
     }
 
-    pub fn duplicate_preset(&mut self) {
+    fn duplicate_preset(&mut self) {
         let Some(source) = self.presets.get(self.preset_selected).cloned() else {
             return;
         };
         let mut copy = source;
-        copy.id = format!("{}-copy-{}", copy.id, self.presets.len());
+        copy.id = new_id("preset");
         copy.name = format!("{} 副本", copy.name);
         copy.builtin = false;
-        self.presets.push(copy);
-        self.preset_selected = self.presets.len() - 1;
-        let _ = self.store.save_presets(&self.presets);
-        self.status = "已复制预设".into();
+        self.preset_draft = PresetDraft::from_preset(&copy);
+        self.preset_new = Some(copy);
+        self.mode = Mode::PresetEdit;
     }
 
     fn open_preset_edit(&mut self) {
         let Some(preset) = self.presets.get(self.preset_selected) else {
             return;
         };
+        self.preset_new = None;
         self.preset_draft = PresetDraft::from_preset(preset);
         self.mode = Mode::PresetEdit;
     }
 
     fn save_preset_edit(&mut self) {
-        if let Some(preset) = self.presets.get_mut(self.preset_selected) {
-            preset.name = self.preset_draft.name.trim().to_string();
-            preset.description = self.preset_draft.description.trim().to_string();
-            let _ = self.store.save_presets(&self.presets);
-            self.status = "预设已保存".into();
+        let args = self.preset_draft.args.trim();
+        if args.is_empty() {
+            self.status = "FFmpeg 参数不能为空".into();
+            self.preset_draft.field = 2;
+            return;
         }
-        self.mode = Mode::Normal;
+        let parsed = match parse_advance(args) {
+            Ok(args) => args,
+            Err(error) => {
+                self.status = error;
+                self.preset_draft.field = 2;
+                return;
+            }
+        };
+        let mut next = self.presets.clone();
+        let mut preset = match &self.preset_new {
+            Some(preset) => preset.clone(),
+            None => match next.get(self.preset_selected) {
+                Some(preset) => preset.clone(),
+                None => return,
+            },
+        };
+        if next.iter().any(|other| {
+            other.id != preset.id
+                && parse_advance(&batcher_core::preset_args(other)).is_ok_and(|args| args == parsed)
+        }) {
+            self.status = "已存在相同的 FFmpeg 参数".into();
+            self.preset_draft.field = 2;
+            return;
+        }
+        if args != batcher_core::preset_args(&preset) {
+            preset.command_args = Some(args.into());
+        }
+        preset.name = self.preset_draft.name.trim().to_owned();
+        if preset.name.is_empty() {
+            preset.name = args.into();
+        }
+        preset.description = self.preset_draft.description.trim().to_owned();
+        let selected = if self.preset_new.is_some() {
+            next.push(preset);
+            next.len() - 1
+        } else {
+            next[self.preset_selected] = preset;
+            self.preset_selected
+        };
+        if self.save_presets(next, selected, "预设已保存") {
+            self.preset_new = None;
+            self.mode = Mode::Normal;
+        }
     }
 
-    fn delete_selected_preset(&mut self) {
-        if self.presets.is_empty() {
+    fn reorder_preset(&mut self, delta: isize) {
+        let index = self.preset_selected;
+        let target = index
+            .saturating_add_signed(delta)
+            .min(self.presets.len().saturating_sub(1));
+        if target == index {
             return;
         }
-        let index = self.preset_selected.min(self.presets.len() - 1);
-        if self.presets[index].builtin {
-            self.status = "内置预设不可删除".into();
-            return;
+        let mut next = self.presets.clone();
+        next.swap(index, target);
+        self.save_presets(next, target, "顺序已保存");
+    }
+
+    fn delete_selected_preset(&mut self) -> bool {
+        let mut next = self.presets.clone();
+        next.remove(self.preset_selected);
+        let selected = self.preset_selected.min(next.len().saturating_sub(1));
+        self.save_presets(next, selected, "预设已删除")
+    }
+
+    fn save_presets(&mut self, next: Vec<Preset>, selected: usize, message: &str) -> bool {
+        match self.store.save_presets(&next) {
+            Ok(()) => {
+                self.presets = next;
+                self.preset_selected = selected;
+                self.status = message.into();
+                true
+            }
+            Err(error) => {
+                self.status = format!("保存预设失败：{error}");
+                false
+            }
         }
-        self.presets.remove(index);
-        if self.preset_selected >= self.presets.len() {
-            self.preset_selected = self.presets.len().saturating_sub(1);
-        }
-        let _ = self.store.save_presets(&self.presets);
-        self.status = "预设已删除".into();
     }
 
     fn handle_preset_edit_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let draft = &mut self.preset_draft;
         match key.code {
             KeyCode::Esc => {
                 self.mode = Mode::Normal;
-                self.status = "已取消编辑预设".into();
+                self.preset_new = None;
             }
-            KeyCode::BackTab => self.preset_draft.field = self.preset_draft.field.saturating_sub(1),
-            KeyCode::Tab => self.preset_draft.field = (self.preset_draft.field + 1) % 2,
-            KeyCode::Enter => self.save_preset_edit(),
+            KeyCode::BackTab | KeyCode::Up => draft.field = draft.field.saturating_sub(1),
+            KeyCode::Tab | KeyCode::Down => draft.field = (draft.field + 1) % 3,
+            KeyCode::Char('s') if ctrl => self.save_preset_edit(),
+            KeyCode::Char('u') if ctrl => draft.value_mut().clear(),
+            KeyCode::Enter if draft.field == 2 => self.save_preset_edit(),
+            KeyCode::Enter => draft.field += 1,
             KeyCode::Backspace => {
-                if self.preset_draft.field == 0 {
-                    self.preset_draft.name.pop();
-                } else {
-                    self.preset_draft.description.pop();
-                }
+                draft.value_mut().pop();
             }
-            KeyCode::Char(ch) => {
-                if self.preset_draft.field == 0 {
-                    self.preset_draft.name.push(ch);
-                } else {
-                    self.preset_draft.description.push(ch);
-                }
-            }
+            KeyCode::Char(ch) if !ctrl => draft.value_mut().push(ch),
             _ => {}
         }
     }
@@ -916,360 +1020,74 @@ impl App {
     fn handle_confirm_preset_key(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Char('y') | KeyCode::Enter => {
-                self.delete_selected_preset();
-                self.mode = Mode::Normal;
+                if self.delete_selected_preset() {
+                    self.mode = Mode::Normal;
+                }
             }
             KeyCode::Char('n') | KeyCode::Esc => self.mode = Mode::Normal,
             _ => {}
         }
     }
-
-    fn move_selection(&mut self, delta: i32) {
-        if self.tasks.is_empty() {
-            self.selected = 0;
-            return;
-        }
-        let len = self.tasks.len() as i32;
-        let mut next = self.selected as i32 + delta;
-        if next < 0 {
-            next = len - 1;
-        } else if next >= len {
-            next = 0;
-        }
-        self.selected = next as usize;
-    }
-
-    /// 兼容旧调用：按当前表单内容创建任务（失败时弹窗保持打开）。
-    #[allow(dead_code)]
-    pub fn create_task_from_draft(&mut self) {
-        self.save_new_task();
-    }
-
-    pub fn create_extract_task(&mut self) {
-        let source = PathBuf::from(self.extract.source.trim());
-        let output = PathBuf::from(self.extract.output.trim());
-        let name = source
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "extracted".into());
-        let output = if output.as_os_str().is_empty() {
-            PathBuf::from("result").join(format!("{name}.mkv"))
-        } else {
-            output
-        };
-        let mut option = ExtractOption::new(source.clone(), output.clone());
-        option.video = true;
-        option.audio = true;
-        option.subtitle = true;
-        let command = build_extract_command(&option);
-        let id = format!(
-            "task-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis()
-        );
-        let mut task = Task::new(id, format!("提取 · {name}"), "提取任务");
-        task.summary = "提取视频/音频/字幕 · 不重新编码".into();
-        task.source = source.to_string_lossy().into_owned();
-        task.output = output.to_string_lossy().into_owned();
-        task.command = command.clone();
-        task.commands = vec![command];
-        task.outputs = vec![output.to_string_lossy().into_owned()];
-        task.subtasks = vec![Subtask {
-            name: name.clone(),
-            status: Status::Queued,
-            progress: 0.0,
-            duration: "—".into(),
-        }];
-        task.logs.push(LogLine {
-            time: batcher_core::model::now_string(),
-            level: LogLevel::Info,
-            text: "已创建提取任务，等待执行".into(),
-        });
-        let id = task.id.clone();
-        if let Err(error) = self.store.save_task(&task) {
-            self.status = format!("保存提取任务失败: {error}");
-            return;
-        }
-        self.tasks.push(task);
-        self.selected = self.tasks.len() - 1;
-        self.page = Page::Queue;
-        self.status = format!("已创建提取任务 {id}");
-    }
-
-    pub fn start_selected(&mut self) {
-        let Some(index) = self.tasks.get(self.selected).map(|_| self.selected) else {
-            return;
-        };
-        let task = &mut self.tasks[index];
-        if task.command.is_empty() {
-            self.status = "该任务没有可执行命令".into();
-            return;
-        }
-        task.start();
-        task.logs.push(LogLine {
-            time: batcher_core::model::now_string(),
-            level: LogLevel::Info,
-            text: "已启动 ffmpeg 进程".into(),
-        });
-        let id = task.id.clone();
-        let mut jobs: Vec<QueueJob> = Vec::new();
-        if task.commands.is_empty() {
-            let output = PathBuf::from(&task.output);
-            let duration = media::probe(&task.source)
-                .ok()
-                .and_then(|info| info.duration);
-            jobs.push(
-                QueueJob::with_output(task.command.clone(), output, false).with_duration(duration),
-            );
-        } else {
-            for (index, argv) in task.commands.iter().enumerate() {
-                let output = task
-                    .outputs
-                    .get(index)
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| PathBuf::from(&task.output));
-                // 探测每个输入的时长，ffmpeg 的 out_time 才能换算成百分比。
-                let duration = argv
-                    .windows(2)
-                    .find(|pair| pair[0] == "-i")
-                    .map(|pair| PathBuf::from(&pair[1]))
-                    .and_then(|path| media::probe(path).ok())
-                    .and_then(|info| info.duration);
-                let overwrite = argv.iter().any(|arg| arg == "-y");
-                jobs.push(
-                    QueueJob::with_output(argv.clone(), output, overwrite).with_duration(duration),
-                );
-            }
-        }
-        let _ = self.store.save_task(task);
-        let handle = queue::spawn_jobs(id.clone(), jobs, self.event_tx.clone());
-        self.started_at.insert(id.clone(), Instant::now());
-        self.runs.insert(id, handle);
-        self.status = format!("任务已启动（{} 条命令）", task.commands.len().max(1));
-    }
-
-    pub fn pause_selected(&mut self) {
-        let Some(index) = self.tasks.get(self.selected).map(|_| self.selected) else {
-            return;
-        };
-        let task = &mut self.tasks[index];
-        task.pause();
-        let id = task.id.clone();
-        let _ = self.store.save_task(task);
-        if let Some(run) = self.runs.remove(&id) {
-            run.stop();
-            run.join();
-        }
-        if let Some(elapsed) = self.take_elapsed(&id)
-            && let Some(task) = self.tasks.get_mut(index)
-        {
-            task.elapsed = elapsed;
-        }
-        self.status = "任务已暂停".into();
-    }
-
-    pub fn delete_selected(&mut self) {
-        if self.tasks.is_empty() {
-            return;
-        }
-        let index = self.selected.min(self.tasks.len() - 1);
-        let task = self.tasks.remove(index);
-        self.started_at.remove(&task.id);
-        if let Some(run) = self.runs.remove(&task.id) {
-            run.stop();
-            run.join();
-        }
-        let _ = self.store.delete_task(&task.id);
-        if self.selected >= self.tasks.len() {
-            self.selected = self.tasks.len().saturating_sub(1);
-        }
-        self.status = format!("已删除任务 {}", task.id);
-    }
-
-    pub fn drain_events(&mut self) {
-        while let Ok(event) = self.events.try_recv() {
-            match event {
-                QueueEvent::Started { task_id } => {
-                    self.started_at
-                        .entry(task_id.clone())
-                        .or_insert_with(Instant::now);
-                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                        task.status = Status::Running;
-                    }
-                }
-                QueueEvent::CommandStarted {
-                    task_id,
-                    index,
-                    total,
-                } => {
-                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                        if let Some(sub) = task.subtasks.get_mut(index) {
-                            sub.status = Status::Running;
-                            sub.progress = sub.progress.max(0.02);
-                        }
-                        if let Some(argv) = task.commands.get(index) {
-                            task.command = argv.clone();
-                        }
-                        task.logs.push(LogLine {
-                            time: batcher_core::model::now_string(),
-                            level: LogLevel::Info,
-                            text: format!("开始执行子任务 {}/{}", index + 1, total),
-                        });
-                    }
-                    self.status = format!("正在执行第 {}/{} 条命令", index + 1, total);
-                }
-                QueueEvent::Progress {
-                    task_id,
-                    index,
-                    fraction,
-                    out_time,
-                    speed,
-                } => {
-                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                        if let Some(sub) = task.subtasks.get_mut(index) {
-                            sub.status = Status::Running;
-                            if let Some(fraction) = fraction {
-                                sub.progress = sub.progress.max(fraction);
-                            }
-                            sub.duration = format_elapsed(std::time::Duration::from_secs_f64(
-                                out_time.max(0.0),
-                            ));
-                        }
-                        if let Some(speed) = speed {
-                            task.speed = format!("{speed:.2}x");
-                        }
-                    }
-                }
-                QueueEvent::CommandFinished { task_id, index, .. } => {
-                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                        if let Some(sub) = task.subtasks.get_mut(index) {
-                            sub.status = Status::Done;
-                            sub.progress = 1.0;
-                        }
-                        let _ = self.store.save_task(task);
-                    }
-                }
-                QueueEvent::Log { task_id, line } => {
-                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                        if task.logs.len() > 500 {
-                            let overflow = task.logs.len() - 500;
-                            task.logs.drain(..overflow);
-                        }
-                        task.logs.push(LogLine {
-                            time: batcher_core::model::now_string(),
-                            level: LogLevel::Info,
-                            text: line,
-                        });
-                    }
-                }
-                QueueEvent::Finished { task_id } => {
-                    let elapsed = self.take_elapsed(&task_id);
-                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                        task.finish();
-                        task.speed = "—".into();
-                        if let Some(elapsed) = elapsed {
-                            task.elapsed = elapsed;
-                        }
-                        let _ = self.store.save_task(task);
-                    }
-                    self.runs.remove(&task_id);
-                    self.status = format!("任务 {task_id} 已完成");
-                }
-                QueueEvent::Failed { task_id, message } => {
-                    let elapsed = self.take_elapsed(&task_id);
-                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                        task.fail(message);
-                        task.speed = "—".into();
-                        if let Some(elapsed) = elapsed {
-                            task.elapsed = elapsed;
-                        }
-                        let _ = self.store.save_task(task);
-                    }
-                    self.runs.remove(&task_id);
-                    self.status = format!("任务 {task_id} 失败");
-                }
-                QueueEvent::Cancelled { task_id } => {
-                    let elapsed = self.take_elapsed(&task_id);
-                    if let Some(task) = self.tasks.iter_mut().find(|t| t.id == task_id) {
-                        if let Some(elapsed) = elapsed {
-                            task.elapsed = elapsed;
-                        }
-                        if matches!(task.status, Status::Running | Status::Queued) {
-                            task.status = Status::Paused;
-                        }
-                        for sub in &mut task.subtasks {
-                            if sub.status == Status::Running {
-                                sub.status = Status::Paused;
-                            }
-                        }
-                        task.speed = "—".into();
-                        let _ = self.store.save_task(task);
-                    }
-                    self.runs.remove(&task_id);
-                    self.status = format!("任务 {task_id} 已取消");
-                }
-            }
-        }
-    }
-
-    pub fn close(&mut self) {
-        self.started_at.clear();
-        for (_, run) in self.runs.drain() {
-            run.stop();
-            run.join();
-        }
-        let _ = self.store.close();
-    }
-
-    pub fn workspace_root_display(&self) -> String {
-        self.workspace_dir.to_string_lossy().into_owned()
-    }
-
-    pub fn status_line(&self) -> String {
+    pub fn status_line(&self) -> &'static str {
         match self.mode {
-            Mode::Normal => {
-                if self.page == Page::Workspace {
-                    "j/k 选择文件  Enter 探测  e 提取任务  n 新建任务  r 刷新  ? 帮助  q 退出"
-                        .into()
-                } else if self.page == Page::Presets {
-                    "a 新建预设  c 复制  e 编辑  d 删除自定义  j/k 选择  1/2/3 切页面  q 退出"
-                        .into()
-                } else {
-                    "1/2/3 切换页面  n 新建任务  x 开始  p 暂停  d 删除  Tab 切换详情  r 刷新  ? 帮助  q 退出"
-                        .into()
-                }
+            Mode::Normal if self.page == Page::Presets => {
+                "1 队列  a 新建  e 编辑  c 复制  d 删除  J/K 排序  ? 帮助"
             }
-            Mode::NewTask => {
-                "↑/↓ 切换 · enter 下一项 · ctrl+s 确认创建 · ctrl+n / ctrl+d 增删字幕".into()
-            }
-            Mode::Extract => "Tab 切换字段  Enter 创建提取任务  Esc 取消".into(),
-            Mode::PresetEdit => "Tab 切换字段  Enter 保存  Esc 取消".into(),
-            Mode::ConfirmDelete => "Enter/y 确认删除  n/Esc 取消".into(),
-            Mode::ConfirmDeletePreset => "Enter/y 确认删除预设  n/Esc 取消".into(),
-            Mode::Help => "Esc/Enter 返回".into(),
+            Mode::Normal => "n 新建  E 提取  x 开始  r 重试  d 删除  t 主题  ? 帮助  q 退出",
+            Mode::NewTask => "↑/↓ 切换  Enter 下一项  Ctrl+S 预览  Ctrl+N/D 增删字幕组",
+            Mode::Extract => "Ctrl+R 探测  空格 勾选流  Ctrl+A 全选/清空  Ctrl+S 预览",
+            Mode::PresetEdit => "Tab 切换字段  Ctrl+S 保存  Esc 取消",
+            Mode::Preview => "↑/↓ 选择  Enter 展开/收起  Ctrl+S 或 y 入队  Esc 返回",
+            Mode::Rename => "Enter 保存  Esc 取消",
+            Mode::Theme => "↑/↓ 预览  Enter 保存  Esc 还原",
+            Mode::Help | Mode::Probe => "↑/↓ 滚动  Esc 返回",
+            _ => "Enter/y 确认  Esc 取消",
         }
     }
 }
 
-/// 按表单字幕组到视频同目录匹配字幕文件：
-/// 优先 `<视频名>.<后缀>`，否则接受唯一的 `<视频名>.<标记>.<后缀>`；没匹配到就跳过。
-fn resolve_subtitles_for_video(video: &Path, groups: &[SubtitleDraft]) -> Vec<SubtitleGroup> {
+#[derive(Default)]
+struct SubtitleLookup {
+    names: Vec<String>,
+    stems: HashSet<String>,
+}
+
+fn subtitle_lookups(inputs: &[PathBuf]) -> HashMap<PathBuf, SubtitleLookup> {
+    let mut dirs = HashMap::new();
+    for input in inputs {
+        let dir = input.parent().unwrap_or_else(|| Path::new("."));
+        let lookup = dirs
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| SubtitleLookup {
+                names: std::fs::read_dir(dir)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.path().is_file())
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .collect(),
+                stems: HashSet::new(),
+            });
+        if let Some(stem) = input.file_stem() {
+            lookup.stems.insert(stem.to_string_lossy().to_lowercase());
+        }
+    }
+    dirs
+}
+
+/// 优先使用精确文件名。带标记的候选不能占用更长文件名的视频的字幕。
+fn resolve_subtitles_for_video(
+    video: &Path,
+    groups: &[SubtitleDraft],
+    lookup: &SubtitleLookup,
+) -> (Vec<SubtitleGroup>, Vec<String>) {
     let dir = video.parent().unwrap_or_else(|| Path::new("."));
-    let stem = match video.file_stem() {
-        Some(stem) => stem.to_string_lossy().into_owned(),
-        None => return Vec::new(),
+    let Some(stem) = video.file_stem().map(|stem| stem.to_string_lossy()) else {
+        return (Vec::new(), Vec::new());
     };
-    let entries: Vec<String> = std::fs::read_dir(dir)
-        .map(|read| {
-            read.filter_map(|entry| entry.ok())
-                .filter(|entry| entry.path().is_file())
-                .filter_map(|entry| entry.file_name().into_string().ok())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut result = Vec::new();
+    let prefix = format!("{}.", stem.to_lowercase());
+    let mut resolved = Vec::new();
+    let mut notes = Vec::new();
     for group in groups {
         if group.suffix.trim().is_empty()
             && group.lang.trim().is_empty()
@@ -1279,52 +1097,56 @@ fn resolve_subtitles_for_video(video: &Path, groups: &[SubtitleDraft]) -> Vec<Su
             continue;
         }
         let suffix = group.resolved_suffix();
-        if suffix.is_empty() {
-            continue;
-        }
         let exact = format!("{stem}.{suffix}");
-        let mut chosen: Option<String> = entries
-            .iter()
-            .find(|name| name.eq_ignore_ascii_case(&exact))
-            .cloned();
-        if chosen.is_none() {
-            let prefix = format!("{}.", stem.to_lowercase());
-            let tail = format!(".{}", suffix.to_lowercase());
-            let mut matches = Vec::new();
-            for name in &entries {
-                let lower = name.to_lowercase();
-                if let Some(rest) = lower.strip_prefix(&prefix)
-                    && let Some(marker) = rest.strip_suffix(&tail)
-                    && !marker.is_empty()
-                    && !marker.contains('.')
-                {
-                    matches.push(name.clone());
+        let tail = format!(".{suffix}");
+        let chosen = if let Some(file) = lookup.names.iter().find(|name| **name == exact) {
+            Some(file)
+        } else {
+            let mut candidates = lookup.names.iter().filter(|name| {
+                if name.eq_ignore_ascii_case(&exact) {
+                    return true;
                 }
+                let lower = name.to_lowercase();
+                let Some(marker) = lower
+                    .strip_prefix(&prefix)
+                    .and_then(|name| name.strip_suffix(&tail))
+                else {
+                    return false;
+                };
+                if marker.is_empty() {
+                    return false;
+                }
+                !marker
+                    .match_indices('.')
+                    .map(|(index, _)| index)
+                    .chain([marker.len()])
+                    .any(|index| {
+                        lookup
+                            .stems
+                            .contains(&format!("{prefix}{}", &marker[..index]))
+                    })
+            });
+            let first = candidates.next();
+            if candidates.next().is_some() {
+                notes.push(format!("{stem} 的字幕 {suffix} 匹配到多个文件，已跳过"));
+                continue;
             }
-            if matches.len() == 1 {
-                chosen = matches.pop();
-            }
-        }
-        if let Some(name) = chosen {
-            result.push(SubtitleGroup {
-                subtitle: dir.join(name),
+            first
+        };
+        if let Some(file) = chosen {
+            resolved.push(SubtitleGroup {
+                subtitle: dir.join(file),
                 font: PathBuf::new(),
                 language: group.resolved_lang(),
                 default_track: group.default_track,
                 title: group.resolved_title(),
             });
+        } else {
+            notes.push(format!("未找到 {exact}，已跳过该字幕"));
         }
     }
-    result
+    (resolved, notes)
 }
-
-pub fn relative_name(path: &Path) -> String {
-    path.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| path.to_string_lossy().into_owned())
-}
-
-/// 把时长格式化成 `MM:SS` / `HH:MM:SS`。
 pub fn format_elapsed(duration: std::time::Duration) -> String {
     let total = duration.as_secs();
     let (h, m, s) = (total / 3600, (total % 3600) / 60, total % 60);
@@ -1335,6 +1157,370 @@ pub fn format_elapsed(duration: std::time::Duration) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TaskRow {
+    Batch,
+    Item(usize),
+    Attempt(usize, usize),
+}
+
+impl TaskRow {
+    pub fn item(self) -> Option<usize> {
+        match self {
+            Self::Batch => None,
+            Self::Item(index) | Self::Attempt(index, _) => Some(index),
+        }
+    }
+}
+
+pub const THEMES: &[&str] = &["深海", "极光", "星云", "浅色", "余烬", "石墨"];
+
+pub fn new_id(prefix: &str) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{prefix}-{nanos:020}-{}", std::process::id())
+}
+
+pub fn log(task: &mut Task, level: LogLevel, text: impl Into<String>) {
+    if task.logs.len() >= 500 {
+        task.logs.remove(0);
+    }
+    task.logs.push(LogLine {
+        time: batcher_core::model::now_string(),
+        level,
+        text: text.into(),
+    });
+}
+
+fn normalize_task(task: &mut Task) {
+    if task.commands.is_empty() && !task.command.is_empty() {
+        task.commands.push(task.command.clone());
+    }
+    for index in task.outputs.len()..task.commands.len() {
+        let output = task.commands[index]
+            .last()
+            .cloned()
+            .unwrap_or_else(|| task.output.clone());
+        task.outputs.push(output);
+    }
+    for index in task.subtasks.len()..task.commands.len() {
+        let name = Path::new(&task.outputs[index])
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        task.subtasks.push(Subtask {
+            name,
+            status: task.status,
+            progress: 0.0,
+            duration: String::new(),
+        });
+    }
+    if task.status == Status::Running {
+        task.pause();
+    }
+    for sub in &mut task.subtasks {
+        if sub.status == Status::Running {
+            sub.status = Status::Paused;
+        }
+    }
+    for attempt in task.attempts.iter_mut().flatten() {
+        if attempt.status == Status::Running {
+            attempt.status = Status::Cancelled;
+        }
+    }
+}
+
+impl App {
+    pub fn task_rows(&self) -> Vec<(usize, TaskRow)> {
+        let mut rows = Vec::new();
+        for (index, task) in self.tasks.iter().enumerate() {
+            rows.push((index, TaskRow::Batch));
+            if self.expanded.contains(&task.id) {
+                for item in 0..task.subtasks.len() {
+                    rows.push((index, TaskRow::Item(item)));
+                    if let Some(attempts) = task.attempts.get(item) {
+                        rows.extend(
+                            (0..attempts.len())
+                                .map(|attempt| (index, TaskRow::Attempt(item, attempt))),
+                        );
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    pub fn select_row(&mut self, index: usize, row: TaskRow) {
+        self.selected = index;
+        self.row = row;
+        self.detail_scroll = 0;
+    }
+
+    pub fn scroll_detail(&mut self, delta: i16) {
+        let delta = if self.detail_tab == 1 { -delta } else { delta };
+        self.detail_scroll = self.detail_scroll.saturating_add_signed(delta);
+    }
+
+    fn move_row(&mut self, delta: isize) {
+        let rows = self.task_rows();
+        let here = rows
+            .iter()
+            .position(|row| *row == (self.selected, self.row))
+            .unwrap_or(0);
+        let next = here
+            .saturating_add_signed(delta)
+            .min(rows.len().saturating_sub(1));
+        if let Some(&(index, row)) = rows.get(next) {
+            self.select_row(index, row);
+        }
+    }
+
+    fn handle_queue_key(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::Esc if self.detail_focus => self.detail_focus = false,
+            KeyCode::Char('c') | KeyCode::Esc => self.cancel_selected(code == KeyCode::Esc),
+            KeyCode::Char('x') => self.start_selected(),
+            KeyCode::Char('r') => self.retry_selected(),
+            KeyCode::Char('s') => self.skip_failed(),
+            KeyCode::Char('o') => self.confirm_overwrite(),
+            KeyCode::Char('f') => self.follow_running(),
+            KeyCode::Char('R')
+                if self.active.is_none()
+                    && self.scheduled.is_empty()
+                    && self.dirty_tasks.is_empty() =>
+            {
+                self.reload()
+            }
+            KeyCode::Char('i') => self.open_probe(),
+            KeyCode::Char('N') if self.row == TaskRow::Batch && !self.tasks.is_empty() => {
+                self.text_input = self.tasks[self.selected].queue.clone();
+                self.mode = Mode::Rename;
+            }
+            KeyCode::Char('e') if self.row == TaskRow::Batch => self.open_edit_task(),
+            KeyCode::Char('d') if !self.tasks.is_empty() => self.mode = Mode::ConfirmDelete,
+            KeyCode::Char('y') => self.copy_commands(),
+            KeyCode::Tab => {
+                self.detail_tab = (self.detail_tab + 1) % 2;
+                self.detail_focus = true;
+                self.detail_scroll = 0;
+            }
+            KeyCode::Enter => {
+                if self.row == TaskRow::Batch
+                    && let Some(task) = self.tasks.get(self.selected)
+                {
+                    let id = task.id.clone();
+                    if !self.expanded.remove(&id) {
+                        self.expanded.insert(id);
+                    }
+                } else if self.row != TaskRow::Batch {
+                    self.detail_focus = !self.detail_focus;
+                }
+            }
+            KeyCode::Down | KeyCode::Char('j') if self.detail_focus => self.scroll_detail(1),
+            KeyCode::Up | KeyCode::Char('k') if self.detail_focus => self.scroll_detail(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_row(1),
+            KeyCode::Up | KeyCode::Char('k') => self.move_row(-1),
+            KeyCode::PageDown => {
+                self.detail_focus = true;
+                self.scroll_detail(10);
+            }
+            KeyCode::PageUp => {
+                self.detail_focus = true;
+                self.scroll_detail(-10);
+            }
+            KeyCode::Home if self.detail_focus => {
+                self.detail_scroll = if self.detail_tab == 0 { 0 } else { u16::MAX }
+            }
+            KeyCode::End if self.detail_focus => {
+                self.detail_scroll = if self.detail_tab == 0 { u16::MAX } else { 0 }
+            }
+            _ => {}
+        }
+    }
+
+    fn open_edit_task(&mut self) {
+        let Some(task) = self.selected_task() else {
+            return;
+        };
+        if self.is_active(&task.id) {
+            self.status = "执行中或等待处理失败的任务不能编辑".into();
+            return;
+        }
+        let Some(recipe) = task.task_form.as_ref() else {
+            self.status = "此任务未保存创建表单，请新建任务".into();
+            return;
+        };
+        let Ok(mut draft) = serde_json::from_value::<Draft>(recipe["draft"].clone()) else {
+            self.status = "无法读取此任务的创建表单".into();
+            return;
+        };
+        draft.queue = task.queue.clone();
+        draft.field = 0;
+        draft.picking = false;
+        draft.preset = recipe["preset"]
+            .as_str()
+            .and_then(|id| self.presets.iter().position(|preset| preset.id == id))
+            .map_or(0, |index| index + 1);
+        self.edit_id = Some(task.id.clone());
+        self.draft = draft;
+        self.reset_new_task_probe();
+        self.mode = Mode::NewTask;
+        self.task_probe.restore_picks = true;
+        self.sync_new_task_probe();
+    }
+
+    fn open_probe(&mut self) {
+        let Some(task) = self.selected_task() else {
+            return;
+        };
+        let input = self
+            .row
+            .item()
+            .and_then(|index| task.commands.get(index))
+            .into_iter()
+            .chain(task.commands.first())
+            .find_map(|argv| batcher_core::command::input_paths(argv).next())
+            .unwrap_or_else(|| Path::new(&task.source));
+        self.probe = Some(batcher_core::media::probe(input).map_err(|error| error.to_string()));
+        self.preview_scroll = 0;
+        self.mode = Mode::Probe;
+    }
+
+    fn copy_commands(&mut self) {
+        let Some(task) = self.selected_task() else {
+            return;
+        };
+        let commands = match self.row.item() {
+            Some(index) => task.commands.get(index).into_iter().collect::<Vec<_>>(),
+            None => task.commands.iter().collect(),
+        };
+        if !commands.is_empty() {
+            self.clipboard = Some(
+                commands
+                    .iter()
+                    .map(|argv| batcher_core::command::format_command(argv))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+            self.status = "已发送命令到剪贴板".into();
+        }
+    }
+
+    fn handle_dialog_key(&mut self, key: KeyEvent) {
+        let code = key.code;
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let confirmed = matches!(code, KeyCode::Enter | KeyCode::Char('y'));
+        match (self.mode, code) {
+            (Mode::Preview, KeyCode::Esc | KeyCode::Char('n')) => {
+                self.pending_task = None;
+                self.mode = self.preview_return;
+            }
+            (Mode::Preview, KeyCode::Char('y')) | (Mode::Preview, KeyCode::Char('s'))
+                if ctrl || code == KeyCode::Char('y') =>
+            {
+                self.confirm_preview(false);
+            }
+            (Mode::Preview, KeyCode::Char('s')) if self.edit_id.is_none() => {
+                self.confirm_preview(true);
+            }
+            (Mode::Preview, KeyCode::Up | KeyCode::Char('k')) => self.move_preview(-1),
+            (Mode::Preview, KeyCode::Down | KeyCode::Char('j')) => self.move_preview(1),
+            (Mode::Preview, KeyCode::Enter) => self.preview_expanded = !self.preview_expanded,
+            (Mode::ConfirmDelete, _) if confirmed => {
+                self.delete_selected();
+                self.mode = Mode::Normal;
+            }
+            (Mode::ConfirmOverwrite, _) if confirmed => {
+                self.mode = Mode::Normal;
+                self.retry_failed(true);
+            }
+            (Mode::ConfirmQuit, _) if confirmed => self.should_quit = true,
+            (Mode::Rename, KeyCode::Enter) | (Mode::Rename, KeyCode::Char('s'))
+                if ctrl || code == KeyCode::Enter =>
+            {
+                self.rename_selected()
+            }
+            (Mode::Rename, KeyCode::Backspace) => {
+                self.text_input.pop();
+            }
+            (Mode::Rename, KeyCode::Char('u')) if ctrl => self.text_input.clear(),
+            (Mode::Rename, KeyCode::Char(ch)) if !ctrl => self.text_input.push(ch),
+            (Mode::Theme, KeyCode::Up | KeyCode::Char('k')) => {
+                self.theme = (self.theme + THEMES.len() - 1) % THEMES.len()
+            }
+            (Mode::Theme, KeyCode::Down | KeyCode::Char('j')) => {
+                self.theme = (self.theme + 1) % THEMES.len()
+            }
+            (Mode::Theme, KeyCode::Enter) => {
+                match self.store.set_meta("tuiTheme", &self.theme.to_string()) {
+                    Ok(()) => self.mode = Mode::Normal,
+                    Err(error) => self.status = format!("保存主题失败：{error}"),
+                }
+            }
+            (Mode::Theme, KeyCode::Esc) => {
+                self.theme = self.theme_before;
+                self.mode = Mode::Normal;
+            }
+            (Mode::Help | Mode::Probe, KeyCode::Up | KeyCode::Char('k')) => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(1)
+            }
+            (Mode::Help | Mode::Probe, KeyCode::Down | KeyCode::Char('j')) => {
+                self.preview_scroll = self.preview_scroll.saturating_add(1)
+            }
+            (Mode::Help | Mode::Probe | Mode::Preview, KeyCode::PageUp) => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(10)
+            }
+            (Mode::Help | Mode::Probe | Mode::Preview, KeyCode::PageDown) => {
+                self.preview_scroll = self.preview_scroll.saturating_add(10)
+            }
+            (Mode::Help | Mode::Probe, KeyCode::Enter | KeyCode::Char('?')) => {
+                self.mode = Mode::Normal
+            }
+            (_, KeyCode::Esc)
+            | (
+                Mode::ConfirmDelete | Mode::ConfirmOverwrite | Mode::ConfirmQuit,
+                KeyCode::Char('n'),
+            ) => self.mode = Mode::Normal,
+            _ => {}
+        }
+    }
+
+    fn move_preview(&mut self, delta: isize) {
+        if let Some(task) = &self.pending_task {
+            self.preview_row = Some(
+                self.preview_row
+                    .unwrap_or(0)
+                    .saturating_add_signed(delta)
+                    .min(task.commands.len().saturating_sub(1)),
+            );
+            self.preview_scroll = 0;
+        }
+    }
+
+    fn rename_selected(&mut self) {
+        let Some(task) = self.selected_task() else {
+            return;
+        };
+        let name = self.text_input.trim();
+        if name.is_empty() {
+            self.status = "任务名称不能为空".into();
+            return;
+        }
+        let mut copy = task.clone();
+        copy.queue = name.into();
+        copy.title = name.into();
+        match self.store.save_task(&copy) {
+            Ok(()) => {
+                self.tasks[self.selected] = copy;
+                self.mode = Mode::Normal;
+            }
+            Err(error) => self.status = format!("保存任务失败：{error}"),
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1370,7 +1556,7 @@ mod tests {
     fn open_convert_task(app: &mut App, dir: &std::path::Path, queue: &str) {
         app.handle_key(key(KeyCode::Char('n')));
         app.draft.source = dir.to_string_lossy().into_owned();
-        app.draft.output = "result".into();
+        app.draft.output = dir.join("result").to_string_lossy().into_owned();
         app.draft.queue = queue.into();
         app.draft.convert = true;
     }
@@ -1381,6 +1567,36 @@ mod tests {
             .iter()
             .position(|field| field.key == key)
             .unwrap()
+    }
+
+    fn field_pos_group(app: &App, key: FieldKey, group: usize) -> usize {
+        app.draft
+            .field_list()
+            .iter()
+            .position(|field| field.key == key && field.group == Some(group))
+            .unwrap()
+    }
+
+    fn fake_stream(
+        index: i64,
+        kind: batcher_core::media::StreamKind,
+        codec: &str,
+    ) -> batcher_core::media::StreamInfo {
+        batcher_core::media::StreamInfo {
+            index,
+            kind: Some(kind),
+            codec: codec.into(),
+            ..Default::default()
+        }
+    }
+
+    fn install_task_probe(app: &mut App, candidates: Vec<crate::task_form::ExtractCandidate>) {
+        app.draft.extract_candidates = candidates;
+        app.draft.extract_probe_done = true;
+        app.draft.extract_probe_pending = false;
+        app.draft.extract_probe_error = None;
+        app.draft.extract_probe_notes.clear();
+        app.task_probe.key = app.new_task_probe_key();
     }
 
     fn render_text(app: &App, width: u16, height: u16) -> String {
@@ -1460,6 +1676,13 @@ mod tests {
         open_convert_task(&mut app, &dir, "集成测试");
         assert_eq!(app.mode, Mode::NewTask);
         app.handle_key(ctrl(KeyCode::Char('s')));
+        assert_eq!(app.mode, Mode::Preview);
+        assert!(app.store.list_tasks().unwrap().is_empty());
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::NewTask);
+        assert_eq!(app.draft.queue, "集成测试");
+        app.handle_key(ctrl(KeyCode::Char('s')));
+        app.handle_key(key(KeyCode::Char('y')));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.tasks.len(), 1);
         assert_eq!(app.tasks[0].queue, "集成测试");
@@ -1473,7 +1696,8 @@ mod tests {
         let dir = media_dir("delete");
         let mut app = App::new(temp_store("delete"));
         open_convert_task(&mut app, &dir, "删除测试");
-        assert!(app.save_new_task());
+        assert!(app.plan_new_task());
+        assert!(app.confirm_preview(false));
         assert_eq!(app.tasks.len(), 1);
         app.handle_key(key(KeyCode::Char('d')));
         assert_eq!(app.mode, Mode::ConfirmDelete);
@@ -1487,8 +1711,7 @@ mod tests {
     fn shortcuts_switch_pages_and_show_help() {
         let mut app = App::new(temp_store("keys"));
         app.handle_key(key(KeyCode::Char('2')));
-        assert_eq!(app.page, Page::Workspace);
-        app.handle_key(key(KeyCode::Char('3')));
+
         assert_eq!(app.page, Page::Presets);
         app.handle_key(key(KeyCode::Char('?')));
         assert_eq!(app.mode, Mode::Help);
@@ -1518,7 +1741,8 @@ mod tests {
             title: "English".into(),
             default_track: false,
         });
-        assert!(app.save_new_task());
+        assert!(app.plan_new_task());
+        assert!(app.confirm_preview(false));
         assert_eq!(app.tasks.len(), 1);
         let command = app.tasks[0].command.join(" ");
         assert!(command.contains("a.ass"), "{command}");
@@ -1531,57 +1755,17 @@ mod tests {
     }
 
     #[test]
-    fn extract_flow_creates_copy_command() {
-        let dir = std::env::temp_dir().join(format!("batcher-tui-extract-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("clip.mp4");
-        std::fs::write(&file, b"").unwrap();
-        let mut app = App::new(temp_store("extract"));
-        app.workspace_files = vec![file.clone()];
-        app.workspace_selected = 0;
-        app.handle_key(key(KeyCode::Char('2')));
-        app.handle_key(key(KeyCode::Char('e')));
-        assert_eq!(app.mode, Mode::Extract);
-        app.extract.field = 1;
-        app.handle_key(key(KeyCode::Enter));
-        assert_eq!(app.mode, Mode::Normal);
-        assert_eq!(app.tasks.len(), 1);
-        let command = app.tasks[0].command.join(" ");
-        assert!(command.contains("-c copy"), "{command}");
-        assert!(command.contains("0:v?"), "{command}");
-    }
-
-    #[test]
-    fn workspace_probe_field_is_populated_or_reports_error() {
-        let dir = std::env::temp_dir().join(format!("batcher-tui-probe-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("clip.mp4");
-        std::fs::write(&file, b"").unwrap();
-        let mut app = App::new(temp_store("probe-store"));
-        app.workspace_dir = dir;
-        app.refresh_workspace();
-        assert_eq!(app.workspace_files.len(), 1);
-        assert!(
-            app.workspace_info.is_some() || app.workspace_probe_error.is_some(),
-            "probe should succeed or report why it failed"
-        );
-    }
-
-    #[test]
     fn preset_management_creates_edits_and_deletes_custom_presets() {
         let mut app = App::new(temp_store("preset-manage"));
         app.page = Page::Presets;
         let initial = app.presets.len();
         app.handle_key(key(KeyCode::Char('a')));
-        assert_eq!(app.presets.len(), initial + 1);
-        assert_eq!(app.preset_selected, initial);
-        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.presets.len(), initial);
         assert_eq!(app.mode, Mode::PresetEdit);
         app.preset_draft.name = "自定义测试预设".into();
         app.preset_draft.description = "测试说明".into();
-        app.handle_key(key(KeyCode::Enter));
+        app.preset_draft.args = "-c:v libx264 -c:a copy -crf 25".into();
+        app.handle_key(ctrl(KeyCode::Char('s')));
         assert_eq!(app.mode, Mode::Normal);
         assert_eq!(app.presets[app.preset_selected].name, "自定义测试预设");
         let stored = app.store.load_presets().unwrap();
@@ -1594,96 +1778,6 @@ mod tests {
     }
 
     #[test]
-    fn builtin_preset_cannot_be_deleted() {
-        let mut app = App::new(temp_store("preset-builtin"));
-        app.page = Page::Presets;
-        app.preset_selected = 0;
-        app.handle_key(key(KeyCode::Char('d')));
-        assert_eq!(app.mode, Mode::Normal);
-        assert!(app.status.contains("内置预设"));
-    }
-
-    #[test]
-    fn workspace_page_renders_file_info_panel() {
-        let dir =
-            std::env::temp_dir().join(format!("batcher-tui-render-ws-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("clip.mp4");
-        std::fs::write(&file, b"").unwrap();
-        let mut app = App::new(temp_store("render-ws-store"));
-        app.page = Page::Workspace;
-        app.workspace_files = vec![file];
-        app.workspace_selected = 0;
-        app.workspace_info = Some(batcher_core::media::MediaInfo {
-            duration: Some(42.0),
-            width: Some(1920),
-            height: Some(1080),
-            video_codec: Some("h264".into()),
-            audio_codec: Some("aac".into()),
-            subtitle_count: 1,
-            stream_count: 3,
-            bit_rate: Some(24_800_000),
-            format: "mov,mp4,m4a,3gp,3g2,mj2".into(),
-            size: Some(130_000_000),
-            streams: vec![
-                batcher_core::media::StreamInfo {
-                    index: 0,
-                    kind: Some(batcher_core::media::StreamKind::Video),
-                    codec: "h264".into(),
-                    profile: "High".into(),
-                    language: "und".into(),
-                    width: Some(1920),
-                    height: Some(1080),
-                    frame_rate: Some(23.976),
-                    pixel_format: "yuv420p".into(),
-                    bit_depth: Some(8),
-                    bit_rate: Some(23_000_000),
-                    ..Default::default()
-                },
-                batcher_core::media::StreamInfo {
-                    index: 1,
-                    kind: Some(batcher_core::media::StreamKind::Audio),
-                    codec: "aac".into(),
-                    profile: "LC".into(),
-                    language: "chi".into(),
-                    channels: Some(2),
-                    channel_layout: "stereo".into(),
-                    sample_rate: Some(48_000),
-                    sample_format: "fltp".into(),
-                    bit_rate: Some(192_000),
-                    default_track: true,
-                    ..Default::default()
-                },
-                batcher_core::media::StreamInfo {
-                    index: 2,
-                    kind: Some(batcher_core::media::StreamKind::Subtitle),
-                    codec: "mov_text".into(),
-                    language: "chi".into(),
-                    title: "简体中文".into(),
-                    ..Default::default()
-                },
-            ],
-        });
-        let backend = TestBackend::new(120, 40);
-        let mut terminal = Terminal::new(backend).unwrap();
-        terminal
-            .draw(|frame| crate::ui::render(frame, &app))
-            .unwrap();
-        let text: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-        assert!(compact.contains("文件信息"), "{text}");
-        assert!(compact.contains("1920×1080"), "{text}");
-        assert!(compact.contains("h264"), "{text}");
-    }
-
-    #[test]
     fn batch_task_creates_one_command_and_output_per_video() {
         let dir = std::env::temp_dir().join(format!("batcher-tui-batch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1692,7 +1786,8 @@ mod tests {
         std::fs::write(dir.join("b.mp4"), b"").unwrap();
         let mut app = App::new(temp_store("batch-store"));
         open_convert_task(&mut app, &dir, "多文件批次");
-        assert!(app.save_new_task());
+        assert!(app.plan_new_task());
+        assert!(app.confirm_preview(false));
         assert_eq!(app.tasks.len(), 1);
         let task = &app.tasks[0];
         assert_eq!(task.subtasks.len(), 2);
@@ -1712,50 +1807,6 @@ mod tests {
     }
 
     #[test]
-    fn queue_events_advance_subtasks_and_current_command() {
-        let dir = std::env::temp_dir().join(format!("batcher-tui-events-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("a.mp4"), b"").unwrap();
-        std::fs::write(dir.join("b.mp4"), b"").unwrap();
-        let mut app = App::new(temp_store("events-store"));
-        open_convert_task(&mut app, &dir, "事件测试");
-        assert!(app.save_new_task());
-        let task_id = app.tasks[0].id.clone();
-        let second_command = app.tasks[0].commands[1].clone();
-        app.event_tx
-            .send(QueueEvent::CommandStarted {
-                task_id: task_id.clone(),
-                index: 0,
-                total: 2,
-            })
-            .unwrap();
-        app.drain_events();
-        assert_eq!(app.tasks[0].subtasks[0].status, Status::Running);
-        app.event_tx
-            .send(QueueEvent::CommandFinished {
-                task_id: task_id.clone(),
-                index: 0,
-                total: 2,
-            })
-            .unwrap();
-        app.event_tx
-            .send(QueueEvent::CommandStarted {
-                task_id: task_id.clone(),
-                index: 1,
-                total: 2,
-            })
-            .unwrap();
-        app.drain_events();
-        assert_eq!(app.tasks[0].subtasks[0].status, Status::Done);
-        assert_eq!(app.tasks[0].subtasks[1].status, Status::Running);
-        assert_eq!(app.tasks[0].command, second_command);
-        app.event_tx.send(QueueEvent::Finished { task_id }).unwrap();
-        app.drain_events();
-        assert_eq!(app.tasks[0].status, Status::Done);
-    }
-
-    #[test]
     fn new_task_modal_contains_old_form_fields_and_header() {
         let mut app = App::new(temp_store("task-modal-fields"));
         app.handle_key(key(KeyCode::Char('n')));
@@ -1772,19 +1823,16 @@ mod tests {
             FieldKey::InputFormat,
             FieldKey::Recursive,
             FieldKey::OutputPath,
-            FieldKey::OutputFormat,
-            FieldKey::Preset,
-            FieldKey::Advance,
-            FieldKey::FontsPath,
-            FieldKey::ExtractAudioFormat,
-            FieldKey::ExtractSubFormat,
-            FieldKey::RemoveExtracted,
-            FieldKey::SubSuffix,
         ] {
             assert!(keys.contains(&expected), "表单缺少字段 {expected:?}");
         }
+        // 没有勾选转码时，预设和高级参数不出现，也不在字段清单里。
+        assert!(!keys.contains(&FieldKey::Preset));
+        assert!(!keys.contains(&FieldKey::Advance));
+        assert!(!keys.contains(&FieldKey::OutputFormat));
         let top = render_text(&app, 120, 40);
-        let compact: String = top.chars().filter(|c| !c.is_whitespace()).collect();
+        let whole: String = top.chars().filter(|c| !c.is_whitespace()).collect();
+        let compact = &whole[whole.find("新建任务").unwrap()..];
         assert!(compact.contains("先勾选要做的事"), "{top}");
         assert!(compact.contains("视频转码"), "{top}");
         assert!(compact.contains("添加字幕"), "{top}");
@@ -1793,19 +1841,28 @@ mod tests {
         assert!(compact.contains("提取字幕"), "{top}");
         assert!(compact.contains("源与输出"), "{top}");
         assert!(compact.contains("ctrl+s"), "{top}");
-        // 光标移到转码预设时滚动到转码区。
+        assert!(!compact.contains("转码预设"), "{top}");
+        assert!(!compact.contains("高级参数"), "{top}");
+
+        // 勾选转码后才显示转码区和输出后缀。
+        app.draft.convert = true;
+        app.draft.normalize_focus();
+        let keys: Vec<FieldKey> = app.draft.field_list().iter().map(|f| f.key).collect();
+        assert!(keys.contains(&FieldKey::OutputFormat));
+        assert!(keys.contains(&FieldKey::Preset));
+        assert!(keys.contains(&FieldKey::Advance));
         app.draft.field = field_pos(&app, FieldKey::Preset);
         let mid = render_text(&app, 120, 40);
         let compact: String = mid.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(compact.contains("转码预设"), "{mid}");
         assert!(compact.contains("高级参数"), "{mid}");
+
         // 勾选字体/字幕/提取后，各分区在表单里展开。
         app.draft.add_fonts = true;
         app.draft.add_subtitle = true;
         app.draft.extract_audio = true;
         app.draft.extract_subtitle = true;
-        app.draft.field = field_pos(&app, FieldKey::OpConvert);
-        app.draft.field = field_pos(&app, FieldKey::SubSuffix);
+        app.draft.field = field_pos_group(&app, FieldKey::SubSuffix, 0);
         let bottom = render_text(&app, 120, 40);
         let compact: String = bottom.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(compact.contains("字幕后缀"), "{bottom}");
@@ -1855,6 +1912,8 @@ mod tests {
     fn preset_pick_lists_manual_input_and_presets_and_updates_advance() {
         let mut app = App::new(temp_store("task-preset"));
         app.handle_key(key(KeyCode::Char('n')));
+        app.draft.convert = true;
+        app.draft.normalize_focus();
         app.draft.field = field_pos(&app, FieldKey::Preset);
         app.handle_key(key(KeyCode::Enter));
         assert!(app.draft.picking);
@@ -1889,7 +1948,7 @@ mod tests {
         assert_eq!(app.draft.groups.len(), 2);
         assert_eq!(app.draft.focus().key, FieldKey::SubSuffix);
         app.draft.field = 0;
-        app.draft.field = crate::task_form::FIXED_FIELD_COUNT;
+        app.draft.field = field_pos_group(&app, FieldKey::SubSuffix, 0);
         let shown: String = render_text(&app, 120, 40)
             .chars()
             .filter(|c| !c.is_whitespace())
@@ -1901,27 +1960,78 @@ mod tests {
         app.handle_key(ctrl(KeyCode::Char('d')));
         assert_eq!(app.draft.groups.len(), 2, "光标不在字幕组时不删除");
         assert!(app.status.contains("ctrl+d"), "{}", app.status);
-        app.draft.field = crate::task_form::FIXED_FIELD_COUNT + 4;
+        app.draft.field = field_pos_group(&app, FieldKey::SubSuffix, 1);
         app.handle_key(ctrl(KeyCode::Char('d')));
         assert_eq!(app.draft.groups.len(), 1, "只删除光标所在字幕组");
     }
 
     #[test]
     fn task_extract_audio_and_subtitle_and_remove_generate_separate_jobs() {
-        let dir = media_dir("task-extract");
+        let raw_dir = media_dir("task-extract");
+        let dir = raw_dir.canonicalize().unwrap();
         let mut app = App::new(temp_store("task-extract-store"));
         app.handle_key(key(KeyCode::Char('n')));
         app.draft.source = dir.to_string_lossy().into_owned();
-        app.draft.output = "result".into();
+        app.draft.output = dir.join("result").to_string_lossy().into_owned();
         app.draft.extract_audio = true;
         app.draft.extract_subtitle = true;
         app.draft.remove_extracted = true;
         app.draft.extract_sub_format = "srt".into();
-        assert!(app.save_new_task());
+        let input = dir.join("a.mp4");
+        install_task_probe(
+            &mut app,
+            vec![
+                crate::task_form::ExtractCandidate {
+                    input: input.clone(),
+                    stream: fake_stream(1, batcher_core::media::StreamKind::Audio, "aac"),
+                },
+                crate::task_form::ExtractCandidate {
+                    input: input.clone(),
+                    stream: fake_stream(2, batcher_core::media::StreamKind::Subtitle, "subrip"),
+                },
+                crate::task_form::ExtractCandidate {
+                    input: input.clone(),
+                    stream: fake_stream(3, batcher_core::media::StreamKind::Audio, "opus"),
+                },
+                crate::task_form::ExtractCandidate {
+                    input: input.clone(),
+                    stream: fake_stream(4, batcher_core::media::StreamKind::Subtitle, "ass"),
+                },
+            ],
+        );
+        // 探测到流但还没有勾选时，不允许直接创建任务。
+        assert!(!app.plan_new_task());
+        assert_eq!(app.mode, Mode::NewTask);
+        assert!(app.status.contains("音频流"), "{}", app.status);
+        assert_eq!(app.draft.focus().key, FieldKey::ExtractTrack);
+
+        // 只提取勾选的第一条音频和第一条字幕。
+        app.draft.field = field_pos_group(&app, FieldKey::ExtractTrack, 0);
+        app.draft.toggle_focus();
+        app.draft.field = field_pos_group(&app, FieldKey::ExtractTrack, 1);
+        app.draft.toggle_focus();
+        assert!(
+            app.draft
+                .is_extract_picked(&app.draft.extract_candidates[0])
+        );
+        assert!(
+            app.draft
+                .is_extract_picked(&app.draft.extract_candidates[1])
+        );
+        assert!(
+            !app.draft
+                .is_extract_picked(&app.draft.extract_candidates[2])
+        );
+        assert!(
+            !app.draft
+                .is_extract_picked(&app.draft.extract_candidates[3])
+        );
+        assert!(app.plan_new_task());
+        assert!(app.confirm_preview(false));
         let task = &app.tasks[0];
         assert_eq!(task.subtasks.len(), 3);
-        assert!(task.subtasks[0].name.contains("提取音频"));
-        assert!(task.subtasks[1].name.contains("提取字幕"));
+        assert!(task.subtasks[0].name.contains("提取音频 #1"));
+        assert!(task.subtasks[1].name.contains("提取字幕 #2"));
         assert!(task.subtasks[2].name.contains("去轨道"));
         let cmds = task
             .commands
@@ -1929,12 +2039,16 @@ mod tests {
             .map(|argv| argv.join(" "))
             .collect::<Vec<_>>()
             .join(" | ");
-        assert!(cmds.contains("-map 0:a") || cmds.contains("0:a"), "{cmds}");
-        assert!(cmds.contains("0:s"), "{cmds}");
-        assert!(cmds.contains("-map -0:a"), "{cmds}");
-        assert!(cmds.contains("-map -0:s"), "{cmds}");
-        assert!(task.outputs.iter().any(|o| o.ends_with("a.m4a")));
-        assert!(task.outputs.iter().any(|o| o.ends_with("a.srt")));
+        assert!(cmds.contains("-map 0:1"), "{cmds}");
+        assert!(cmds.contains("-map 0:2"), "{cmds}");
+        assert!(!cmds.contains("-map 0:3"), "{cmds}");
+        assert!(!cmds.contains("-map 0:4"), "{cmds}");
+        assert!(cmds.contains("-map 0 -map -0:1 -map -0:2"), "{cmds}");
+        assert!(!cmds.contains("-0:3"), "{cmds}");
+        assert!(!cmds.contains("-0:4"), "{cmds}");
+        assert!(task.outputs.iter().any(|o| o.ends_with("a.a1.m4a")));
+        assert!(task.outputs.iter().any(|o| o.ends_with("a.s2.srt")));
+        assert!(task.outputs.iter().any(|o| o.ends_with("a.mp4")));
     }
 
     #[test]
@@ -1943,16 +2057,16 @@ mod tests {
         let mut app = App::new(temp_store("task-validate-store"));
         open_convert_task(&mut app, &dir, "校验");
         app.draft.advance = "-c:v libx264 \"unclosed".into();
-        assert!(!app.save_new_task());
+        assert!(!app.plan_new_task());
         assert_eq!(app.mode, Mode::NewTask);
         assert!(app.status.contains("引号"), "{}", app.status);
         app.draft.advance = "-y".into();
-        assert!(!app.save_new_task());
+        assert!(!app.plan_new_task());
         assert!(app.status.contains("不允许"), "{}", app.status);
         app.draft.advance.clear();
         app.draft.add_subtitle = true;
         app.draft.groups[0].lang = "zh".into();
-        assert!(!app.save_new_task());
+        assert!(!app.plan_new_task());
         assert!(app.status.contains("三字母码"), "{}", app.status);
     }
 
@@ -1965,12 +2079,161 @@ mod tests {
         let mut app = App::new(temp_store("task-recursive-store"));
         open_convert_task(&mut app, &dir, "非递归");
         assert!(!app.draft.recursive);
-        assert!(app.save_new_task());
+        assert!(app.plan_new_task());
+        assert!(app.confirm_preview(false));
         assert_eq!(app.tasks[0].subtasks.len(), 1);
         let mut app = App::new(temp_store("task-recursive-store2"));
         open_convert_task(&mut app, &dir, "递归");
         app.draft.recursive = true;
-        assert!(app.save_new_task());
+        assert!(app.plan_new_task());
+        assert!(app.confirm_preview(false));
         assert_eq!(app.tasks[0].subtasks.len(), 2);
+    }
+    #[test]
+    fn tui_uses_launch_directory_and_has_no_workspace_page() {
+        let store = temp_store("startup-dir");
+        store.set_meta("workspaceDir", "/gui-only").unwrap();
+        let mut app = App::new(store);
+        let launch_dir = std::env::current_dir().unwrap();
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(Path::new(&app.draft.source), launch_dir);
+        app.handle_key(key(KeyCode::Esc));
+        app.handle_key(key(KeyCode::Char('E')));
+        assert_eq!(Path::new(&app.extract.source), launch_dir);
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!render_text(&app, 100, 30).contains("工作区"));
+    }
+
+    #[test]
+    fn edit_replaces_existing_task_after_confirmation() {
+        let dir = media_dir("edit");
+        let mut app = App::new(temp_store("edit"));
+        open_convert_task(&mut app, &dir, "原名称");
+        assert!(app.plan_new_task() && app.confirm_preview(false));
+        let id = app.tasks[0].id.clone();
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.mode, Mode::NewTask);
+        app.draft.queue = "已编辑".into();
+        app.handle_key(ctrl(KeyCode::Char('s')));
+        assert_eq!(app.tasks[0].queue, "原名称");
+        app.handle_key(key(KeyCode::Char('y')));
+        let tasks = app.store.list_tasks().unwrap();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].id, id);
+        assert_eq!(tasks[0].queue, "已编辑");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_item_blocks_next_batch_and_overwrite_resumes_after_completed_items() {
+        let dir = media_dir("overwrite-queue");
+        let mut app = App::new(temp_store("overwrite-queue"));
+        let output = dir.join("existing.txt");
+        std::fs::write(&output, "existing").unwrap();
+        let make_task = |name: &str, files: &[PathBuf]| {
+            let mut task = Task::new(name, name, name);
+            for output in files {
+                task.commands.push(vec![
+                    "sh".into(),
+                    "-c".into(),
+                    "printf done > \"$1\"".into(),
+                    "sh".into(),
+                    output.to_string_lossy().into_owned(),
+                ]);
+                task.outputs.push(output.to_string_lossy().into_owned());
+                task.subtasks.push(Subtask {
+                    name: output.display().to_string(),
+                    status: Status::Queued,
+                    progress: 0.0,
+                    duration: String::new(),
+                });
+            }
+            task.command = task.commands[0].clone();
+            task
+        };
+        app.tasks = vec![
+            make_task("first", &[dir.join("completed.txt"), output.clone()]),
+            make_task("second", &[dir.join("later.txt")]),
+        ];
+        app.start_selected();
+        app.selected = 1;
+        app.start_selected();
+        assert_eq!(app.tasks[1].status, Status::Queued);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.tasks[0].status != Status::Paused && std::time::Instant::now() < deadline {
+            app.drain_events();
+            std::thread::yield_now();
+        }
+        assert_eq!(app.tasks[0].status, Status::Paused);
+        assert_eq!(app.tasks[0].subtasks[0].status, Status::Done);
+        assert_eq!(app.tasks[1].status, Status::Queued);
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "existing");
+        app.selected = 0;
+        app.handle_key(key(KeyCode::Char('o')));
+        assert_eq!(app.mode, Mode::ConfirmOverwrite);
+        app.handle_key(key(KeyCode::Enter));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.tasks[1].status != Status::Done && std::time::Instant::now() < deadline {
+            app.drain_events();
+            std::thread::yield_now();
+        }
+        assert_eq!(app.tasks[0].status, Status::Done);
+        assert_eq!(app.tasks[1].status, Status::Done);
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "done");
+        assert_eq!(app.tasks[0].attempts[0].len(), 1);
+        assert_eq!(
+            app.tasks[0].attempts[1]
+                .iter()
+                .map(|attempt| attempt.status)
+                .collect::<Vec<_>>(),
+            [Status::Failed, Status::Done]
+        );
+        app.close().unwrap();
+    }
+    #[test]
+    fn changing_extract_source_invalidates_probe_and_disabled_kind_picks() {
+        let raw_dir = media_dir("task-extract-invalidate");
+        let dir = raw_dir.canonicalize().unwrap();
+        let mut app = App::new(temp_store("task-extract-invalidate-store"));
+        app.handle_key(key(KeyCode::Char('n')));
+        app.draft.source = dir.to_string_lossy().into_owned();
+        app.draft.output = dir.join("result").to_string_lossy().into_owned();
+        app.draft.extract_audio = true;
+        app.draft.extract_subtitle = true;
+        let input = dir.join("a.mp4");
+        install_task_probe(
+            &mut app,
+            vec![
+                crate::task_form::ExtractCandidate {
+                    input: input.clone(),
+                    stream: fake_stream(1, batcher_core::media::StreamKind::Audio, "aac"),
+                },
+                crate::task_form::ExtractCandidate {
+                    input,
+                    stream: fake_stream(2, batcher_core::media::StreamKind::Subtitle, "subrip"),
+                },
+            ],
+        );
+        app.draft.toggle_extract_candidate(0);
+        app.draft.toggle_extract_candidate(1);
+        assert_eq!(app.draft.extract_picks.len(), 2);
+        // 取消勾选「提取字幕」只清掉字幕选择，音频选择保留。
+        app.draft.field = field_pos(&app, FieldKey::OpExtractSubtitle);
+        app.draft.toggle_focus();
+        assert!(!app.draft.extract_subtitle);
+        assert_eq!(app.draft.extract_picks.len(), 1);
+        assert_eq!(
+            app.draft.extract_picks[0].stream.kind,
+            Some(batcher_core::media::StreamKind::Audio)
+        );
+        // 换源后旧的探测结果与勾选失效，等待重新探测。
+        let other = media_dir("task-extract-other");
+        app.draft.source = other.to_string_lossy().into_owned();
+        app.tick();
+        assert!(app.draft.extract_candidates.is_empty());
+        assert!(app.draft.extract_picks.is_empty());
+        assert!(app.draft.extract_probe_pending);
+        assert!(!app.draft.extract_probe_done);
+        app.task_probe.due = None;
     }
 }

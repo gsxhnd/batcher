@@ -2,7 +2,26 @@
 
 基于 ffmpeg 的视频批处理工具，提供交互式终端界面（TUI）。支持视频转码、添加字幕、添加字体的任意组合——多个操作在同一条 ffmpeg 命令内一次完成，只处理一遍；还可以从视频中提取纯音频 / 纯字幕，并选择是否在输出目录额外生成一份去掉该轨道的视频（默认保留原视频不动）。
 
-## 目录结构
+## Rust TUI
+
+先用 `cargo build --release -p batcher` 构建，也可以直接从当前目录运行 `cargo run -- --tui`。使用已构建的二进制时，进入待处理目录后运行 `batcher --tui`。TUI 以**启动时的当前目录**为默认源，输出默认放在源目录下的 `result/`；可以在表单中改成另一个目录或单个文件。
+
+| 按键 | 操作 |
+| --- | --- |
+| `n` / `a`、`E` | 新建批处理或逐轨提取。新建任务勾选「提取音频」/「提取字幕」后会先探测源文件，再在表单里逐条勾选要提取的音频/字幕流；未勾选「视频转码」时不显示转码选项。`E` 表单中 `Ctrl+R` 探测、空格勾选、`Ctrl+A` 全选或清空。 |
+| `Ctrl+S` | 预览每条命令的输入、输出与跳过提示。确认时 `y` / `Ctrl+S` 入队，`s` 入队并开始，`Esc` 返回表单。 |
+| `x`、`c` | 开始等待中的任务、取消任务。已经有任务执行时，下一批等待当前批次结束。 |
+| `r` / `s` / `o` / `x` | 执行失败时重试、跳过、确认覆盖一次并重试、或中止。 |
+| `N` / `e` / `d` | 重命名、编辑主任务、删除主任务或子任务。 |
+| `Enter`、`f`、`Tab`、`y` | 展开任务和执行记录、定位当前子任务、切换命令与日志、复制命令。 |
+| `p` / `2`、`t`、`?` | 预设、主题、快捷键帮助。`1` 返回队列。 |
+
+Rust 数据库是 SQLite，默认位于 `~/.config/batcher/batcher.db`，也可用 `BATCHER_DATA_DIR` 指定。旧 Go 版的 bbolt 数据库不会自动转换；不要让两个版本使用同一个数据库文件。
+
+## 旧 Go TUI（`legacy/go`）
+
+以下目录结构和操作说明仅适用于保留在 `legacy/go` 的 Bubble Tea 版本。
+### 目录结构
 
 ```text
 cmd/
@@ -19,11 +38,12 @@ internal/
   tui/                Bubble Tea 交互式界面（左右任务列表、创建弹窗、预设管理）
 ```
 
-## TUI
+### TUI
 
 基于 [Bubble Tea v2](https://github.com/charmbracelet/bubbletea) 的交互式终端界面：
 
 ```bash
+cd legacy/go
 go run ./cmd/batcher
 ```
 
@@ -62,7 +82,10 @@ go run ./cmd/batcher
 
 ## 测试
 
+Rust workspace 使用 `cargo test --workspace`。下列命令用于旧 Go 版本：
+
 ```bash
+cd legacy/go
 go build ./...
 go vet ./...
 go test -race ./internal/... ./cmd/batcher/...

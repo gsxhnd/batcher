@@ -7,6 +7,8 @@ pub enum OutputError {
     Exists(PathBuf),
     #[error("临时输出文件不存在: {0}")]
     MissingTemp(PathBuf),
+    #[error("临时输出不是非空普通文件: {0}")]
+    InvalidTemp(PathBuf),
     #[error("输出提交失败: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -76,25 +78,83 @@ impl OutputCommit {
         parent.join(name)
     }
 
+    pub(crate) fn reserve_temp(&self) -> Result<PathBuf, OutputError> {
+        loop {
+            let temp = self.temp_path();
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp)
+            {
+                Ok(_) => return Ok(temp),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+
     /// 把临时文件提交为最终输出。
     pub fn commit(&mut self, temp: &Path) -> Result<(), OutputError> {
-        if !temp.exists() {
-            return Err(OutputError::MissingTemp(temp.to_path_buf()));
-        }
-        if self.final_path.exists() && !self.overwrite && !self.authorized {
-            return Err(OutputError::Exists(self.final_path.clone()));
+        let authorized = std::mem::take(&mut self.authorized);
+        let metadata = std::fs::symlink_metadata(temp).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                OutputError::MissingTemp(temp.to_path_buf())
+            } else {
+                error.into()
+            }
+        })?;
+        if !metadata.is_file() || metadata.len() == 0 {
+            return Err(OutputError::InvalidTemp(temp.to_path_buf()));
         }
         self.prepare_parent()?;
-        if self.final_path.exists() {
-            std::fs::remove_file(&self.final_path)?;
+        if self.overwrite || authorized {
+            std::fs::rename(temp, &self.final_path)?;
+        } else {
+            move_without_replace(temp, &self.final_path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    OutputError::Exists(self.final_path.clone())
+                } else {
+                    error.into()
+                }
+            })?;
         }
-        std::fs::rename(temp, &self.final_path)?;
-        self.authorized = false;
         Ok(())
     }
 
     pub fn cleanup(temp: &Path) {
         let _ = std::fs::remove_file(temp);
+    }
+}
+
+#[cfg(not(windows))]
+fn move_without_replace(temp: &Path, output: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    {
+        use rustix::{
+            fs::{CWD, RenameFlags, renameat_with},
+            io::Errno,
+        };
+        match renameat_with(CWD, temp, CWD, output, RenameFlags::NOREPLACE) {
+            Ok(()) => return Ok(()),
+            Err(Errno::NOSYS | Errno::INVAL | Errno::NOTSUP) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    std::fs::hard_link(temp, output)?;
+    std::fs::remove_file(temp)
+}
+
+#[cfg(windows)]
+fn move_without_replace(temp: &Path, output: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
+    let temp: Vec<u16> = temp.as_os_str().encode_wide().chain([0]).collect();
+    let output: Vec<u16> = output.as_os_str().encode_wide().chain([0]).collect();
+    // 参数是本作用域内的以 NUL 结尾的路径；未设置允许替换的标志。
+    if unsafe { MoveFileExW(temp.as_ptr(), output.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
 

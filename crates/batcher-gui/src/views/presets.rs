@@ -113,7 +113,11 @@ impl Shell {
                     .presets
                     .get(self.selected_preset)
                     .and_then(|preset| {
-                        let args = preset.args.trim();
+                        let args = preset
+                            .command_args
+                            .as_deref()
+                            .unwrap_or(&preset.args)
+                            .trim();
                         if args.is_empty() {
                             None
                         } else {
@@ -491,6 +495,15 @@ fn preset_editor(
 
             ui.container(card_style(&t)).children(|ui| {
                 section_label(ui, tr(lang, "自定义参数", "CUSTOM ARGUMENTS"));
+                if let Some(args) = &mut preset.command_args {
+                    ui.field(tr(lang, "完整 ffmpeg 参数", "Full ffmpeg arguments"))
+                        .description(tr(lang, "这组参数会覆盖上方的编码设置。", "These arguments override the settings above."))
+                        .children(|ui| { ui.text_input(args).w_fill(); });
+                    if ui.button(tr(lang, "使用编码设置", "Use encoder settings")).outline().small().clicked() {
+                        preset.command_args = None;
+                    }
+                    return;
+                }
                 ui.field(tr(lang, "额外 ffmpeg 参数", "Extra ffmpeg arguments"))
                     .description(tr(
                         lang,

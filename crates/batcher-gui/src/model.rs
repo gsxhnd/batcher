@@ -39,6 +39,8 @@ impl StatusExt for Status {
             Status::Paused => tr(lang, "已暂停", "Paused"),
             Status::Done => tr(lang, "已完成", "Done"),
             Status::Failed => tr(lang, "失败", "Failed"),
+            Status::Skipped => tr(lang, "已跳过", "Skipped"),
+            Status::Cancelled => tr(lang, "已取消", "Cancelled"),
         }
     }
 
@@ -49,6 +51,7 @@ impl StatusExt for Status {
             Status::Paused => IconName::Pause,
             Status::Done => IconName::Success,
             Status::Failed => IconName::Error,
+            Status::Skipped | Status::Cancelled => IconName::Pause,
         }
     }
 
@@ -59,6 +62,7 @@ impl StatusExt for Status {
             Status::Paused => t.warning,
             Status::Done => t.success,
             Status::Failed => t.danger,
+            Status::Skipped | Status::Cancelled => t.muted_foreground,
         }
     }
 }
@@ -193,6 +197,9 @@ pub fn preset_uses_crf(preset: &Preset) -> bool {
 
 /// 与 core 的 build_command 保持一致的命令行摘要，用于在预设页预览。
 pub fn preset_summary(preset: &Preset) -> String {
+    if let Some(args) = &preset.command_args {
+        return args.clone();
+    }
     let video = match preset.codec.as_str() {
         "copy" => "-c:v copy".to_string(),
         "prores_ks" => "-c:v prores_ks -profile:v 2".to_string(),
@@ -418,5 +425,8 @@ pub fn is_active(task: &Task) -> bool {
 
 /// 任务是否已经结束。
 pub fn is_finished(task: &Task) -> bool {
-    matches!(task.status, Status::Done | Status::Failed)
+    matches!(
+        task.status,
+        Status::Done | Status::Failed | Status::Skipped | Status::Cancelled
+    )
 }

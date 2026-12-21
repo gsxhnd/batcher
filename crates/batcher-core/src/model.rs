@@ -9,6 +9,8 @@ pub enum Status {
     Paused,
     Done,
     Failed,
+    Skipped,
+    Cancelled,
 }
 
 impl Default for Status {
@@ -25,6 +27,8 @@ impl Status {
             Status::Paused => "已暂停",
             Status::Done => "已完成",
             Status::Failed => "失败",
+            Status::Skipped => "已跳过",
+            Status::Cancelled => "已取消",
         }
     }
 
@@ -35,6 +39,8 @@ impl Status {
             Status::Paused => '‖',
             Status::Done => '✓',
             Status::Failed => '✗',
+            Status::Skipped => '−',
+            Status::Cancelled => '×',
         }
     }
 }
@@ -53,7 +59,7 @@ pub struct Subtask {
 impl Subtask {
     pub fn fraction(&self) -> f32 {
         match self.status {
-            Status::Done => 1.0,
+            Status::Done | Status::Skipped => 1.0,
             Status::Queued => 0.0,
             _ => self.progress.clamp(0.0, 1.0),
         }
@@ -85,6 +91,13 @@ pub struct LogLine {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Attempt {
+    pub status: Status,
+    pub duration: String,
+    pub logs: Vec<LogLine>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Task {
     pub id: String,
     pub title: String,
@@ -108,6 +121,10 @@ pub struct Task {
     pub outputs: Vec<String>,
     #[serde(default)]
     pub logs: Vec<LogLine>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<Vec<Attempt>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_form: Option<serde_json::Value>,
 }
 
 impl Task {
@@ -127,6 +144,8 @@ impl Task {
             commands: Vec::new(),
             outputs: Vec::new(),
             logs: Vec::new(),
+            attempts: Vec::new(),
+            task_form: None,
             id,
         }
     }
@@ -192,7 +211,10 @@ impl Task {
     pub fn finish(&mut self) {
         self.status = Status::Done;
         for sub in &mut self.subtasks {
-            if sub.status != Status::Failed {
+            if !matches!(
+                sub.status,
+                Status::Failed | Status::Skipped | Status::Cancelled
+            ) {
                 sub.status = Status::Done;
                 sub.progress = 1.0;
             }
@@ -241,6 +263,9 @@ pub struct Preset {
     /// 预设的自定义 ffmpeg 输出参数，追加在结构化选项之后。
     #[serde(default)]
     pub args: String,
+    /// 只有显式编辑完整参数时才覆盖结构化预设。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_args: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -262,6 +287,7 @@ impl Preset {
             faststart: true,
             metadata: true,
             args: String::new(),
+            command_args: None,
         }
     }
 }
