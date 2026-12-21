@@ -1,4 +1,2 @@
 [tools]
-"go" = "1.26.6"
-
-"go:golang.org/x/tools/gopls" = "latest"
+"rust" = "latest"
