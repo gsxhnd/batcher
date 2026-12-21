@@ -1,11 +1,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use sea_orm::sea_query::OnConflict;
-use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbErr, EntityTrait, Set};
+use sea_orm::{
+    ConnectionTrait, Database, DatabaseConnection, DbBackend, DbErr, Statement, TransactionTrait,
+    Value,
+};
 use tokio::runtime::Runtime;
 
-use crate::model::{Preset, PresetList, Task};
+use crate::model::{Preset, Task};
 
 pub const DB_FILE: &str = "batcher.db";
 
@@ -36,10 +38,11 @@ pub enum StoreError {
     Runtime(String),
 }
 
-mod entity;
 mod legacy;
+mod migrate;
+mod rows;
+mod schema;
 
-use entity::{meta, preset, task};
 pub use legacy::load_legacy_presets;
 
 fn sqlite_url(path: &Path) -> String {
@@ -52,10 +55,23 @@ fn sqlite_url(path: &Path) -> String {
     format!("sqlite://{encoded}?mode=rwc")
 }
 
+/// 打开数据库时执行的连接级设置。
+///
+/// `foreign_keys` 让删除任务时级联清掉子表；WAL 让频繁保存进度时不阻塞读取。
+const PRAGMAS: &[&str] = &[
+    "PRAGMA foreign_keys = ON",
+    "PRAGMA journal_mode = WAL",
+    "PRAGMA synchronous = NORMAL",
+    "PRAGMA busy_timeout = 5000",
+];
+
 /// SeaORM（SQLite 驱动）的同步包装层。
 ///
 /// TUI 是同步事件循环，这里用一个专用 tokio runtime 把 SeaORM 的异步 API
 /// 阻塞成同步调用；业务代码因此不需要感知 async。
+///
+/// 表结构见 `schema`：任务、子任务、尝试、日志、预设各一张表，
+/// 旧 KV 库在打开时由 `migrate` 自动搬迁。
 pub struct Store {
     rt: Runtime,
     db: DatabaseConnection,
@@ -80,36 +96,19 @@ impl Store {
             .enable_all()
             .build()
             .map_err(|e| StoreError::Runtime(e.to_string()))?;
-        let db = rt.block_on(async {
+        let (db, warnings) = rt.block_on(async {
             let db = Database::connect(sqlite_url(&absolute)).await?;
-            db.execute_unprepared(
-                "CREATE TABLE IF NOT EXISTS tasks (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    payload TEXT NOT NULL
-                )",
-            )
-            .await?;
-            db.execute_unprepared(
-                "CREATE TABLE IF NOT EXISTS presets (
-                    id TEXT PRIMARY KEY NOT NULL,
-                    payload TEXT NOT NULL
-                )",
-            )
-            .await?;
-            db.execute_unprepared(
-                "CREATE TABLE IF NOT EXISTS meta (
-                    name TEXT PRIMARY KEY NOT NULL,
-                    value TEXT NOT NULL
-                )",
-            )
-            .await?;
-            Ok::<_, DbErr>(db)
+            for pragma in PRAGMAS {
+                db.execute_unprepared(pragma).await?;
+            }
+            let warnings = migrate::prepare(&db).await?;
+            Ok::<_, DbErr>((db, warnings))
         })?;
         Ok(Self {
             rt,
             db,
             path,
-            warnings: Mutex::new(Vec::new()),
+            warnings: Mutex::new(warnings),
         })
     }
 
@@ -140,105 +139,76 @@ impl Store {
 
     fn add_warning(&self, message: impl Into<String>) {
         let message = message.into();
-        if let Ok(mut guard) = self.warnings.lock()
-            && !guard.contains(&message)
-        {
-            guard.push(message);
+        if let Ok(mut guard) = self.warnings.lock() {
+            rows::push_warning(&mut guard, message);
+        }
+    }
+
+    fn merge_warnings(&self, found: Vec<String>) {
+        for message in found {
+            self.add_warning(message);
         }
     }
 
     pub fn save_task(&self, task_data: &Task) -> Result<(), StoreError> {
-        let payload = serde_json::to_string(task_data)?;
-        self.rt.block_on(
-            task::Entity::insert(task::ActiveModel {
-                id: Set(task_data.id.clone()),
-                payload: Set(payload),
-            })
-            .on_conflict(
-                OnConflict::column(task::Column::Id)
-                    .update_column(task::Column::Payload)
-                    .to_owned(),
-            )
-            .exec_without_returning(&self.db),
-        )?;
+        self.rt.block_on(async {
+            let tx = self.db.begin().await?;
+            rows::write_task(&tx, task_data).await?;
+            tx.commit().await?;
+            Ok::<(), DbErr>(())
+        })?;
         Ok(())
     }
 
     pub fn list_tasks(&self) -> Result<Vec<Task>, StoreError> {
-        let rows = self
-            .rt
-            .block_on(async { task::Entity::find().all(&self.db).await })?;
-        let mut tasks = Vec::new();
-        for row in rows {
-            match serde_json::from_str::<Task>(&row.payload) {
-                Ok(task) if !task.id.trim().is_empty() => tasks.push(task),
-                Ok(_) => self.add_warning("跳过缺少 id 的损坏任务记录"),
-                Err(error) => self.add_warning(format!("跳过无法解析的损坏任务记录: {error}")),
-            }
-        }
-        tasks.sort_by(|a, b| a.id.cmp(&b.id));
+        let (tasks, warnings) = self.rt.block_on(async {
+            let mut warnings = Vec::new();
+            let tasks = rows::read_tasks(&self.db, &mut warnings).await?;
+            Ok::<_, DbErr>((tasks, warnings))
+        })?;
+        self.merge_warnings(warnings);
         Ok(tasks)
     }
 
     pub fn delete_task(&self, id: &str) -> Result<(), StoreError> {
         self.rt.block_on(async {
-            task::Entity::delete_by_id(id.to_string())
-                .exec(&self.db)
+            self.db
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "DELETE FROM tasks WHERE id = ?",
+                    [Value::from(id.to_string())],
+                ))
                 .await?;
-            Ok::<_, DbErr>(())
+            Ok::<(), DbErr>(())
         })?;
         Ok(())
     }
 
     pub fn save_presets(&self, presets: &[Preset]) -> Result<(), StoreError> {
-        let payload = serde_json::to_string(&PresetList {
-            list: presets.to_vec(),
+        self.rt.block_on(async {
+            let tx = self.db.begin().await?;
+            rows::write_presets(&tx, presets).await?;
+            Self::set_meta_on(&tx, "presetsSaved", "1").await?;
+            tx.commit().await?;
+            Ok::<(), DbErr>(())
         })?;
-        self.rt.block_on(
-            preset::Entity::insert(preset::ActiveModel {
-                id: Set("list".into()),
-                payload: Set(payload),
-            })
-            .on_conflict(
-                OnConflict::column(preset::Column::Id)
-                    .update_column(preset::Column::Payload)
-                    .to_owned(),
-            )
-            .exec_without_returning(&self.db),
-        )?;
         Ok(())
     }
 
-    fn presets_record(&self) -> Result<Option<Vec<Preset>>, StoreError> {
-        let row = self.rt.block_on(async {
-            preset::Entity::find_by_id("list".to_string())
-                .one(&self.db)
-                .await
-        })?;
-        let Some(row) = row else {
-            return Ok(None);
-        };
-        match serde_json::from_str::<PresetList>(&row.payload) {
-            Ok(record) => Ok(Some(record.list)),
-            Err(error) => {
-                self.add_warning(format!("预设记录无法解析: {error}"));
-                Ok(Some(Vec::new()))
-            }
-        }
-    }
-
     pub fn load_presets(&self) -> Result<Vec<Preset>, StoreError> {
-        Ok(self.presets_record()?.unwrap_or_default())
+        let presets = self.rt.block_on(rows::read_presets(&self.db))?;
+        Ok(presets)
     }
 
     /// 首次启动时的预设准备：
-    /// - 已有预设记录：保持原样（只补写迁移标记）；
+    /// - 库里已经有预设记录（包括用户主动清空）：保持原样；
     /// - 否则尝试导入 presets/advance_presets.json；
     /// - 旧文件不存在或为空：写入内置预设；
     /// - 旧文件损坏：记录警告并改用内置预设。
     pub fn initialize_presets(&self, data_dir: &Path) -> Result<Vec<Preset>, StoreError> {
         let imported = self.get_meta("presetsImported")?.is_some();
-        if let Some(list) = self.presets_record()? {
+        if self.get_meta("presetsSaved")?.is_some() {
+            let list = self.load_presets()?;
             if !imported {
                 self.set_meta("presetsImported", "1")?;
             }
@@ -263,37 +233,40 @@ impl Store {
     }
 
     pub fn set_meta(&self, key: &str, value: &str) -> Result<(), StoreError> {
-        self.rt.block_on(
-            meta::Entity::insert(meta::ActiveModel {
-                name: Set(key.to_owned()),
-                value: Set(value.to_owned()),
-            })
-            .on_conflict(
-                OnConflict::column(meta::Column::Name)
-                    .update_column(meta::Column::Value)
-                    .to_owned(),
-            )
-            .exec_without_returning(&self.db),
-        )?;
+        self.rt.block_on(Self::set_meta_on(&self.db, key, value))?;
+        Ok(())
+    }
+
+    async fn set_meta_on<C: ConnectionTrait>(db: &C, key: &str, value: &str) -> Result<(), DbErr> {
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO meta (name, value) VALUES (?, ?)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            [Value::from(key.to_string()), Value::from(value.to_string())],
+        ))
+        .await?;
         Ok(())
     }
 
     pub fn get_meta(&self, key: &str) -> Result<Option<String>, StoreError> {
         let row = self.rt.block_on(async {
-            meta::Entity::find_by_id(key.to_string())
-                .one(&self.db)
+            self.db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "SELECT value FROM meta WHERE name = ?",
+                    [Value::from(key.to_string())],
+                ))
                 .await
         })?;
-        Ok(row.map(|record| record.value))
+        Ok(row
+            .map(|row| row.try_get::<String>("", "value"))
+            .transpose()?)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{LogLevel, LogLine, Status, Subtask};
-    use sea_orm::ActiveModelTrait;
-
+    use crate::model::{Attempt, LogLevel, LogLine, PresetList, Status, Subtask};
     use crate::test_support::temp_dir;
 
     fn sample_task(id: &str) -> Task {
@@ -308,12 +281,81 @@ mod tests {
             duration: "—".into(),
         }];
         task.command = vec!["ffmpeg".into(), "-i".into(), "/videos/test.mp4".into()];
+        task.commands = vec![task.command.clone()];
+        task.outputs = vec!["result/test.mp4".into()];
         task.logs = vec![LogLine {
             time: "12:00:00".into(),
             level: LogLevel::Info,
             text: "已加入队列".into(),
         }];
         task
+    }
+
+    /// 用旧的 KV 结构（id + payload）造一个库，用来验证迁移。
+    fn legacy_database(path: &Path, tasks: &[(&str, &str)], presets: Option<&str>) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let db = Database::connect(sqlite_url(path)).await.unwrap();
+            db.execute_unprepared(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)",
+            )
+            .await
+            .unwrap();
+            db.execute_unprepared(
+                "CREATE TABLE presets (id TEXT PRIMARY KEY NOT NULL, payload TEXT NOT NULL)",
+            )
+            .await
+            .unwrap();
+            db.execute_unprepared(
+                "CREATE TABLE meta (name TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL)",
+            )
+            .await
+            .unwrap();
+            for (id, payload) in tasks {
+                db.execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO tasks (id, payload) VALUES (?, ?)",
+                    [
+                        Value::from((*id).to_string()),
+                        Value::from((*payload).to_string()),
+                    ],
+                ))
+                .await
+                .unwrap();
+            }
+            if let Some(payload) = presets {
+                db.execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Sqlite,
+                    "INSERT INTO presets (id, payload) VALUES (?, ?)",
+                    [
+                        Value::from("list".to_string()),
+                        Value::from(payload.to_string()),
+                    ],
+                ))
+                .await
+                .unwrap();
+            }
+            db.close_by_ref().await.unwrap();
+        });
+    }
+
+    fn table_names(store: &Store) -> Vec<String> {
+        store.rt.block_on(async {
+            let rows = store
+                .db
+                .query_all_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name",
+                ))
+                .await
+                .unwrap();
+            rows.into_iter()
+                .map(|row| row.try_get::<String>("", "name").unwrap())
+                .collect()
+        })
     }
 
     #[test]
@@ -336,7 +378,70 @@ mod tests {
             let tasks = store.list_tasks().unwrap();
             assert_eq!(tasks.len(), 1);
             assert_eq!(tasks[0].id, "task-2");
+            assert_eq!(tasks[0], sample_task("task-2"));
         }
+    }
+
+    #[test]
+    fn subtasks_attempts_and_logs_round_trip() {
+        let dir = temp_dir("children");
+        let store = Store::open_dir(&dir).unwrap();
+        let mut task = sample_task("task-children");
+        task.subtasks.push(Subtask {
+            name: "second.mkv".into(),
+            status: Status::Failed,
+            progress: 0.42,
+            duration: "00:12".into(),
+        });
+        task.commands
+            .push(vec!["ffmpeg".into(), "second.mkv".into()]);
+        task.outputs.push("result/second.mkv".into());
+        task.attempts = vec![
+            vec![Attempt {
+                status: Status::Failed,
+                duration: "00:03".into(),
+                logs: vec![LogLine {
+                    time: "12:00:01".into(),
+                    level: LogLevel::Error,
+                    text: "ffmpeg 退出码 1".into(),
+                }],
+            }],
+            Vec::new(),
+        ];
+        task.task_form = Some(serde_json::json!({"draft": {"convert": true}}));
+        store.save_task(&task).unwrap();
+
+        let loaded = store.list_tasks().unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].attempts[0], task.attempts[0]);
+        assert_eq!(loaded[0].attempts[0][0].logs[0].text, "ffmpeg 退出码 1");
+        // 末尾的空尝试列表不写库，读回来等于没有记录。
+        assert_eq!(loaded[0].attempts.len(), 1);
+        let mut expected = task.clone();
+        expected.attempts.truncate(1);
+        assert_eq!(loaded[0], expected);
+
+        store.delete_task("task-children").unwrap();
+        let left = store.rt.block_on(async {
+            let rows = store
+                .db
+                .query_all_raw(Statement::from_string(
+                    DbBackend::Sqlite,
+                    "SELECT (SELECT COUNT(*) FROM task_jobs) AS jobs,
+                            (SELECT COUNT(*) FROM task_attempts) AS attempts,
+                            (SELECT COUNT(*) FROM task_logs) AS logs",
+                ))
+                .await
+                .unwrap();
+            let row = rows.into_iter().next().unwrap();
+            (
+                row.try_get::<i64>("", "jobs").unwrap(),
+                row.try_get::<i64>("", "attempts").unwrap(),
+                row.try_get::<i64>("", "logs").unwrap(),
+            )
+        });
+        assert_eq!(left, (0, 0, 0), "删除任务应级联清掉子表");
+        store.close().unwrap();
     }
 
     #[test]
@@ -346,7 +451,7 @@ mod tests {
         let presets = crate::presets::builtin_presets();
         store.save_presets(&presets).unwrap();
         let loaded = store.load_presets().unwrap();
-        assert_eq!(loaded.len(), presets.len());
+        assert_eq!(loaded, presets, "预设顺序与内容都应保持一致");
         assert_eq!(loaded[0].name, "H.264 · 1080p 通用");
 
         store.set_meta("workspaceDir", "/videos").unwrap();
@@ -355,6 +460,7 @@ mod tests {
             Some("/videos")
         );
         assert_eq!(store.get_meta("missing").unwrap(), None);
+        store.close().unwrap();
     }
 
     #[test]
@@ -363,6 +469,7 @@ mod tests {
         let store = Store::open_dir(&dir).unwrap();
         assert!(store.list_tasks().unwrap().is_empty());
         assert!(store.load_presets().unwrap().is_empty());
+        store.close().unwrap();
     }
 
     #[test]
@@ -416,6 +523,16 @@ mod tests {
     }
 
     #[test]
+    fn clearing_presets_does_not_reimport_builtins() {
+        let dir = temp_dir("presets-cleared");
+        let store = Store::open_dir(&dir).unwrap();
+        store.initialize_presets(&dir).unwrap();
+        store.save_presets(&[]).unwrap();
+        assert!(store.initialize_presets(&dir).unwrap().is_empty());
+        store.close().unwrap();
+    }
+
+    #[test]
     fn corrupt_legacy_presets_warn_and_fall_back_to_builtins() {
         let dir = temp_dir("legacy-bad");
         std::fs::create_dir_all(dir.join("presets")).unwrap();
@@ -437,27 +554,38 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_task_records_are_skipped_and_warnings_do_not_grow() {
+    fn unreadable_columns_warn_once_without_dropping_the_task() {
         let dir = temp_dir("corrupt");
         let store = Store::open_dir(&dir).unwrap();
         store.save_task(&sample_task("good")).unwrap();
         store
             .rt
             .block_on(async {
-                task::ActiveModel {
-                    id: Set("broken".into()),
-                    payload: Set("{broken".into()),
-                }
-                .insert(&store.db)
-                .await?;
+                store
+                    .db
+                    .execute_raw(Statement::from_sql_and_values(
+                        DbBackend::Sqlite,
+                        "INSERT INTO tasks (id, title, queue, status, command)
+                         VALUES (?, ?, ?, ?, ?)",
+                        [
+                            Value::from("broken".to_string()),
+                            Value::from("损坏".to_string()),
+                            Value::from("队列".to_string()),
+                            Value::from("not-a-status".to_string()),
+                            Value::from("{broken".to_string()),
+                        ],
+                    ))
+                    .await?;
                 Ok::<_, DbErr>(())
             })
             .unwrap();
         let first = store.list_tasks().unwrap();
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].id, "good");
+        assert_eq!(first.len(), 2);
+        let broken = first.iter().find(|task| task.id == "broken").unwrap();
+        assert_eq!(broken.status, Status::Queued);
+        assert!(broken.command.is_empty());
         let warning_count = store.warnings().len();
-        assert!(warning_count >= 1);
+        assert!(warning_count >= 2);
         let _ = store.list_tasks().unwrap();
         let _ = store.list_tasks().unwrap();
         assert_eq!(
@@ -465,6 +593,80 @@ mod tests {
             warning_count,
             "warnings must be deduplicated"
         );
+        store.close().unwrap();
+    }
+
+    #[test]
+    fn migrates_a_legacy_kv_database() {
+        let dir = temp_dir("migrate");
+        let path = dir.join(DB_FILE);
+        let mut legacy = sample_task("old-1");
+        legacy.command = vec!["ffmpeg".into(), "-i".into(), "old.mkv".into()];
+        legacy.commands.clear();
+        legacy.outputs.clear();
+        legacy.subtasks.clear();
+        legacy.logs.push(LogLine {
+            time: "12:00:02".into(),
+            level: LogLevel::Warn,
+            text: "旧日志".into(),
+        });
+        let presets = PresetList {
+            list: vec![Preset::new("custom", "迁移预设")],
+        };
+        legacy_database(
+            &path,
+            &[
+                ("old-1", &serde_json::to_string(&legacy).unwrap()),
+                ("broken", "{broken"),
+            ],
+            Some(&serde_json::to_string(&presets).unwrap()),
+        );
+
+        let store = Store::open(&path).unwrap();
+        let tasks = store.list_tasks().unwrap();
+        assert_eq!(tasks.len(), 1, "损坏记录应被跳过");
+        let task = &tasks[0];
+        assert_eq!(task.id, "old-1");
+        assert_eq!(
+            task.commands,
+            vec![vec!["ffmpeg".to_string(), "-i".into(), "old.mkv".into()]],
+            "只有 command 的旧记录应补出一条子任务"
+        );
+        assert_eq!(task.outputs, vec!["result/test.mp4".to_string()]);
+        assert_eq!(task.subtasks.len(), 1);
+        assert_eq!(task.logs.len(), 2);
+        assert!(
+            store
+                .warnings()
+                .iter()
+                .any(|warning| warning.contains("损坏任务记录"))
+        );
+
+        assert_eq!(store.load_presets().unwrap(), presets.list);
+        assert_eq!(
+            store.initialize_presets(&dir).unwrap(),
+            presets.list,
+            "迁移后的预设不应被内置预设覆盖"
+        );
+
+        let tables = table_names(&store);
+        for table in [
+            "tasks",
+            "task_jobs",
+            "task_attempts",
+            "task_logs",
+            "presets",
+            "meta",
+        ] {
+            assert!(tables.iter().any(|name| name == table), "缺少表 {table}");
+        }
+        assert_eq!(tables.len(), 6, "迁移后不应残留旧的 KV 表: {tables:?}");
+        store.close().unwrap();
+
+        // 再打开一次不应重复迁移
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.list_tasks().unwrap().len(), 1);
+        assert_eq!(store.load_presets().unwrap().len(), 1);
         store.close().unwrap();
     }
 }

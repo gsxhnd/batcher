@@ -47,12 +47,8 @@ impl Preset {
     }
 }
 
+/// 预设列表的 JSON 形态：旧 KV 库里的 `payload` 与外部导入文件都用它。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PresetList {
     pub list: Vec<Preset>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct MetaRecord {
-    pub value: String,
 }
