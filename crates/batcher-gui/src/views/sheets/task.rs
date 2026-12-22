@@ -1,18 +1,17 @@
 use super::path::{
-    dialog_start, dir_suggestion_row, expand_home, folder_dialog, smart_dir_suggestions,
+    dialog_start, expand_home, folder_dialog, smart_dir_suggestions, suggestion_label,
     sync_output_with_source,
 };
 use super::{SheetAction, render_form_error, sheet_footer};
 use crate::app::empty_subtitle_group;
-use crate::components::{card_style, section_label};
+use crate::components::{divider, ghost_icon, section_label};
 use crate::i18n::{Lang, tr};
-use crate::model::{LANGUAGES, TaskDraft, language_label, language_title};
-use cpui::{FileDialog, IconName, Style, Ui};
-use std::path::Path;
+use crate::model::{LANGUAGES, SubtitleDraft, TaskDraft, language_label, language_title};
+use crate::tf;
+use cpui::{FileDialog, IconName, Ui};
+use std::path::{Path, PathBuf};
 
-/// 字体列表最多直接展示的条目数，其余只给出数量。
 const FONT_LIST_LIMIT: usize = 50;
-
 const SOURCE_FOLDER_DIALOG: &str = "new-task-source-folder";
 const OUTPUT_FOLDER_DIALOG: &str = "new-task-output-folder";
 const FONTS_FOLDER_DIALOG: &str = "new-task-fonts-folder";
@@ -31,482 +30,364 @@ pub fn new_task_form(
     form_error: &str,
 ) -> SheetAction {
     if let Some(paths) = ui.file_dialog_result(SOURCE_FOLDER_DIALOG)
-        && let Some(path) = paths.first().cloned()
+        && let Some(path) = paths.first()
+        && draft.checked_files.is_empty()
     {
-        let old = draft.source.clone();
-        draft.source = path.to_string_lossy().into_owned();
+        let old = std::mem::replace(&mut draft.source, path.to_string_lossy().into_owned());
         sync_output_with_source(draft, &old);
     }
-    if let Some(paths) = ui.file_dialog_result(OUTPUT_FOLDER_DIALOG)
-        && let Some(path) = paths.first().cloned()
-    {
-        draft.output = path.to_string_lossy().into_owned();
-    }
-    if let Some(paths) = ui.file_dialog_result(FONTS_FOLDER_DIALOG)
-        && let Some(path) = paths.first().cloned()
-    {
-        draft.fonts_dir = path.to_string_lossy().into_owned();
+    for (dialog, field) in [
+        (OUTPUT_FOLDER_DIALOG, &mut draft.output),
+        (FONTS_FOLDER_DIALOG, &mut draft.fonts_dir),
+    ] {
+        if let Some(paths) = ui.file_dialog_result(dialog)
+            && let Some(path) = paths.first()
+        {
+            *field = path.to_string_lossy().into_owned();
+        }
     }
     for (index, group) in draft.groups.iter_mut().enumerate() {
         if let Some(paths) = ui.file_dialog_result(subtitle_file_dialog(index))
-            && let Some(path) = paths.first().cloned()
+            && let Some(path) = paths.first()
         {
             group.file = path.to_string_lossy().into_owned();
         }
     }
-    // 字体目录变化时重新扫描，列出将被打包进容器的字体。
-    if draft.add_fonts {
-        let dir = expand_home(&draft.fonts_dir);
-        draft.sync_fonts(&dir);
-    }
-
     let t = ui.theme();
-    let mut add_group = false;
-    let mut remove_group: Option<usize> = None;
-    let lang_options: Vec<(usize, String)> = (0..LANGUAGES.len())
-        .map(|i| (i, language_label(lang, i).to_string()))
-        .collect();
-
+    let picked = draft.checked_files.len();
+    let mut show_files = draft.show_checked_files;
+    if !form_error.is_empty() {
+        render_form_error(ui, form_error);
+    }
     ui.scroll().fill().children(|ui| {
-        ui.column().w_fill().pb(16).gap(16).children(|ui| {
-            render_form_error(ui, form_error);
-
-            ui.container(card_style(&t)).children(|ui| {
-                section_label(ui, tr(lang, "源与输出", "SOURCE & OUTPUT"));
-                let old_source = draft.source.clone();
-                let mut source_changed = false;
-                let mut choose_source = false;
-                ui.field(tr(lang, "源视频目录", "Source folder"))
+        ui.column().w_fill().pb(12).gap(10).children(|ui| {
+            if picked == 0 {
+                let old = draft.source.clone();
+                let suggestions = smart_dir_suggestions(&draft.source, workspace_dir, None, false);
+                ui.field(tr(lang, "源目录或视频文件", "Source folder or video"))
                     .required()
-                    .description(tr(
-                        lang,
-                        "扫描该目录下的视频文件，也可以填一个视频文件；支持选择文件夹和智能提示。",
-                        "Scans videos in this folder, or a single video file; pick a folder or use suggestions.",
-                    ))
                     .children(|ui| {
-                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                            if ui
-                                .text_input(&mut draft.source)
-                                .placeholder("/path/to/videos")
-                                .icon(IconName::FolderOpen)
-                                .w_fill()
-                                .changed()
-                            {
-                                source_changed = true;
-                            }
-                            if ui
-                                .button(tr(lang, "选择文件夹", "Choose folder"))
-                                .icon(IconName::FolderOpen)
-                                .small()
-                                .outline()
-                                .clicked()
-                            {
-                                choose_source = true;
-                            }
-                        });
+                        folder_field(
+                            ui,
+                            lang,
+                            &mut draft.source,
+                            SOURCE_FOLDER_DIALOG,
+                            tr(lang, "输入源路径", "Enter source path"),
+                            workspace_dir,
+                            &suggestions,
+                        );
                     });
-                if source_changed {
-                    sync_output_with_source(draft, &old_source);
-                }
-                let source_suggestions =
-                    smart_dir_suggestions(&draft.source, workspace_dir, None, false);
-                if let Some(chosen) = dir_suggestion_row(
-                    ui,
-                    lang,
-                    &source_suggestions,
-                    &draft.source,
-                    workspace_dir,
-                ) {
-                    let old = draft.source.clone();
-                    draft.source = chosen.to_string_lossy().into_owned();
+                if old != draft.source {
                     sync_output_with_source(draft, &old);
-                    ui.request_repaint();
                 }
-                if choose_source {
-                    let start = dialog_start(&expand_home(&draft.source), workspace_dir);
-                    ui.show_file_dialog(
-                        SOURCE_FOLDER_DIALOG,
-                        folder_dialog(tr(lang, "选择源视频文件夹", "Choose source folder"), &start),
-                    );
-                }
-
-                let mut choose_output = false;
-                ui.field(tr(lang, "输出目录", "Output folder"))
-                    .description(tr(
-                        lang,
-                        "留空时按源目录的 result 处理；也可以选择文件夹或点选下方提示。",
-                        "Defaults to result under the source folder; pick a folder or use suggestions.",
-                    ))
-                    .children(|ui| {
-                        ui.row().w_fill().gap(6).items_center().children(|ui| {
-                            ui.text_input(&mut draft.output)
-                                .placeholder("/path/to/result")
-                                .icon(IconName::Folder)
-                                .w_fill();
-                            if ui
-                                .button(tr(lang, "选择文件夹", "Choose folder"))
-                                .icon(IconName::FolderOpen)
-                                .small()
-                                .outline()
-                                .clicked()
-                            {
-                                choose_output = true;
-                            }
-                        });
-                    });
-                let source_hint = expand_home(&draft.source);
-                let output_suggestions = smart_dir_suggestions(
-                    &draft.output,
-                    workspace_dir,
-                    Some(&source_hint),
-                    true,
-                );
-                if let Some(chosen) = dir_suggestion_row(
-                    ui,
+            } else {
+                let label = tf!(
                     lang,
-                    &output_suggestions,
-                    &draft.output,
-                    workspace_dir,
-                ) {
-                    draft.output = chosen.to_string_lossy().into_owned();
-                    ui.request_repaint();
+                    "仅处理勾选的 {picked} 个文件",
+                    "Only the {picked} checked files"
+                );
+                if picked <= 3 {
+                    section_label(ui, &label);
+                    checked_files(ui, &draft.checked_files, workspace_dir);
+                } else {
+                    ui.collapsible(label)
+                        .open(&mut show_files)
+                        .children(|ui| checked_files(ui, &draft.checked_files, workspace_dir));
                 }
-                if choose_output {
-                    let start = dialog_start(&expand_home(&draft.output), workspace_dir);
-                    ui.show_file_dialog(
-                        OUTPUT_FOLDER_DIALOG,
-                        folder_dialog(tr(lang, "选择输出文件夹", "Choose output folder"), &start),
-                    );
-                }
-                ui.field(tr(lang, "队列名称", "Queue name"))
-                    .description(tr(
+            }
+            let source_hint = expand_home(&draft.source);
+            let suggestions =
+                smart_dir_suggestions(&draft.output, workspace_dir, Some(&source_hint), true);
+            ui.field(tr(lang, "输出位置", "Output location"))
+                .children(|ui| {
+                    folder_field(
+                        ui,
                         lang,
-                        "用于在任务列表和日志中标识这个批次。",
-                        "Identifies this batch in the task list and logs.",
-                    ))
-                    .children(|ui| {
-                        ui.text_input(&mut draft.queue_name)
-                            .placeholder(tr(
-                                lang,
-                                "留空时取输入文件夹名称",
-                                "Defaults to the input folder name",
-                            ))
-                            .w_fill();
-                    });
+                        &mut draft.output,
+                        OUTPUT_FOLDER_DIALOG,
+                        tr(lang, "源目录下的 result", "result next to source"),
+                        workspace_dir,
+                        &suggestions,
+                    );
+                });
+            ui.grid_cols(2).gap(10).children(|ui| {
+                ui.field(tr(lang, "任务名称", "Task name")).children(|ui| {
+                    ui.text_input(&mut draft.queue_name)
+                        .placeholder(tr(lang, "自动命名", "Automatic name"))
+                        .small()
+                        .w_fill();
+                });
                 ui.field(tr(lang, "转码预设", "Transcode preset"))
                     .children(|ui| {
                         if preset_opts.is_empty() {
-                            ui.text(tr(
-                                lang,
-                                "还没有预设，请先到预设页创建",
-                                "No presets yet; create one on the Presets page",
-                            ))
-                            .text_sm()
-                            .muted();
-                        } else {
-                            ui.select(&mut draft.preset, preset_opts).w_fill();
-                        }
-                    });
-            });
-
-            // ---- 字幕 ----
-            ui.container(card_style(&t)).children(|ui| {
-                ui.row()
-                    .w_fill()
-                    .items_center()
-                    .justify_between()
-                    .children(|ui| {
-                        section_label(ui, tr(lang, "字幕", "SUBTITLES"));
-                        if ui
-                            .button(tr(lang, "添加字幕", "Add subtitle"))
-                            .icon(IconName::Plus)
-                            .ghost()
-                            .small()
-                            .clicked()
-                        {
-                            add_group = true;
-                        }
-                    });
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.switch(
-                        &mut draft.add_subtitle,
-                        tr(lang, "添加字幕流", "Add subtitle tracks"),
-                    );
-                    ui.text(tr(
-                        lang,
-                        "每条字幕会作为独立字幕轨封装进视频，可以添加多条。",
-                        "Each entry is muxed as its own subtitle track; add as many as you need.",
-                    ))
-                    .text_sm()
-                    .muted();
-                });
-                if draft.add_subtitle {
-                    if draft.groups.is_empty() {
-                        ui.container(
-                            Style::column()
-                                .w_fill()
-                                .p(14)
-                                .gap(4)
-                                .items_center()
-                                .rounded(t.radius)
-                                .bg(t.muted),
-                        )
-                        .children(|ui| {
-                            ui.text(tr(lang, "还没有字幕", "No subtitles yet"))
+                            ui.text(tr(lang, "暂无预设", "No presets"))
                                 .text_sm()
-                                .font_medium();
-                            ui.text(tr(
-                                lang,
-                                "点击右上角「添加字幕」开始配置",
-                                "Click “Add subtitle” above to start configuring",
-                            ))
-                            .text_sm()
-                            .muted();
-                        });
-                    } else {
-                        for (gi, group) in draft.groups.iter_mut().enumerate() {
-                            let row_no = gi + 1;
-                            ui.container(
-                                Style::column()
-                                    .w_fill()
-                                    .p(12)
-                                    .gap(10)
-                                    .rounded(t.radius)
-                                    .bg(t.muted.alpha(0.65))
-                                    .border(1, t.border),
-                            )
-                            .children(|ui| {
-                                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                                    ui.container(
-                                        Style::row()
-                                            .px(6)
-                                            .py(2)
-                                            .rounded(t.radius_sm)
-                                            .bg(t.accent.alpha(0.12)),
-                                    )
-                                    .children(|ui| {
-                                        ui.text(crate::tf!(
-                                            lang,
-                                            "字幕 {row_no}",
-                                            "Subtitle {row_no}"
-                                        ))
-                                        .text_sm()
-                                        .font_semibold()
-                                        .text_color(t.accent);
-                                    });
-                                    ui.spacer();
-                                    if ui
-                                        .button(tr(lang, "移除", "Remove"))
-                                        .icon(IconName::Trash)
-                                        .ghost()
-                                        .small()
-                                        .clicked()
-                                    {
-                                        remove_group = Some(gi);
-                                    }
-                                });
-                                ui.checkbox(
-                                    &mut group.same_name,
-                                    tr(
-                                        lang,
-                                        "使用与视频相同的文件名",
-                                        "Use the same name as the video",
-                                    ),
-                                );
-                                if group.same_name {
-                                    ui.field(tr(lang, "后缀", "Suffix"))
-                                        .required()
-                                        .description(tr(
-                                            lang,
-                                            "在视频所在目录匹配 <视频名>.<后缀>，例如 srt、zh.srt、ass。",
-                                            "Matches <video name>.<suffix> next to the video, e.g. srt, zh.srt, ass.",
-                                        ))
-                                        .children(|ui| {
-                                            ui.text_input(&mut group.suffix)
-                                                .placeholder("srt")
-                                                .icon(IconName::FileText)
-                                                .w_fill();
-                                        });
-                                } else {
-                                    let mut choose_file = false;
-                                    ui.field(tr(lang, "字幕文件", "Subtitle file"))
-                                        .required()
-                                        .description(tr(
-                                            lang,
-                                            "指定的字幕文件会对这一批所有视频生效。",
-                                            "The chosen file is applied to every video in this batch.",
-                                        ))
-                                        .children(|ui| {
-                                            ui.row()
-                                                .w_fill()
-                                                .gap(6)
-                                                .items_center()
-                                                .children(|ui| {
-                                                    ui.text_input(&mut group.file)
-                                                        .placeholder("/path/to/subs.srt")
-                                                        .icon(IconName::FileText)
-                                                        .w_fill();
-                                                    if ui
-                                                        .button(tr(lang, "选择文件", "Choose file"))
-                                                        .icon(IconName::FileText)
-                                                        .small()
-                                                        .outline()
-                                                        .clicked()
-                                                    {
-                                                        choose_file = true;
-                                                    }
-                                                });
-                                        });
-                                    if choose_file {
-                                        let start = dialog_start(
-                                            &expand_home(&group.file),
-                                            workspace_dir,
-                                        );
-                                        ui.show_file_dialog(
-                                            subtitle_file_dialog(gi),
-                                            FileDialog::open_file()
-                                                .title(tr(lang, "选择字幕文件", "Choose subtitle file"))
-                                                .directory(start)
-                                                .filter(
-                                                    tr(lang, "字幕", "Subtitles"),
-                                                    &["srt", "ass", "ssa", "vtt", "sub", "idx"],
-                                                ),
-                                        );
-                                    }
-                                }
-                                ui.grid_cols(2).gap(10).children(|ui| {
-                                    ui.field(tr(lang, "语言", "Language")).children(|ui| {
-                                        ui.select(&mut group.language, &lang_options).w_fill();
-                                    });
-                                    ui.field(tr(lang, "轨道名称", "Track title"))
-                                        .description(tr(
-                                            lang,
-                                            "留空时用所选语言的默认名称。",
-                                            "Defaults to the name of the chosen language.",
-                                        ))
-                                        .children(|ui| {
-                                            ui.text_input(&mut group.title)
-                                                .placeholder(language_title(group.language))
-                                                .icon(IconName::Tag)
-                                                .w_fill();
-                                        });
-                                });
-                                ui.checkbox(
-                                    &mut group.default,
-                                    tr(lang, "设为默认轨", "Set as default track"),
-                                );
-                            });
+                                .muted();
+                        } else {
+                            ui.select(&mut draft.preset, preset_opts).small().w_fill();
                         }
-                    }
+                    });
+            });
+            divider(ui);
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.icon(IconName::FileText)
+                    .size(16)
+                    .text_color(t.muted_foreground);
+                if ui
+                    .switch(
+                        &mut draft.add_subtitle,
+                        tr(lang, "添加字幕", "Add subtitles"),
+                    )
+                    .changed()
+                    && draft.add_subtitle
+                    && draft.groups.is_empty()
+                {
+                    draft.groups.push(empty_subtitle_group());
+                }
+                ui.spacer();
+                if draft.add_subtitle
+                    && ghost_icon(
+                        ui,
+                        IconName::Plus,
+                        tr(lang, "添加字幕轨", "Add subtitle track"),
+                    )
+                {
+                    draft.groups.push(empty_subtitle_group());
                 }
             });
-
-            // ---- 字体 ----
-            ui.container(card_style(&t)).children(|ui| {
-                section_label(ui, tr(lang, "字体", "FONTS"));
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.switch(
-                        &mut draft.add_fonts,
-                        tr(lang, "内嵌字体到视频容器", "Embed fonts into the container"),
-                    );
-                    ui.text(tr(
-                        lang,
-                        "字体作为附件打包进容器，播放器可直接调用；只支持 mkv/mka。",
-                        "Fonts are attached to the container so players can use them; mkv/mka only.",
-                    ))
-                    .text_sm()
-                    .muted();
-                });
-                if draft.add_fonts {
-                    let mut choose_fonts = false;
-                    ui.field(tr(lang, "字体目录", "Font folder"))
-                        .required()
-                        .description(tr(
+            if draft.add_subtitle {
+                let language_options: Vec<_> = (0..LANGUAGES.len())
+                    .map(|index| (index, language_label(lang, index)))
+                    .collect();
+                let mut remove = None;
+                for (index, row) in draft.groups.iter_mut().enumerate() {
+                    ui.key(index, |ui| {
+                        if subtitle_group(ui, lang, index, row, &language_options, workspace_dir) {
+                            remove = Some(index);
+                        }
+                    });
+                }
+                if let Some(index) = remove {
+                    draft.groups.remove(index);
+                }
+            }
+            divider(ui);
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                ui.icon(IconName::FileFont)
+                    .size(16)
+                    .text_color(t.muted_foreground);
+                ui.switch(&mut draft.add_fonts, tr(lang, "内嵌字体", "Embed fonts"));
+            });
+            if draft.add_fonts {
+                ui.field(tr(lang, "字体目录（MKV / MKA）", "Font folder (MKV / MKA)"))
+                    .required()
+                    .children(|ui| {
+                        folder_field(
+                            ui,
                             lang,
-                            "选择存放 ttf/otf/ttc 字体的文件夹，目录下所有字体都会打包。",
-                            "Pick the folder holding the ttf/otf/ttc fonts; every font in it is attached.",
-                        ))
-                        .children(|ui| {
-                            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                                ui.text_input(&mut draft.fonts_dir)
-                                    .placeholder("/path/to/fonts")
-                                    .icon(IconName::FolderOpen)
-                                    .w_fill();
-                                if ui
-                                    .button(tr(lang, "选择文件夹", "Choose folder"))
-                                    .icon(IconName::FolderOpen)
-                                    .small()
-                                    .outline()
-                                    .clicked()
-                                {
-                                    choose_fonts = true;
-                                }
-                            });
-                        });
-                    if choose_fonts {
-                        let start = dialog_start(&expand_home(&draft.fonts_dir), workspace_dir);
-                        ui.show_file_dialog(
+                            &mut draft.fonts_dir,
                             FONTS_FOLDER_DIALOG,
-                            folder_dialog(tr(lang, "选择字体文件夹", "Choose font folder"), &start),
+                            tr(lang, "选择字体目录", "Choose font folder"),
+                            workspace_dir,
+                            &[],
                         );
-                    }
-                    font_list(ui, lang, draft);
-                }
-            });
-
-            ui.container(card_style(&t)).children(|ui| {
-                section_label(ui, tr(lang, "高级选项", "ADVANCED"));
-                ui.column().w_fill().gap(4).children(|ui| {
-                    ui.switch(
-                        &mut draft.overwrite,
-                        tr(
-                            lang,
-                            "允许覆盖已有输出文件",
-                            "Allow overwriting existing outputs",
-                        ),
-                    );
-                    ui.text(tr(
-                        lang,
-                        "默认禁止覆盖；这里的授权只对本次任务生效。",
-                        "Overwrite is off by default; this permission applies to this task only.",
-                    ))
-                    .text_sm()
-                    .muted();
-                });
-            });
+                    });
+                draft.sync_fonts(&expand_home(&draft.fonts_dir));
+                font_list(ui, lang, draft);
+            }
+            divider(ui);
+            ui.checkbox(
+                &mut draft.overwrite,
+                tr(
+                    lang,
+                    "本次允许覆盖已有输出",
+                    "Allow overwriting outputs for this task",
+                ),
+            );
         });
     });
-
-    if add_group {
-        draft.groups.push(empty_subtitle_group());
-        draft.add_subtitle = true;
-    }
-    if let Some(index) = remove_group {
-        draft.groups.remove(index);
-    }
-
-    let (hint, submit_label) = if auto_start {
-        (
-            tr(
-                lang,
-                "加入后会立即开始执行。",
-                "The task starts immediately after being added.",
-            ),
-            tr(lang, "加入并开始", "Add & Start"),
-        )
+    draft.show_checked_files = show_files;
+    let count = if picked > 0 {
+        Some(picked)
     } else {
-        (
-            tr(
-                lang,
-                "加入后停在等待状态，可在任务队列中开始。",
-                "Added as queued; start it from the task queue.",
-            ),
-            tr(lang, "加入队列", "Add to Queue"),
-        )
+        draft.source_count.update(&draft.source, &draft.output)
     };
-    sheet_footer(ui, lang, hint, submit_label, IconName::Plus)
+    let hint = if let Some(count) = count {
+        tf!(
+            lang,
+            "{count} 个输入 → {count} 个输出",
+            "{count} inputs → {count} outputs"
+        )
+    } else if draft.source_count.is_pending() {
+        ui.request_repaint_after(std::time::Duration::from_millis(100));
+        tr(lang, "正在统计输入", "Counting inputs").into()
+    } else {
+        tr(lang, "请选择有效的源路径", "Choose a valid source path").into()
+    };
+    let submit = if auto_start {
+        tr(lang, "加入并开始", "Add & Start")
+    } else {
+        tr(lang, "加入队列", "Add to Queue")
+    };
+    sheet_footer(ui, lang, &hint, submit, IconName::Plus)
 }
 
+fn checked_files(ui: &mut Ui<'_>, files: &[PathBuf], workspace: &Path) {
+    let t = ui.theme();
+    ui.column()
+        .w_fill()
+        .p(8)
+        .gap(4)
+        .rounded(t.radius)
+        .bg(t.surface)
+        .children(|ui| {
+            for path in files {
+                let label = path
+                    .strip_prefix(workspace)
+                    .unwrap_or(path)
+                    .to_string_lossy();
+                ui.row().w_fill().gap(7).items_center().children(|ui| {
+                    ui.icon(IconName::FileVideo)
+                        .size(14)
+                        .text_color(t.muted_foreground);
+                    ui.text(label)
+                        .text_sm()
+                        .w_fill()
+                        .truncate()
+                        .tooltip(path.to_string_lossy());
+                });
+            }
+        });
+}
+
+fn folder_field(
+    ui: &mut Ui<'_>,
+    lang: Lang,
+    value: &mut String,
+    dialog: &str,
+    placeholder: &str,
+    workspace: &Path,
+    suggestions: &[PathBuf],
+) {
+    ui.row().w_fill().gap(5).items_center().children(|ui| {
+        let full_path = value.clone();
+        ui.text_input(value)
+            .placeholder(placeholder)
+            .tooltip(full_path)
+            .small()
+            .w_fill();
+        if !suggestions.is_empty() {
+            let label = tr(lang, "路径建议", "Path suggestions");
+            let button = ui
+                .button(label)
+                .icon(IconName::ChevronDown)
+                .icon_only()
+                .small()
+                .ghost()
+                .tooltip(label)
+                .response();
+            if let Some(Some(path)) = ui.dropdown_menu(&button).children(|ui| {
+                suggestions.iter().find(|path| {
+                    ui.menu_item(suggestion_label(path, value, workspace, lang))
+                        .icon(IconName::Folder)
+                        .clicked()
+                })
+            }) {
+                *value = path.to_string_lossy().into_owned();
+            }
+        }
+        let label = tr(lang, "选择文件夹", "Choose folder");
+        if ghost_icon(ui, IconName::FolderOpen, label) {
+            ui.show_file_dialog(
+                dialog,
+                folder_dialog(label, &dialog_start(&expand_home(value), workspace)),
+            );
+        }
+    });
+}
+
+fn subtitle_group(
+    ui: &mut Ui<'_>,
+    lang: Lang,
+    index: usize,
+    row: &mut SubtitleDraft,
+    languages: &[(usize, &str)],
+    workspace: &Path,
+) -> bool {
+    let t = ui.theme();
+    ui.column()
+        .w_fill()
+        .p(9)
+        .gap(7)
+        .rounded(t.radius)
+        .bg(t.surface)
+        .children(|ui| {
+            let mut remove = false;
+            ui.row().w_fill().gap(6).items_center().children(|ui| {
+                section_label(ui, &tf!(lang, "字幕 {}", "Subtitle {}", index + 1));
+                ui.spacer();
+                remove = ghost_icon(ui, IconName::Trash, tr(lang, "移除字幕", "Remove subtitle"));
+            });
+            ui.checkbox(
+                &mut row.same_name,
+                tr(lang, "按视频文件名匹配", "Match the video filename"),
+            );
+            ui.grid_cols(2).gap(10).children(|ui| {
+                if row.same_name {
+                    ui.field(tr(lang, "同名字幕后缀", "Subtitle suffix"))
+                        .required()
+                        .children(|ui| {
+                            ui.text_input(&mut row.suffix)
+                                .placeholder("zh.srt")
+                                .small()
+                                .w_fill();
+                        });
+                } else {
+                    ui.field(tr(lang, "字幕文件", "Subtitle file"))
+                        .required()
+                        .children(|ui| {
+                            ui.row().w_fill().gap(4).items_center().children(|ui| {
+                                ui.text_input(&mut row.file)
+                                    .placeholder("subtitle.srt")
+                                    .small()
+                                    .w_fill();
+                                let label = tr(lang, "选择字幕文件", "Choose subtitle file");
+                                if ghost_icon(ui, IconName::FolderOpen, label) {
+                                    ui.show_file_dialog(
+                                        subtitle_file_dialog(index),
+                                        FileDialog::open_file()
+                                            .title(label)
+                                            .directory(dialog_start(
+                                                &expand_home(&row.file),
+                                                workspace,
+                                            ))
+                                            .filter(
+                                                tr(lang, "字幕", "Subtitles"),
+                                                &["srt", "ass", "ssa", "vtt", "sub", "idx"],
+                                            ),
+                                    );
+                                }
+                            });
+                        });
+                }
+                ui.field(tr(lang, "语言", "Language")).children(|ui| {
+                    ui.select(&mut row.language, languages).small().w_fill();
+                });
+            });
+            ui.field(tr(lang, "轨道名称", "Track title"))
+                .children(|ui| {
+                    ui.text_input(&mut row.title)
+                        .placeholder(language_title(row.language))
+                        .small()
+                        .w_fill();
+                });
+            ui.checkbox(
+                &mut row.default,
+                tr(lang, "设为默认字幕", "Set as default subtitle"),
+            );
+            remove
+        })
+}
 /// 列出将被打包进视频容器的字体文件。
 fn font_list(ui: &mut Ui<'_>, lang: Lang, draft: &TaskDraft) {
     let t = ui.theme();
@@ -546,13 +427,12 @@ fn font_list(ui: &mut Ui<'_>, lang: Lang, draft: &TaskDraft) {
         .font_medium();
     });
     ui.container(
-        Style::column()
+        cpui::Style::column()
             .w_fill()
             .gap(2)
             .p(8)
             .rounded(t.radius)
-            .bg(t.muted.alpha(0.65))
-            .border(1, t.border),
+            .bg(t.surface),
     )
     .children(|ui| {
         for path in draft.font_files.iter().take(FONT_LIST_LIMIT) {

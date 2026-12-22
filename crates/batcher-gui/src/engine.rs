@@ -4,10 +4,12 @@
 //! 以及正在运行的 ffmpeg 队列。界面层只读这里的数据，并把用户操作转成对这里的调用。
 
 mod execution;
+mod preview;
 mod task;
 mod workspace;
 
-pub use task::SubtitleSpec;
+pub(crate) use task::extract_output;
+pub use task::{SourceCount, SubtitleSpec, TaskSource};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +26,7 @@ use execution::ActiveRun;
 pub struct ProbeResult {
     pub path: PathBuf,
     pub info: Result<MediaInfo, String>,
+    generation: u64,
 }
 
 pub struct Engine {
@@ -40,6 +43,8 @@ pub struct Engine {
     pub probe_errors: HashMap<PathBuf, String>,
     /// 正在探测中的文件，避免重复起进程。
     probing: Vec<PathBuf>,
+    probe_generation: u64,
+    frame_preview: preview::FramePreview,
     runs: HashMap<String, ActiveRun>,
     events_tx: mpsc::Sender<QueueEvent>,
     events_rx: mpsc::Receiver<QueueEvent>,
@@ -63,6 +68,8 @@ impl Engine {
             probes: HashMap::new(),
             probe_errors: HashMap::new(),
             probing: Vec::new(),
+            probe_generation: 0,
+            frame_preview: preview::FramePreview::default(),
             runs: HashMap::new(),
             events_tx,
             events_rx,
@@ -117,6 +124,10 @@ impl Engine {
             .filter(|path| path.is_dir())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
         self.rescan_workspace();
+    }
+
+    pub fn background_pending(&self) -> bool {
+        !self.probing.is_empty() || self.frame_preview.is_pending()
     }
 
     /// 把指定任务写回数据库。先结束对任务的可变借用，再访问 store。

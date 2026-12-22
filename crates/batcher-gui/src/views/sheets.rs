@@ -54,7 +54,12 @@ fn sheet_footer(
         .items_center()
         .justify_between()
         .children(|ui| {
-            ui.text(hint).text_sm().muted();
+            ui.text(hint)
+                .text_sm()
+                .muted()
+                .w_fill()
+                .truncate()
+                .tooltip(hint);
             ui.row().gap(8).items_center().children(|ui| {
                 if ui.button(tr(lang, "取消", "Cancel")).outline().clicked() {
                     action = SheetAction::Cancel;

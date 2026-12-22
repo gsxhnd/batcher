@@ -82,7 +82,7 @@ impl Default for Settings {
             custom_background: None,
             custom_surface: None,
             font_size: default_font_size(),
-            radius: 8,
+            radius: 6,
             spacing: 8,
             compact: false,
             animations: true,
@@ -153,7 +153,7 @@ fn parse_config(text: &str, settings: &mut Settings) {
                     .clamp(10, 20);
             }
             "radius" => {
-                settings.radius = value.parse::<u32>().unwrap_or(8).clamp(4, 16);
+                settings.radius = value.parse::<u32>().unwrap_or(settings.radius).clamp(4, 16);
             }
             "spacing" => {
                 settings.spacing = value
@@ -288,7 +288,7 @@ pub fn themes(settings: &Settings) -> (Theme, Theme) {
 
 pub(crate) fn chrome_color(theme: &Theme) -> Color {
     if theme.is_dark() {
-        theme.surface
+        theme.background.mix(Color::hex(0x000000), 0.12)
     } else {
         theme.muted
     }

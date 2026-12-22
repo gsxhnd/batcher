@@ -38,16 +38,18 @@ pub struct Shell {
     pub detail_tab: usize,
     /// 工作区文件（由 engine.files 与勾选状态合成）。
     pub files: Vec<FileEntry>,
-    pub ws_cursor: usize,
+    pub ws_cursor: Option<usize>,
     pub ws_query: String,
     /// 展开的目录；目录内容只在展开时按需加载。
     pub ws_expanded: HashSet<PathBuf>,
-    pub ws_info_width: f32,
+    pub ws_info_width: Option<f32>,
+    pub ws_show_info: bool,
     /// 工作区目录输入框的内容。
     pub ws_dir_input: String,
     /// 上一次同步进输入框的工作区目录；目录变化时把输入框回填成新路径。
     pub ws_dir_synced: PathBuf,
     pub selected_preset: usize,
+    pub preset_query: String,
     pub delete_preset_target: Option<usize>,
     pub draft: TaskDraft,
     pub extract: ExtractDraft,
@@ -75,16 +77,18 @@ impl Shell {
             selected_task: 0,
             queue_filter: 0,
             queue_query: String::new(),
-            queue_width: 316.0,
+            queue_width: 286.0,
             detail_tab: 0,
             files: Vec::new(),
-            ws_cursor: 0,
+            ws_cursor: None,
             ws_query: String::new(),
             ws_expanded: HashSet::new(),
-            ws_info_width: 284.0,
+            ws_info_width: None,
+            ws_show_info: true,
             ws_dir_input: String::new(),
             ws_dir_synced: PathBuf::new(),
             selected_preset: 0,
+            preset_query: String::new(),
             delete_preset_target: None,
             draft: TaskDraft::new(&workspace, &output),
             extract: ExtractDraft::new(""),
@@ -101,11 +105,15 @@ impl Shell {
     /// 用 engine 当前已加载的文件重建列表，保留仍然存在的勾选状态与光标位置。
     pub fn sync_files(&mut self) {
         let output_dir = self.engine.workspace_dir.join("result");
-        let cursor_path = self.files.get(self.ws_cursor).map(|file| file.path.clone());
-        let previous: Vec<(PathBuf, bool)> = self
+        let cursor_path = self
+            .ws_cursor
+            .and_then(|index| self.files.get(index))
+            .map(|file| file.path.clone());
+        let selected: HashSet<_> = self
             .files
             .iter()
-            .map(|file| (file.path.clone(), file.selected))
+            .filter(|file| file.selected && !file.product)
+            .map(|file| &file.path)
             .collect();
         self.files = self
             .engine
@@ -113,20 +121,12 @@ impl Shell {
             .iter()
             .map(|path| {
                 let mut entry = FileEntry::from_path(path, &output_dir);
-                if let Some((_, selected)) = previous.iter().find(|(p, _)| p == path) {
-                    entry.selected = *selected;
-                }
+                entry.selected = !entry.product && selected.contains(path);
                 entry
             })
             .collect();
-        if let Some(path) = cursor_path
-            && let Some(index) = self.files.iter().position(|file| file.path == path)
-        {
-            self.ws_cursor = index;
-        }
-        if self.ws_cursor >= self.files.len() {
-            self.ws_cursor = self.files.len().saturating_sub(1);
-        }
+        self.ws_cursor =
+            cursor_path.and_then(|path| self.files.iter().position(|file| file.path == path));
     }
 
     /// 切换工作区目录：成功后重新扫描，失败时保留原目录并提示。
@@ -191,7 +191,7 @@ impl App for Shell {
     fn ui(&mut self, ui: &mut Ui<'_>) {
         // 后台线程回报的队列事件与探测结果在这里汇入界面状态。
         self.engine.drain();
-        if self.engine.is_active() {
+        if self.engine.is_active() || self.engine.background_pending() {
             ui.request_repaint_after(std::time::Duration::from_millis(200));
         }
         self.apply_settings_if_needed(ui);

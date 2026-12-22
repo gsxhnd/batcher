@@ -1,57 +1,8 @@
-use std::fmt::Display;
-
 use batcher_core::model::Task;
 use cpui::{Color, IconName, Rect, Sizing, Style, Theme, Ui};
 
-use crate::i18n::Lang;
-use crate::model::{Status, StatusExt};
+use crate::model::Status;
 use crate::settings::{chrome_color, selected_fill};
-
-pub fn card_style(t: &Theme) -> Style {
-    Style::column()
-        .w_fill()
-        .p(12)
-        .gap(10)
-        .bg(t.surface)
-        .border(1, t.border)
-        .rounded(t.radius_lg)
-}
-
-pub fn page_header<'a>(
-    ui: &mut Ui<'a>,
-    title: &str,
-    subtitle: impl Display,
-    actions: impl FnOnce(&mut Ui<'a>),
-) {
-    let t = ui.theme();
-    ui.column().w_fill().children(|ui| {
-        ui.row()
-            .w_fill()
-            .px(16)
-            .py(12)
-            .gap(16)
-            .items_center()
-            .justify_between()
-            .children(|ui| {
-                ui.column().w_fill().min_w(0).gap(3).children(|ui| {
-                    ui.text(title)
-                        .text_size(21.0)
-                        .line_height(25.0)
-                        .font_semibold();
-                    let subtitle = subtitle.to_string();
-                    ui.text(&subtitle)
-                        .w_fill()
-                        .text_sm()
-                        .muted()
-                        .truncate()
-                        .tooltip(&subtitle);
-                });
-                ui.row().gap(8).items_center().children(actions);
-            });
-        ui.container(Style::default().w_fill().h(1).bg(t.border))
-            .children(|_| {});
-    });
-}
 
 pub fn divider(ui: &mut Ui<'_>) {
     let t = ui.theme();
@@ -85,29 +36,6 @@ pub fn nav_item<T: Copy + PartialEq>(
     });
 }
 
-pub fn pill<'a>(ui: &mut Ui<'a>, label: impl Display, color: Color) -> cpui::Response {
-    ui.container(
-        Style::row()
-            .px(8)
-            .py(2)
-            .gap(5)
-            .items_center()
-            .rounded(999)
-            .bg(color.alpha(0.12)),
-    )
-    .children_with_response(|ui| {
-        ui.container(Style::default().w(6).h(6).rounded(3).bg(color))
-            .children(|_| {});
-        ui.text(label).text_sm().text_color(color).font_medium();
-    })
-    .1
-}
-
-pub fn status_pill(ui: &mut Ui<'_>, status: Status, lang: Lang) -> cpui::Response {
-    let color = status.color(&ui.theme());
-    pill(ui, status.label_for(lang), color)
-}
-
 pub fn icon_tile(ui: &mut Ui<'_>, icon: IconName, color: Color, side: f32) -> cpui::Response {
     ui.container(
         Style::row()
@@ -129,16 +57,6 @@ pub fn ghost_icon(ui: &mut Ui<'_>, icon: IconName, tip: &str) -> bool {
         .small()
         .icon(icon)
         .ghost()
-        .icon_only()
-        .tooltip(tip)
-        .clicked()
-}
-
-pub fn outline_icon(ui: &mut Ui<'_>, icon: IconName, tip: &str) -> bool {
-    ui.button(tip)
-        .small()
-        .icon(icon)
-        .outline()
         .icon_only()
         .tooltip(tip)
         .clicked()

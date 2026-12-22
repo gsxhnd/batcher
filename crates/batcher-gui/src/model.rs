@@ -5,8 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
-use batcher_core::media::{MediaInfo, StreamKind as CoreStreamKind};
-use batcher_core::model::{LogLevel as CoreLogLevel, Preset, Task};
+use batcher_core::media::StreamKind as CoreStreamKind;
+use batcher_core::model::{LogLevel as CoreLogLevel, Preset};
 use cpui::{Color, IconName, Theme};
 
 use crate::i18n::{Lang, tr};
@@ -170,18 +170,6 @@ pub fn audio_label(lang: Lang, index: usize) -> &'static str {
 }
 
 /// 预设的图标按编码器区分。
-pub fn preset_icon(preset: &Preset) -> IconName {
-    match preset.codec.as_str() {
-        "libx264" => IconName::Film,
-        "libx265" => IconName::Archive,
-        "h264_videotoolbox" => IconName::Cpu,
-        "hevc_nvenc" => IconName::Zap,
-        "copy" => IconName::Copy,
-        "prores_ks" => IconName::Database,
-        _ => IconName::Smartphone,
-    }
-}
-
 pub fn preset_tags(lang: Lang, preset: &Preset) -> String {
     format!(
         "{} · {}",
@@ -194,34 +182,12 @@ pub use batcher_core::presets::{preset_args as preset_summary, preset_uses_crf};
 
 // ---- 工作区文件 ----
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum FileKind {
-    Video,
-    Product,
-}
-
-impl FileKind {
-    pub fn icon(self) -> IconName {
-        match self {
-            FileKind::Video => IconName::FileVideo,
-            FileKind::Product => IconName::Package,
-        }
-    }
-
-    pub fn color(self, t: &Theme) -> Color {
-        match self {
-            FileKind::Video => t.accent,
-            FileKind::Product => t.success,
-        }
-    }
-}
-
 /// 工作区里的一个文件。探测信息不放在这里，由 engine 的缓存按路径提供。
 #[derive(Clone)]
 pub struct FileEntry {
     pub path: PathBuf,
     pub name: String,
-    pub kind: FileKind,
+    pub size: Option<u64>,
     pub selected: bool,
     /// 是否位于输出目录（result/）下：只能查看，不能作为任务源。
     pub product: bool,
@@ -237,11 +203,7 @@ impl FileEntry {
         Self {
             path: path.to_path_buf(),
             name,
-            kind: if product {
-                FileKind::Product
-            } else {
-                FileKind::Video
-            },
+            size: path.metadata().ok().map(|metadata| metadata.len()),
             selected: false,
             product,
         }
@@ -267,37 +229,6 @@ pub fn stream_kind_icon(kind: CoreStreamKind) -> IconName {
         CoreStreamKind::Subtitle => IconName::FileText,
         CoreStreamKind::Attachment => IconName::FileFont,
         _ => IconName::File,
-    }
-}
-
-pub fn stream_kind_color(kind: CoreStreamKind, t: &Theme) -> Color {
-    match kind {
-        CoreStreamKind::Video => t.accent,
-        CoreStreamKind::Audio => Color::hex(0x0ea5e9),
-        CoreStreamKind::Subtitle => t.warning,
-        CoreStreamKind::Attachment => t.success,
-        _ => t.muted_foreground,
-    }
-}
-
-/// 流清单标题里的类型统计，例如 `视频 1 · 音频 2 · 字幕 1`。
-pub fn stream_kind_counts(lang: Lang, info: &MediaInfo) -> String {
-    let mut parts = Vec::new();
-    for kind in [
-        CoreStreamKind::Video,
-        CoreStreamKind::Audio,
-        CoreStreamKind::Subtitle,
-        CoreStreamKind::Attachment,
-    ] {
-        let n = info.streams_of(kind).count();
-        if n > 0 {
-            parts.push(format!("{} {n}", stream_kind_label(lang, kind)));
-        }
-    }
-    if parts.is_empty() {
-        tr(lang, "无流信息", "No streams").to_string()
-    } else {
-        parts.join(" · ")
     }
 }
 
@@ -380,6 +311,9 @@ pub struct SubtitleDraft {
 }
 
 pub struct TaskDraft {
+    pub checked_files: Vec<PathBuf>,
+    pub show_checked_files: bool,
+    pub source_count: crate::engine::SourceCount,
     pub source: String,
     pub output: String,
     pub queue_name: String,
@@ -404,6 +338,9 @@ impl TaskDraft {
     pub fn new(source: &str, output: &str) -> Self {
         Self {
             source: source.to_string(),
+            checked_files: Vec::new(),
+            show_checked_files: true,
+            source_count: crate::engine::SourceCount::default(),
             output: output.to_string(),
             queue_name: String::new(),
             preset: 0,
@@ -455,20 +392,4 @@ impl ExtractDraft {
             overwrite: false,
         }
     }
-}
-
-/// 任务是否属于「进行中」筛选。
-pub fn is_active(task: &Task) -> bool {
-    matches!(
-        task.status,
-        Status::Running | Status::Paused | Status::Queued
-    )
-}
-
-/// 任务是否已经结束。
-pub fn is_finished(task: &Task) -> bool {
-    matches!(
-        task.status,
-        Status::Done | Status::Failed | Status::Skipped | Status::Cancelled
-    )
 }

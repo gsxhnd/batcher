@@ -17,7 +17,7 @@ use batcher_core::store::Store;
 use cpui::{App, Context, Offscreen, Theme, Ui, Window};
 
 use crate::app::{EXTRACT_TASK, NEW_TASK, SHORTCUTS, Shell, empty_subtitle_group};
-use crate::engine::{Engine, SubtitleSpec};
+use crate::engine::{Engine, SubtitleSpec, TaskSource};
 use crate::i18n::Lang;
 use crate::model::Page;
 use crate::settings;
@@ -218,7 +218,7 @@ fn build_shell_with(with_tasks: bool) -> Shell {
     };
     let first = engine
         .create_task(
-            workspace.to_str().unwrap(),
+            TaskSource::Path(workspace.to_str().unwrap()),
             workspace.join("result").to_str().unwrap(),
             "电影批处理",
             0,
@@ -231,7 +231,7 @@ fn build_shell_with(with_tasks: bool) -> Shell {
         .unwrap();
     engine
         .create_task(
-            workspace.join("ep02.mp4").to_str().unwrap(),
+            TaskSource::Path(workspace.join("ep02.mp4").to_str().unwrap()),
             workspace.join("result").to_str().unwrap(),
             "纪录片",
             1,
@@ -330,9 +330,29 @@ fn snapshots_render_every_page() {
 
     shell.detail_tab = 0;
     render(&mut shell, light, "queue-light");
+    shell.selected_task = 1;
+    shell.detail_tab = 2;
+    render(&mut shell, dark, "queue-failed-dark");
+    shell.selected_task = 0;
+    shell.detail_tab = 0;
 
     shell.page = Page::Workspace;
+    let preview_file = shell.files[0].path.clone();
+    shell.ws_cursor = Some(0);
+    shell
+        .files
+        .iter_mut()
+        .take(2)
+        .for_each(|file| file.selected = true);
+    shell.engine.request_preview(&preview_file);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while shell.engine.preview(&preview_file).is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        shell.engine.drain();
+    }
+    assert!(matches!(shell.engine.preview(&preview_file), Some(Some(_))));
     render(&mut shell, dark, "workspace-dark");
+    render(&mut shell, light, "workspace-light");
 
     shell.page = Page::Presets;
     render(&mut shell, dark, "presets-dark");
@@ -366,6 +386,18 @@ fn snapshots_render_every_page() {
         1000.0,
         640.0,
     );
+    shell.settings.font_size = 20;
+    let (_, large_type) = settings::themes(&shell.settings);
+    render_at_size(
+        &mut shell,
+        large_type,
+        "workspace-large-type",
+        1000.0,
+        640.0,
+    );
+    shell.page = Page::Queue;
+    render_at_size(&mut shell, large_type, "queue-large-type", 1000.0, 640.0);
+    shell.settings.font_size = 13;
     shell.settings.lang = Lang::Zh;
 
     shell.page = Page::Queue;
@@ -376,8 +408,16 @@ fn snapshots_render_every_page() {
     empty.page = Page::Workspace;
     render(&mut empty, dark, "empty-workspace-dark");
 
+    shell.draft.checked_files = shell
+        .files
+        .iter()
+        .filter(|file| file.selected)
+        .map(|file| file.path.clone())
+        .collect();
     render_dialog(shell, dark, NEW_TASK, "new-task-dark");
-    render_dialog(build_shell(), dark, EXTRACT_TASK, "extract-dark");
+    let mut extract = build_shell();
+    extract.extract.source = extract.files[0].path.to_string_lossy().into_owned();
+    render_dialog(extract, dark, EXTRACT_TASK, "extract-dark");
     render_dialog(build_shell(), dark, SHORTCUTS, "shortcuts-dark");
 
     // 新建任务表单：展开字幕与字体，核对多条字幕流和字体清单的排版。

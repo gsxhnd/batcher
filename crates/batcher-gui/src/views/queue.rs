@@ -4,56 +4,39 @@ mod detail;
 mod list;
 
 use crate::app::{DELETE_TASK, Shell};
-use crate::components::{outline_icon, page_header};
+use crate::components::{ghost_icon, primary_icon, search_input};
 use crate::i18n::tr;
-use crate::model::is_active;
-use crate::tf;
 use batcher_core::command::format_command;
 use batcher_core::model::Task;
 use cpui::{IconName, Ui};
 use detail::{DetailAction, queue_detail};
-use list::{empty_queue, queue_list, queue_overview};
+use list::{empty_queue, queue_filters, queue_list, visible_tasks};
 
 impl Shell {
     pub fn queue_page(&mut self, ui: &mut Ui<'_>) {
         let lang = self.settings.lang;
-        let active = self
-            .engine
-            .tasks
-            .iter()
-            .filter(|task| is_active(task))
-            .count();
-        let total = self.engine.tasks.len();
         let mut open_new = false;
         let mut refresh = false;
-        page_header(
-            ui,
-            tr(lang, "任务队列", "Task Queue"),
-            tf!(
-                lang,
-                "{total} 个任务 · {active} 个活动",
-                "{total} tasks · {active} active"
-            ),
-            |ui| {
-                if outline_icon(
-                    ui,
-                    IconName::Refresh,
-                    tr(lang, "从数据库重新加载", "Reload from database"),
-                ) {
-                    refresh = true;
-                }
-                if total > 0
-                    && ui
-                        .button(tr(lang, "新建任务", "New Task"))
-                        .icon(IconName::Plus)
-                        .primary()
-                        .small()
-                        .clicked()
-                {
-                    open_new = true;
-                }
-            },
-        );
+        let narrow = ui.window_size().0 < 1100.0;
+        super::chrome::toolbar(ui, lang, |ui| {
+            queue_filters(ui, lang, &self.engine.tasks, &mut self.queue_filter);
+            ui.spacer();
+            ui.row()
+                .w(if narrow { 142.0 } else { 176.0 })
+                .children(|ui| {
+                    search_input(
+                        ui,
+                        &mut self.queue_query,
+                        tr(lang, "搜索任务…", "Search tasks…"),
+                    );
+                });
+            refresh = ghost_icon(
+                ui,
+                IconName::Refresh,
+                tr(lang, "从数据库重新加载", "Reload from database"),
+            );
+            open_new = primary_icon(ui, IconName::Plus, tr(lang, "新建任务", "New Task"));
+        });
         if refresh {
             self.refresh();
             ui.toast(tr(lang, "已从数据库重新加载", "Reloaded from database"))
@@ -64,10 +47,9 @@ impl Shell {
         }
 
         if self.engine.tasks.is_empty() {
-            empty_queue(self, ui, lang);
+            super::chrome::content_pane(ui, |ui| empty_queue(self, ui, lang));
             return;
         }
-        queue_overview(ui, lang, &self.engine.tasks);
 
         let mut action = DetailAction::None;
         let detail_id;
@@ -82,28 +64,62 @@ impl Shell {
                 ..
             } = self;
             let tasks_ref: &[Task] = engine.tasks.as_slice();
-            let selected_now = (*selected_task).min(tasks_ref.len().saturating_sub(1));
+            let visible = visible_tasks(tasks_ref, queue_query, *queue_filter);
+            let selected_now = visible
+                .contains(selected_task)
+                .then_some(*selected_task)
+                .or_else(|| visible.first().copied());
             let mut selected_next = selected_now;
             let mut width = *queue_width;
-            ui.row().fill().min_h(0).children(|ui| {
-                ui.resizable(&mut width)
-                    .min(268.0)
-                    .max(420.0)
-                    .min_rest(470.0)
-                    .first(|ui| {
-                        if let Some(next) =
-                            queue_list(ui, lang, tasks_ref, queue_query, queue_filter, selected_now)
-                        {
-                            selected_next = next;
-                        }
-                    })
-                    .second(|ui| {
-                        action = queue_detail(ui, lang, &tasks_ref[selected_now], detail_tab);
-                    });
+            super::chrome::content_pane(ui, |ui| {
+                ui.row().fill().min_h(0).children(|ui| {
+                    ui.resizable(&mut width)
+                        .min(228.0)
+                        .max(380.0)
+                        .min_rest(425.0)
+                        .first(|ui| {
+                            if let Some(next) = queue_list(
+                                ui,
+                                lang,
+                                tasks_ref,
+                                &visible,
+                                selected_now.unwrap_or(usize::MAX),
+                            ) {
+                                selected_next = Some(next);
+                            }
+                        })
+                        .second(|ui| {
+                            if let Some(index) = selected_now {
+                                let task = &tasks_ref[index];
+                                ui.key(("queue-detail", &task.id), |ui| {
+                                    action = queue_detail(ui, lang, task, detail_tab);
+                                });
+                            } else {
+                                ui.column()
+                                    .fill()
+                                    .items_center()
+                                    .justify_center()
+                                    .p(16)
+                                    .children(|ui| {
+                                        ui.empty(tr(lang, "没有可显示的任务", "No task to show"));
+                                    });
+                            }
+                        });
+                });
             });
             *queue_width = width;
-            *selected_task = selected_next;
-            detail_id = tasks_ref.get(selected_now).map(|task| task.id.clone());
+            if let Some(next) = selected_next {
+                if next != *selected_task {
+                    *detail_tab = if tasks_ref[next].status == batcher_core::model::Status::Failed {
+                        2
+                    } else {
+                        0
+                    };
+                    ui.request_repaint();
+                }
+                *selected_task = next;
+            }
+            detail_id = selected_now.map(|index| tasks_ref[index].id.clone());
         }
 
         match action {
@@ -133,6 +149,26 @@ impl Shell {
             DetailAction::Delete => {
                 self.delete_target = detail_id;
                 ui.open_dialog(DELETE_TASK);
+            }
+            DetailAction::OpenOutput => {
+                if let Some(task) = detail_id.as_deref().and_then(|id| self.engine.task(id)) {
+                    let output = std::path::Path::new(&task.output);
+                    let directory = if output.is_dir() {
+                        Some(output)
+                    } else {
+                        output.parent().filter(|path| path.is_dir())
+                    };
+                    if let Some(directory) = directory {
+                        super::workspace::open_in_file_manager(directory, ui, lang);
+                    } else {
+                        ui.toast(tr(
+                            lang,
+                            "输出目录尚不存在",
+                            "Output folder does not exist yet",
+                        ))
+                        .warning();
+                    }
+                }
             }
             DetailAction::None => {}
         }

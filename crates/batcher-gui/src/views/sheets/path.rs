@@ -1,6 +1,6 @@
 use crate::i18n::{Lang, tr};
 use crate::model::TaskDraft;
-use cpui::{FileDialog, IconName, Ui};
+use cpui::FileDialog;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn expand_home(raw: &str) -> PathBuf {
@@ -142,40 +142,6 @@ pub(crate) fn suggestion_label(
     path.file_name()
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
-}
-
-pub(crate) fn dir_suggestion_row(
-    ui: &mut Ui<'_>,
-    lang: Lang,
-    suggestions: &[PathBuf],
-    current_input: &str,
-    workspace_dir: &Path,
-) -> Option<PathBuf> {
-    if suggestions.is_empty() {
-        return None;
-    }
-    let mut chosen = None;
-    let muted = ui.theme().muted_foreground;
-    ui.row().w_fill().gap(6).items_center().children(|ui| {
-        ui.icon(IconName::Info).size(12).text_color(muted);
-        ui.text(tr(lang, "智能提示", "Suggestions"))
-            .text_sm()
-            .muted();
-        for path in suggestions.iter().take(4) {
-            let label = suggestion_label(path, current_input, workspace_dir, lang);
-            if ui
-                .button(label)
-                .icon(IconName::Folder)
-                .small()
-                .ghost()
-                .tooltip(path.to_string_lossy().into_owned())
-                .clicked()
-            {
-                chosen = Some(path.clone());
-            }
-        }
-    });
-    chosen
 }
 
 /// 源对应的默认输出目录：目录源是 `<源>/result`，单个文件是 `<文件所在目录>/result`。

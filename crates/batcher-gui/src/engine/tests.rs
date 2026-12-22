@@ -33,7 +33,7 @@ fn rejects_gui_batch_and_extraction_that_would_overwrite_the_source() {
     let path = input.to_str().unwrap();
     let batch_error = engine
         .create_task(
-            path,
+            TaskSource::Path(path),
             path,
             "任务",
             0,
@@ -68,7 +68,7 @@ fn same_name_subtitles_resolve_per_video_and_fonts_are_attached() {
 
     let id = engine
         .create_task(
-            dir.to_str().unwrap(),
+            TaskSource::Path(dir.to_str().unwrap()),
             output.to_str().unwrap(),
             "队列",
             0,
@@ -105,7 +105,7 @@ fn subtitle_and_font_options_are_validated() {
 
     let no_subtitle = engine
         .create_task(
-            source,
+            TaskSource::Path(source),
             output,
             "队列",
             0,
@@ -120,7 +120,7 @@ fn subtitle_and_font_options_are_validated() {
 
     let empty_suffix = engine
         .create_task(
-            source,
+            TaskSource::Path(source),
             output,
             "队列",
             0,
@@ -135,7 +135,7 @@ fn subtitle_and_font_options_are_validated() {
 
     let two_defaults = engine
         .create_task(
-            source,
+            TaskSource::Path(source),
             output,
             "队列",
             0,
@@ -150,7 +150,7 @@ fn subtitle_and_font_options_are_validated() {
 
     let missing_font = engine
         .create_task(
-            source,
+            TaskSource::Path(source),
             output,
             "队列",
             0,
@@ -167,7 +167,7 @@ fn subtitle_and_font_options_are_validated() {
     fs::write(&mp4, b"video").unwrap();
     let wrong_container = engine
         .create_task(
-            mp4.to_str().unwrap(),
+            TaskSource::Path(mp4.to_str().unwrap()),
             output,
             "队列",
             0,
@@ -275,4 +275,64 @@ fn workspace_loads_only_root_until_directory_expands() {
             .files
             .contains(&clips.join("b.mkv"))
     );
+}
+
+#[test]
+fn checked_sources_enqueue_only_the_list_even_across_directories() {
+    let (mut engine, dir) = test_engine("checked-inputs");
+    let nested = dir.join("nested");
+    fs::create_dir(&nested).unwrap();
+    let files = [dir.join("selected.mkv"), nested.join("also-selected.mkv")];
+    for file in files
+        .iter()
+        .cloned()
+        .chain([dir.join("unchecked.mkv"), nested.join("unchecked.mkv")])
+    {
+        fs::write(file, b"video").unwrap();
+    }
+    let output = dir.join("output.v1");
+    let make_source = || TaskSource::Checked {
+        workspace: dir.to_str().unwrap(),
+        files: &files,
+    };
+    let id = engine
+        .create_task(
+            make_source(),
+            output.to_str().unwrap(),
+            "勾选测试",
+            0,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+    let stored = engine.store.list_tasks().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, id);
+    assert_eq!(stored[0].commands.len(), files.len());
+    for (argv, input) in stored[0].commands.iter().zip(&files) {
+        assert!(
+            argv.windows(2)
+                .any(|pair| pair[0] == "-i" && pair[1] == input.to_string_lossy())
+        );
+        assert!(PathBuf::from(argv.last().unwrap()).starts_with(&output));
+    }
+    fs::remove_file(&files[1]).unwrap();
+    let error = engine
+        .create_task(
+            make_source(),
+            output.to_str().unwrap(),
+            "勾选测试",
+            0,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            false,
+        )
+        .unwrap_err();
+    assert!(error.contains("also-selected.mkv"));
+    assert_eq!(engine.store.list_tasks().unwrap().len(), 1);
 }

@@ -2,14 +2,14 @@ use std::path::PathBuf;
 
 use batcher_core::model::{Preset, Status};
 
-use crate::engine::SubtitleSpec;
+use crate::engine::{SubtitleSpec, TaskSource};
 use crate::model::{Page, language_code, language_title};
 
 use super::Shell;
 
 impl Shell {
     /// 把表单内容交给 engine 建任务；按设置决定是否立即开始。
-    pub(super) fn enqueue_from_draft(&mut self) -> Result<bool, String> {
+    pub(super) fn enqueue_from_draft(&mut self, ui: &mut cpui::Ui<'_>) -> Result<bool, String> {
         let subtitles: Vec<SubtitleSpec> = self
             .draft
             .groups
@@ -35,8 +35,16 @@ impl Shell {
         } else {
             Vec::new()
         };
+        let source = if self.draft.checked_files.is_empty() {
+            TaskSource::Path(&self.draft.source)
+        } else {
+            TaskSource::Checked {
+                workspace: &self.draft.source,
+                files: &self.draft.checked_files,
+            }
+        };
         let id = self.engine.create_task(
-            &self.draft.source,
+            source,
             &self.draft.output,
             &self.draft.queue_name,
             self.draft.preset,
@@ -51,14 +59,10 @@ impl Shell {
         self.queue_query.clear();
         self.detail_tab = 0;
         self.page = Page::Queue;
-        if self.settings.auto_start {
-            self.engine.start(&id)?;
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(self.start_added_task(ui, &id))
     }
 
-    pub(super) fn enqueue_extract(&mut self) -> Result<(), String> {
+    pub(super) fn enqueue_extract(&mut self, ui: &mut cpui::Ui<'_>) -> Result<bool, String> {
         let id = self.engine.create_extract_task(
             &self.extract.source,
             "",
@@ -70,10 +74,28 @@ impl Shell {
         self.selected_task = self.engine.tasks.len().saturating_sub(1);
         self.detail_tab = 0;
         self.page = Page::Queue;
-        if self.settings.auto_start {
-            self.engine.start(&id)?;
+        self.queue_filter = 0;
+        self.queue_query.clear();
+        Ok(self.start_added_task(ui, &id))
+    }
+
+    fn start_added_task(&mut self, ui: &mut cpui::Ui<'_>, id: &str) -> bool {
+        if !self.settings.auto_start {
+            return false;
         }
-        Ok(())
+        match self.engine.start(id) {
+            Ok(()) => true,
+            Err(error) => {
+                let lang = self.settings.lang;
+                ui.toast(crate::tf!(
+                    lang,
+                    "已入队，但启动失败：{error}",
+                    "Queued, but could not start: {error}"
+                ))
+                .danger();
+                false
+            }
+        }
     }
 
     /// 预设页：新建一条自定义预设。

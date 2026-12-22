@@ -1,306 +1,244 @@
-use crate::components::{divider, icon_tile, pill, section_label};
+use crate::components::{divider, section_label};
+use crate::engine::Engine;
 use crate::i18n::{Lang, tr};
-use crate::model::{
-    FileEntry, stream_kind_color, stream_kind_counts, stream_kind_icon, stream_kind_label,
-};
+use crate::model::{FileEntry, stream_kind_icon, stream_kind_label};
 use crate::tf;
-use batcher_core::media::{MediaInfo, format_bitrate, format_size};
-use cpui::{IconName, Style, Ui};
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use batcher_core::media::{MediaInfo, StreamKind, format_bitrate, format_size};
+use cpui::{IconName, Sizing, Style, Ui};
 
-pub(super) fn info_panel(
-    ui: &mut Ui<'_>,
-    lang: Lang,
-    workspace_dir: &Path,
-    files: &[FileEntry],
-    cursor: Option<usize>,
-    probes: &HashMap<PathBuf, MediaInfo>,
-    probe_errors: &HashMap<PathBuf, String>,
-    probing: &[&PathBuf],
-) {
+pub(super) fn info_panel(ui: &mut Ui<'_>, lang: Lang, file: Option<&FileEntry>, engine: &Engine) {
     let t = ui.theme();
-    let selected: Vec<usize> = files
-        .iter()
-        .enumerate()
-        .filter(|(_, file)| file.selected && !file.product)
-        .map(|(i, _)| i)
-        .collect();
-    let using_selection = !selected.is_empty();
-    let targets: Vec<usize> = if using_selection {
-        selected.iter().copied().take(2).collect()
-    } else {
-        cursor.into_iter().collect()
-    };
-    let n = selected.len();
-    let extra = if using_selection {
-        selected.len().saturating_sub(targets.len())
-    } else {
-        0
-    };
-
-    ui.column().w_fill().h_fill().bg(t.surface).children(|ui| {
-        ui.row()
-            .w_fill()
-            .px(14)
-            .py(11)
-            .gap(8)
-            .items_center()
-            .justify_between()
-            .children(|ui| {
-                ui.row().gap(9).items_center().children(|ui| {
-                    icon_tile(ui, IconName::Info, t.muted_foreground, 26.0);
-                    ui.text(tr(lang, "文件信息", "File Info"))
-                        .text_sm()
-                        .font_semibold();
-                });
-                if using_selection {
-                    pill(ui, tf!(lang, "已选 {n}", "{n} selected"), t.accent);
-                } else {
-                    pill(ui, tr(lang, "当前文件", "Current file"), t.muted_foreground);
-                }
-            });
-        divider(ui);
-        ui.scroll().fill().children(|ui| {
-            ui.column().w_fill().p(14).gap(14).children(|ui| {
-                if targets.is_empty() {
-                    ui.column().w_fill().items_center().pt(48).children(|ui| {
-                        ui.empty(tr(lang, "没有可显示的文件", "No file to show"))
-                            .icon(IconName::FileVideo)
-                            .description(tr(
-                                lang,
-                                "在左侧选择一个文件查看媒体信息",
-                                "Choose a file on the left to view media info",
-                            ));
+    ui.column()
+        .fill()
+        .min_w(0)
+        .min_h(0)
+        .bg(t.surface)
+        .children(|ui| {
+            let Some(file) = file else {
+                ui.column()
+                    .fill()
+                    .p(16)
+                    .items_center()
+                    .justify_center()
+                    .children(|ui| {
+                        ui.empty(tr(lang, "没有可查看的文件", "No file to show"))
+                            .icon(IconName::FileVideo);
                     });
-                }
-                for (pos, idx) in targets.iter().copied().enumerate() {
-                    if pos > 0 {
-                        divider(ui);
-                    }
-                    let file = &files[idx];
-                    // 多选时每个文件各自拥有一棵子树，避免不同文件的流清单 key 冲突。
-                    ui.key(idx, |ui| {
-                        if let Some(info) = probes.get(&file.path) {
-                            file_info(ui, lang, workspace_dir, file, info);
-                        } else if let Some(error) = probe_errors.get(&file.path) {
-                            file_header(ui, lang, workspace_dir, file);
-                            ui.row()
-                                .w_fill()
-                                .gap(8)
-                                .items_start()
-                                .p(10)
-                                .rounded(t.radius)
-                                .bg(t.danger.alpha(0.08))
-                                .border(1, t.danger.alpha(0.25))
-                                .children(|ui| {
-                                    ui.icon(IconName::Warning).size(14).text_color(t.danger);
-                                    ui.text(format!(
-                                        "{}: {error}",
-                                        tr(lang, "探测失败", "Probe failed")
-                                    ))
-                                    .text_sm()
-                                    .text_color(t.danger)
-                                    .w_fill();
-                                });
+                return;
+            };
+            let info = engine.probes.get(&file.path);
+            let probe_error = engine.probe_errors.get(&file.path);
+            ui.key(&file.path, |ui| {
+                ui.scroll().fill().children(|ui| {
+                    ui.column().w_fill().p(14).gap(11).children(|ui| {
+                        let height = if ui.window_size().1 < 700.0 {
+                            126.0
                         } else {
-                            file_header(ui, lang, workspace_dir, file);
-                            let is_probing = probing.iter().any(|path| **path == file.path);
-                            ui.row()
+                            150.0
+                        };
+                        match engine.preview(&file.path) {
+                            Some(Some(bitmap)) => {
+                                ui.column()
+                                    .w_fill()
+                                    .h(height)
+                                    .overflow_hidden()
+                                    .rounded(t.radius)
+                                    .bg(cpui::Color::hex(0x151719))
+                                    .children(|ui| {
+                                        ui.image(bitmap).size(Sizing::FILL, height).alt(tr(
+                                            lang,
+                                            "影片静帧",
+                                            "Video still",
+                                        ));
+                                        if let Some(info) = info {
+                                            ui.container(
+                                                Style::row()
+                                                    .absolute()
+                                                    .right(7)
+                                                    .bottom(7)
+                                                    .px(5)
+                                                    .py(2)
+                                                    .rounded(t.radius_sm)
+                                                    .bg(cpui::Color::hex(0x101415).alpha(0.80)),
+                                            )
+                                            .children(
+                                                |ui| {
+                                                    ui.text(info.duration_text())
+                                                        .text_sm()
+                                                        .text_color(cpui::Color::hex(0xfaf9f5))
+                                                        .tabular_nums(true);
+                                                },
+                                            );
+                                        }
+                                    });
+                            }
+                            Some(None) => preview_placeholder(
+                                ui,
+                                height,
+                                tr(lang, "无法显示影片静帧", "Video still unavailable"),
+                            ),
+                            None if probe_error.is_some() => preview_placeholder(
+                                ui,
+                                height,
+                                tr(lang, "没有可用的预览", "No preview available"),
+                            ),
+                            None => {
+                                ui.skeleton()
+                                    .w_fill()
+                                    .h(height)
+                                    .rounded(t.radius)
+                                    .children(|_| {});
+                            }
+                        }
+                        ui.column().w_fill().gap(4).children(|ui| {
+                            ui.text(&file.name)
+                                .font_semibold()
                                 .w_fill()
-                                .gap(8)
-                                .items_center()
-                                .px(10)
-                                .py(9)
-                                .rounded(t.radius)
-                                .bg(t.muted.alpha(0.5))
-                                .children(|ui| {
-                                    if is_probing {
-                                        ui.spinner().size(12);
-                                    }
-                                    ui.text(if is_probing {
-                                        tr(lang, "正在探测…", "Probing…")
-                                    } else {
-                                        tr(lang, "稍候…", "Waiting…")
-                                    })
-                                    .text_sm()
-                                    .muted();
-                                });
+                                .truncate()
+                                .tooltip(file.path.to_string_lossy());
+                            let format = info
+                                .and_then(|info| info.format.split(',').next())
+                                .filter(|name| !name.is_empty());
+                            let size =
+                                format_size(file.size.or_else(|| info.and_then(|info| info.size)));
+                            let summary =
+                                format.map_or(size.clone(), |format| format!("{format} · {size}"));
+                            ui.text(summary).text_sm().muted().w_fill().truncate();
+                        });
+                        divider(ui);
+                        if let Some(info) = info {
+                            media_details(ui, lang, info);
+                        } else if let Some(error) = probe_error {
+                            ui.text(tf!(lang, "探测失败：{error}", "Probe failed: {error}"))
+                                .text_sm()
+                                .text_color(t.danger)
+                                .w_fill();
+                        } else {
+                            for width in [130.0, 176.0, 116.0] {
+                                ui.skeleton()
+                                    .w(width)
+                                    .h(12)
+                                    .rounded(t.radius_sm)
+                                    .children(|_| {});
+                            }
                         }
                     });
-                }
-                if extra > 0 {
-                    ui.row()
-                        .w_fill()
-                        .gap(6)
-                        .items_center()
-                        .px(10)
-                        .py(7)
-                        .rounded(t.radius)
-                        .bg(t.muted.alpha(0.5))
-                        .children(|ui| {
-                            ui.icon(IconName::Info)
-                                .size(12)
-                                .text_color(t.muted_foreground);
-                            ui.text(tf!(
-                                lang,
-                                "另有 {extra} 个已选文件未展开",
-                                "{extra} more selected file(s) not expanded"
-                            ))
-                            .text_sm()
-                            .muted();
-                        });
-                }
-            });
-        });
-    });
-}
-
-fn file_header(ui: &mut Ui<'_>, lang: Lang, workspace_dir: &Path, file: &FileEntry) {
-    let t = ui.theme();
-    let ext = file
-        .path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_uppercase();
-    let relative = file.path.strip_prefix(workspace_dir).unwrap_or(&file.path);
-    let folder = relative
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(|parent| parent.to_string_lossy().into_owned());
-    ui.row().w_fill().gap(10).items_start().children(|ui| {
-        icon_tile(ui, file.kind.icon(), file.kind.color(&t), 32.0);
-        ui.column().w_fill().min_w(0).gap(3).children(|ui| {
-            ui.row().w_fill().gap(6).items_center().children(|ui| {
-                ui.text(file.name.as_str())
-                    .text_sm()
-                    .font_semibold()
-                    .w_fill()
-                    .truncate()
-                    .tooltip(file.path.to_string_lossy().into_owned());
-                if file.product {
-                    pill(ui, tr(lang, "产物", "Output"), t.success);
-                }
-                if !ext.is_empty() {
-                    ui.container(Style::row().px(6).py(1).rounded(t.radius_sm).bg(t.muted))
-                        .children(|ui| {
-                            ui.text(ext).text_sm().muted().font_medium();
-                        });
-                }
-            });
-            let location = match folder {
-                Some(dir) => dir,
-                None => tr(lang, "工作区根目录", "Workspace root").to_string(),
-            };
-            ui.text(location)
-                .text_sm()
-                .muted()
-                .w_fill()
-                .truncate()
-                .line_height(18.0);
-        });
-    });
-}
-
-fn stat_card(ui: &mut Ui<'_>, label: &str, value: String) {
-    let t = ui.theme();
-    ui.container(
-        Style::column()
-            .w_fill()
-            .min_w(0)
-            .gap(2)
-            .px(10)
-            .py(8)
-            .rounded(t.radius)
-            .bg(t.muted.alpha(0.5))
-            .border(1, t.border),
-    )
-    .children(|ui| {
-        ui.text(label).text_sm().muted();
-        ui.text(value.as_str())
-            .text_sm()
-            .font_medium()
-            .w_fill()
-            .truncate()
-            .tooltip(value.as_str());
-    });
-}
-
-fn file_info(
-    ui: &mut Ui<'_>,
-    lang: Lang,
-    workspace_dir: &Path,
-    file: &FileEntry,
-    info: &MediaInfo,
-) {
-    let t = ui.theme();
-    file_header(ui, lang, workspace_dir, file);
-    ui.grid_cols(2).gap(8).children(|ui| {
-        stat_card(ui, tr(lang, "时长", "Duration"), info.duration_text());
-        stat_card(ui, tr(lang, "大小", "Size"), format_size(info.size));
-        stat_card(
-            ui,
-            tr(lang, "总体码率", "Bitrate"),
-            format_bitrate(info.bit_rate),
-        );
-        stat_card(
-            ui,
-            tr(lang, "封装", "Container"),
-            if info.format.is_empty() {
-                "—".to_string()
-            } else {
-                info.format.clone()
-            },
-        );
-    });
-    let stream_count = info.streams.len();
-    section_label(
-        ui,
-        &tf!(
-            lang,
-            "流清单 · {stream_count} 条 · {}",
-            "STREAMS · {stream_count} · {}",
-            stream_kind_counts(lang, info)
-        ),
-    );
-    ui.column().w_fill().gap(6).children(|ui| {
-        for (i, stream) in info.streams.iter().enumerate() {
-            let kind = stream
-                .kind
-                .unwrap_or(batcher_core::media::StreamKind::Other);
-            let color = stream_kind_color(kind, &t);
-            ui.key(("stream", i), |ui| {
-                ui.container(
-                    Style::column()
-                        .w_fill()
-                        .gap(3)
-                        .px(10)
-                        .py(8)
-                        .rounded(t.radius_sm)
-                        .bg(color.alpha(0.07))
-                        .border(1, color.alpha(0.28)),
-                )
-                .children(|ui| {
-                    ui.row().w_fill().gap(8).items_center().children(|ui| {
-                        ui.icon(stream_kind_icon(kind)).size(14).text_color(color);
-                        ui.text(stream.headline())
-                            .text_sm()
-                            .font_semibold()
-                            .w_fill()
-                            .truncate();
-                        pill(ui, stream_kind_label(lang, kind), color);
-                    });
-                    let spec = stream.spec_line();
-                    if !spec.is_empty() {
-                        ui.text(spec).text_sm().muted().w_fill().line_height(18.0);
-                    }
-                    let meta = stream.meta_line();
-                    if !meta.is_empty() {
-                        ui.text(meta).text_sm().muted().w_fill().line_height(18.0);
-                    }
                 });
             });
+        });
+}
+
+fn preview_placeholder(ui: &mut Ui<'_>, height: f32, label: &str) {
+    let t = ui.theme();
+    ui.column()
+        .w_fill()
+        .h(height)
+        .gap(6)
+        .items_center()
+        .justify_center()
+        .bg(t.muted)
+        .rounded(t.radius)
+        .children(|ui| {
+            ui.icon(IconName::FileVideo)
+                .size(22)
+                .text_color(t.muted_foreground);
+            ui.text(label).text_sm().muted();
+        });
+}
+
+fn media_details(ui: &mut Ui<'_>, lang: Lang, info: &MediaInfo) {
+    let t = ui.theme();
+    let fps = info
+        .streams_of(StreamKind::Video)
+        .find_map(|stream| stream.frame_rate)
+        .map_or_else(|| "—".into(), |rate| format!("{rate:.3} fps"));
+    ui.column().w_fill().gap(5).children(|ui| {
+        for (label, value) in [
+            (tr(lang, "时长", "Duration"), info.duration_text()),
+            (
+                tr(lang, "分辨率", "Resolution"),
+                info.resolution().unwrap_or_else(|| "—".into()),
+            ),
+            (tr(lang, "帧率", "Frame rate"), fps),
+            (
+                tr(lang, "总体码率", "Bitrate"),
+                format_bitrate(info.bit_rate),
+            ),
+        ] {
+            ui.row()
+                .w_fill()
+                .items_center()
+                .justify_between()
+                .gap(6)
+                .children(|ui| {
+                    ui.text(label).text_sm().muted();
+                    ui.text(&value)
+                        .text_sm()
+                        .tabular_nums(true)
+                        .truncate()
+                        .tooltip(&value);
+                });
+        }
+    });
+    divider(ui);
+    let count = info.streams.len();
+    ui.row()
+        .w_fill()
+        .items_center()
+        .justify_between()
+        .children(|ui| {
+            section_label(ui, tr(lang, "媒体轨道", "Media tracks"));
+            ui.text(tf!(lang, "{count} 条", "{count} tracks"))
+                .text_sm()
+                .muted();
+        });
+    ui.column().w_fill().children(|ui| {
+        for (index, stream) in info.streams.iter().enumerate() {
+            let kind = stream.kind.unwrap_or(StreamKind::Other);
+            let headline = if stream.title.is_empty() {
+                stream.headline()
+            } else {
+                stream.title.clone()
+            };
+            let codec = (!stream.title.is_empty()).then(|| stream.headline());
+            let spec = stream.spec_line();
+            let bitrate = stream
+                .bit_rate
+                .filter(|rate| *rate > 0)
+                .map(|rate| format_bitrate(Some(rate)));
+            let language = (stream.language != "und").then_some(stream.language.as_str());
+            let default = stream
+                .default_track
+                .then_some(tr(lang, "默认轨", "Default"));
+            let forced = stream.forced.then_some(tr(lang, "强制轨", "Forced"));
+            let details = std::iter::once(stream_kind_label(lang, kind))
+                .chain(codec.as_deref())
+                .chain(bitrate.as_deref())
+                .chain(language)
+                .chain(default)
+                .chain(forced)
+                .chain([spec.as_str(), stream.file_name.as_str()])
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" · ");
+            if index > 0 {
+                divider(ui);
+            }
+            ui.container(Style::row().w_fill().gap(8).py(8).items_start())
+                .children(|ui| {
+                    ui.icon(stream_kind_icon(kind))
+                        .size(15)
+                        .text_color(t.muted_foreground);
+                    ui.column().w_fill().min_w(0).gap(3).children(|ui| {
+                        ui.text(&headline)
+                            .text_sm()
+                            .font_medium()
+                            .w_fill()
+                            .truncate()
+                            .tooltip(&headline);
+                        ui.text(&details).text_sm().muted().w_fill();
+                    });
+                });
         }
     });
 }

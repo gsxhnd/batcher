@@ -21,15 +21,15 @@ impl Shell {
             .join("result")
             .to_string_lossy()
             .into_owned();
-        // 有勾选文件时以勾选文件所在目录为源。
-        let source = self
-            .files
-            .iter()
-            .find(|file| file.selected && !file.product)
-            .and_then(|file| file.path.parent())
-            .map(|dir| dir.to_string_lossy().into_owned())
-            .unwrap_or(workspace);
-        self.draft = TaskDraft::new(&source, &output);
+        self.draft = TaskDraft::new(&workspace, &output);
+        if self.page == crate::model::Page::Workspace {
+            self.draft.checked_files.extend(
+                self.files
+                    .iter()
+                    .filter(|file| file.selected && !file.product)
+                    .map(|file| file.path.clone()),
+            );
+        }
         self.form_error.clear();
         ui.open_dialog(NEW_TASK);
     }
@@ -48,9 +48,10 @@ impl Shell {
     }
 
     pub fn open_extract_task(&mut self, ui: &mut Ui<'_>) {
-        let source = self
-            .files
-            .get(self.ws_cursor)
+        let source = (self.page == crate::model::Page::Workspace)
+            .then_some(self.ws_cursor)
+            .flatten()
+            .and_then(|index| self.files.get(index))
             .filter(|file| !file.product)
             .map(|file| file.path.clone())
             .unwrap_or_default();
@@ -91,12 +92,7 @@ impl Shell {
             let form_error = &self.form_error;
             ui.sheet(NEW_TASK)
                 .title(tr(lang, "新建任务", "New Task"))
-                .description(tr(
-                    lang,
-                    "配置转码、字幕与字体选项，确认后加入任务队列",
-                    "Configure transcode, subtitle and font options, then add to the queue",
-                ))
-                .size(520.0)
+                .size(480.0)
                 .children(|ui| {
                     action = new_task_form(
                         ui,
@@ -117,16 +113,18 @@ impl Shell {
                 self.form_error.clear();
                 ui.close_dialog(NEW_TASK);
             }
-            SheetAction::Submit => match self.enqueue_from_draft() {
+            SheetAction::Submit => match self.enqueue_from_draft(ui) {
                 Ok(started) => {
                     self.form_error.clear();
                     ui.close_dialog(NEW_TASK);
-                    ui.toast(if started {
-                        tr(lang, "已加入并开始执行", "Added and started")
-                    } else {
-                        tr(lang, "已加入队列", "Added to queue")
-                    })
-                    .success();
+                    if started || !auto_start {
+                        ui.toast(if started {
+                            tr(lang, "已加入并开始执行", "Added and started")
+                        } else {
+                            tr(lang, "已加入队列", "Added to queue")
+                        })
+                        .success();
+                    }
                 }
                 Err(error) => {
                     self.form_error = error;
@@ -144,28 +142,39 @@ impl Shell {
             let draft = &mut self.extract;
             let form_error = &self.form_error;
             ui.sheet(EXTRACT_TASK)
-                .title(tr(lang, "提取任务", "Extract Task"))
-                .description(tr(
-                    lang,
-                    "只提取当前视频，忽略文件面板中的勾选状态",
-                    "Extracts only this video and ignores checked files",
-                ))
+                .title(tr(lang, "提取单个文件", "Extract one file"))
                 .size(440.0)
                 .children(|ui| {
-                    action = extract_form(ui, lang, draft, form_error);
+                    action = extract_form(
+                        ui,
+                        lang,
+                        draft,
+                        &self.engine.workspace_dir,
+                        form_error,
+                        self.settings.auto_start,
+                    );
                 });
+        }
+        if ui.dialog_dismissed(EXTRACT_TASK) {
+            self.form_error.clear();
         }
         match action {
             SheetAction::Cancel => {
                 self.form_error.clear();
                 ui.close_dialog(EXTRACT_TASK);
             }
-            SheetAction::Submit => match self.enqueue_extract() {
-                Ok(()) => {
+            SheetAction::Submit => match self.enqueue_extract(ui) {
+                Ok(started) => {
                     self.form_error.clear();
                     ui.close_dialog(EXTRACT_TASK);
-                    ui.toast(tr(lang, "已创建提取任务", "Extraction task created"))
+                    if started || !self.settings.auto_start {
+                        ui.toast(if started {
+                            tr(lang, "已加入并开始执行", "Added and started")
+                        } else {
+                            tr(lang, "已加入队列", "Added to queue")
+                        })
                         .success();
+                    }
                 }
                 Err(error) => {
                     self.form_error = error;

@@ -27,6 +27,108 @@ pub struct SubtitleSpec {
     pub default_track: bool,
 }
 
+/// 显式选择不经过目录扫描，避免把未勾选的文件加入批次。
+#[derive(Clone, Copy)]
+pub enum TaskSource<'a> {
+    Path(&'a str),
+    Checked {
+        workspace: &'a str,
+        files: &'a [PathBuf],
+    },
+}
+
+impl TaskSource<'_> {
+    fn path(self) -> PathBuf {
+        let text = match self {
+            Self::Path(path) => path,
+            Self::Checked { workspace, .. } => workspace,
+        };
+        crate::views::sheets::path::expand_home(text.trim())
+    }
+
+    fn inputs(self, source: &Path, output: &Path) -> Result<Vec<PathBuf>, String> {
+        match self {
+            Self::Checked { files, .. } => {
+                if let Some(missing) = files.iter().find(|path| !path.is_file()) {
+                    return Err(format!("勾选的源文件已不存在：{}", missing.display()));
+                }
+                Ok(files.to_vec())
+            }
+            Self::Path(_) => {
+                if !source.is_file() && !source.is_dir() {
+                    return Err(format!("源路径不存在或不是文件/目录：{}", source.display()));
+                }
+                media::scan_inputs(source, output)
+                    .map_err(|error| format!("扫描源目录失败：{error}"))
+            }
+        }
+    }
+}
+/// 输入数量仅供表单预览；提交仍重新检查实际输入与输出冲突。
+#[derive(Default)]
+pub struct SourceCount {
+    request: Option<(String, String)>,
+    receiver: Option<std::sync::mpsc::Receiver<Option<usize>>>,
+    count: Option<usize>,
+}
+
+impl SourceCount {
+    pub fn update(&mut self, source: &str, output: &str) -> Option<usize> {
+        if let Some(receiver) = &self.receiver {
+            match receiver.try_recv() {
+                Ok(count) => self.count = count,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.count = None,
+            }
+            self.receiver = None;
+        }
+        if self
+            .request
+            .as_ref()
+            .is_some_and(|(last_source, last_output)| {
+                last_source == source && last_output == output
+            })
+        {
+            return self.count;
+        }
+        let (source, output) = (source.to_owned(), output.to_owned());
+        self.request = Some((source.clone(), output.clone()));
+        self.count = None;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let selection = TaskSource::Path(&source);
+            let source = selection.path();
+            let output = task_output(&source, &output);
+            let count = selection
+                .inputs(&source, &output)
+                .ok()
+                .map(|files| files.len());
+            let _ = sender.send(count);
+        });
+        None
+    }
+
+    pub fn is_pending(&self) -> bool {
+        self.receiver.is_some()
+    }
+}
+
+fn task_output(source: &Path, output: &str) -> PathBuf {
+    let path = if !output.trim().is_empty() {
+        crate::views::sheets::path::expand_home(output)
+    } else if source.is_dir() {
+        source.join("result")
+    } else {
+        source
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("result")
+    };
+    // 目录扫描和实际执行应指向同一个输出目录。
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 impl Engine {
     fn next_id() -> String {
         format!(
@@ -34,7 +136,7 @@ impl Engine {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_millis()
+                .as_nanos()
         )
     }
 
@@ -42,7 +144,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub fn create_task(
         &mut self,
-        source: &str,
+        selection: TaskSource<'_>,
         output: &str,
         queue_name: &str,
         preset_index: usize,
@@ -52,21 +154,12 @@ impl Engine {
         font_files: Vec<PathBuf>,
         overwrite: bool,
     ) -> Result<String, String> {
-        let source = PathBuf::from(source.trim());
+        let source = selection.path();
         if source.as_os_str().is_empty() {
             return Err("请填写源目录或文件".into());
         }
-        let output = PathBuf::from(if output.trim().is_empty() {
-            "result"
-        } else {
-            output.trim()
-        });
-        if !source.is_file() && !source.is_dir() {
-            return Err(format!("源路径不存在或不是文件/目录：{}", source.display()));
-        }
-        // 目录源会跳过输出目录下的产物。
-        let inputs = media::scan_inputs(&source, &output)
-            .map_err(|error| format!("扫描源目录失败：{error}"))?;
+        let output = task_output(&source, output);
+        let inputs = selection.inputs(&source, &output)?;
         if inputs.is_empty() {
             return Err(format!("{} 下没有找到视频文件", source.display()));
         }
@@ -126,7 +219,8 @@ impl Engine {
             subtitle_lookups(&inputs)
         };
         // 多个输入或需要探测原有附件时按目录语义逐个规划。
-        let directory_plan = inputs.len() > 1 || add_fonts;
+        let directory_plan =
+            inputs.len() > 1 || add_fonts || matches!(selection, TaskSource::Checked { .. });
 
         let mut jobs = Vec::new();
         let mut notes = Vec::new();
@@ -203,7 +297,7 @@ impl Engine {
         subtitle: bool,
         overwrite: bool,
     ) -> Result<String, String> {
-        let source = PathBuf::from(source.trim());
+        let source = crate::views::sheets::path::expand_home(source);
         if !source.is_file() {
             return Err(format!("源文件不存在: {}", source.display()));
         }
@@ -214,18 +308,10 @@ impl Engine {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| "extracted".into());
-        let stem = source
-            .file_stem()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "extracted".into());
         let output = if output.trim().is_empty() {
-            source
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("result")
-                .join(format!("{stem}.mkv"))
+            extract_output(&source)
         } else {
-            PathBuf::from(output.trim())
+            crate::views::sheets::path::expand_home(output)
         };
 
         let mut option = ExtractOption::new(source.clone(), output.clone());
@@ -321,6 +407,17 @@ fn validate_subtitles(subtitles: &[SubtitleSpec]) -> Result<(), String> {
 }
 
 /// 只有 mkv/mka 容器能带附件流。
+pub(crate) fn extract_output(source: &Path) -> PathBuf {
+    let stem = source
+        .file_stem()
+        .map_or_else(|| "extracted".into(), |part| part.to_string_lossy());
+    source
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("result")
+        .join(format!("{stem}.mkv"))
+}
+
 fn supports_fonts(input: &Path) -> bool {
     input
         .extension()

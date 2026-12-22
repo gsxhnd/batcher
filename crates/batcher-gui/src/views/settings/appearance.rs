@@ -2,9 +2,9 @@ use super::{setting_row, switch_row};
 use crate::components::divider;
 use crate::i18n::{Lang, tr};
 use crate::settings::{
-    Settings, ThemeMode, WINDOW_SIZES, chrome_color, selected_fill, themes, window_size_index,
+    Settings, ThemeMode, WINDOW_SIZES, chrome_color, selected_fill, window_size_index,
 };
-use cpui::{Color, CursorIcon, IconName, Style, Theme, Ui};
+use cpui::{Color, CursorIcon, IconName, Style, Ui};
 
 use crate::themes as theme_presets;
 
@@ -70,16 +70,22 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
     let background_fallback = color_hex(active.background);
     let surface_fallback = color_hex(active.surface);
 
+    setting_row(ui, tr(lang, "显示模式", "Appearance"), "", |ui| {
+        let before = settings.theme_mode;
+        ui.segmented(&mut settings.theme_mode)
+            .small()
+            .children(|group| {
+                group.item(ThemeMode::System, tr(lang, "跟随系统", "System"));
+                group.item(ThemeMode::Light, tr(lang, "浅色", "Light"));
+                group.item(ThemeMode::Dark, tr(lang, "深色", "Dark"));
+            });
+        before != settings.theme_mode
+    });
+
     // 主题画廊：每张卡片用真实配色渲染迷你预览，一眼看清整体气质。
     ui.column().w_fill().pb(12).gap(8).children(|ui| {
         ui.text(tr(lang, "主题风格", "Theme")).font_medium();
-        ui.text(tr(
-            lang,
-            "选择一套配色，稍后可在下方微调明暗与强调色。",
-            "Pick a palette, then fine-tune the mode and accent below.",
-        ))
-        .text_sm()
-        .muted();
+        let dark = ui.theme().is_dark();
         ui.grid_cols(4).w_fill().gap(8).children(|ui| {
             for (index, preset) in theme_presets::PRESETS.iter().enumerate() {
                 let t = ui.theme();
@@ -101,13 +107,12 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
                     .children_with_response(|ui| {
                         ui.row()
                             .w_fill()
-                            .h(46)
+                            .h(38)
                             .gap(2)
                             .rounded_sm()
                             .overflow_hidden()
                             .children(|ui| {
-                                preset_preview(ui, index, false);
-                                preset_preview(ui, index, true);
+                                preset_preview(ui, index, dark);
                             });
                         ui.row().w_fill().gap(4).items_center().children(|ui| {
                             ui.text(preset.name(lang)).text_sm().font_medium();
@@ -127,66 +132,11 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
     });
     divider(ui);
 
-    // 明暗模式：沿用迷你预览，帮助区分跟随系统 / 浅色 / 深色。
-    ui.column().w_fill().pb(4).gap(8).children(|ui| {
-        ui.text(tr(lang, "显示模式", "Appearance")).font_medium();
-        let (light, dark) = themes(settings);
-        ui.grid_cols(3).w_fill().gap(8).children(|ui| {
-            for (mode, label) in [
-                (ThemeMode::System, tr(lang, "跟随系统", "System")),
-                (ThemeMode::Light, tr(lang, "浅色", "Light")),
-                (ThemeMode::Dark, tr(lang, "深色", "Dark")),
-            ] {
-                let t = ui.theme();
-                let selected = settings.theme_mode == mode;
-                let (radio, card) = ui
-                    .column()
-                    .w_fill()
-                    .min_w(0)
-                    .p(6)
-                    .gap(5)
-                    .rounded(t.radius)
-                    .bg(if selected {
-                        selected_fill(&t)
-                    } else {
-                        t.surface
-                    })
-                    .border(1, if selected { t.accent } else { t.border })
-                    .hover(|style| style.border(1, t.accent))
-                    .children_with_response(|ui| {
-                        ui.row()
-                            .w_fill()
-                            .h(52)
-                            .gap(2)
-                            .rounded_sm()
-                            .overflow_hidden()
-                            .children(|ui| {
-                                if mode != ThemeMode::Dark {
-                                    palette_preview(ui, &light);
-                                }
-                                if mode != ThemeMode::Light {
-                                    palette_preview(ui, &dark);
-                                }
-                            });
-                        ui.radio(&mut settings.theme_mode, mode, label).response()
-                    });
-                if card.hovered() {
-                    ui.set_cursor(CursorIcon::Pointer);
-                }
-                if card.clicked() {
-                    settings.theme_mode = mode;
-                    ui.focus(&radio);
-                }
-            }
-        });
-    });
-    divider(ui);
-
     let name = tr(lang, "自定义强调色", "Custom accent");
     let mut custom_color = Color::hex(
         settings
             .custom_accent
-            .unwrap_or(theme_presets::preset(settings.theme_preset).accent_light),
+            .unwrap_or_else(|| color_hex(active.accent)),
     );
     let mut custom_value = settings.custom_accent;
     let custom_changed = setting_row(
@@ -394,7 +344,7 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
             )
 }
 
-/// 用预设配色渲染的迷你预览：左侧导航条 + 右侧卡片，明暗各一张。
+/// 用预设配色渲染的迷你预览：左侧导航条 + 右侧卡片，跟随当前明暗模式。
 fn preset_preview(ui: &mut Ui<'_>, index: usize, dark: bool) {
     let t = theme_presets::build(index, dark, 8.0, 13.0, None);
     ui.row()
@@ -421,46 +371,6 @@ fn preset_preview(ui: &mut Ui<'_>, index: usize, dark: bool) {
                     preview_bar(ui, 22.0, 3.0, t.foreground);
                     preview_bar(ui, 14.0, 2.0, t.muted_foreground);
                     preview_bar(ui, 18.0, 4.0, t.accent);
-                });
-        });
-}
-
-fn palette_preview(ui: &mut Ui<'_>, t: &Theme) {
-    ui.row()
-        .fill()
-        .min_w(0)
-        .bg(chrome_color(t))
-        .p(4)
-        .gap(4)
-        .children(|ui| {
-            ui.column()
-                .w(12)
-                .gap(4)
-                .items_center()
-                .pt(3)
-                .children(|ui| {
-                    preview_bar(ui, 7.0, 7.0, t.accent);
-                    preview_bar(ui, 9.0, 2.0, t.border_strong);
-                    preview_bar(ui, 9.0, 2.0, t.border_strong);
-                });
-            ui.column()
-                .fill()
-                .min_w(0)
-                .p(6)
-                .gap(4)
-                .rounded(4)
-                .bg(t.background)
-                .border(1, t.border)
-                .children(|ui| {
-                    preview_bar(ui, 24.0, 3.0, t.foreground);
-                    ui.column()
-                        .w_fill()
-                        .h(11)
-                        .rounded(3)
-                        .bg(t.muted)
-                        .border(1, t.border)
-                        .children(|_| {});
-                    preview_bar(ui, 20.0, 5.0, t.accent);
                 });
         });
 }

@@ -116,6 +116,8 @@ pub(super) fn lazy_tree_rows(
         .map(|(index, file)| (file.path.as_path(), index))
         .collect();
     let output_dir = root.join("result");
+    // 递归遍历共享同一组目录缓存与展开状态。
+    #[expect(clippy::too_many_arguments)]
     fn walk(
         dir: &Path,
         depth: usize,

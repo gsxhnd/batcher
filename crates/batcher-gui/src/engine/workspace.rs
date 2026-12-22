@@ -9,11 +9,12 @@ impl Engine {
     pub fn rescan_workspace(&mut self) {
         self.files.clear();
         self.workspace_dirs.clear();
+        self.probe_generation = self.probe_generation.wrapping_add(1);
         let root = self.workspace_dir.clone();
         self.load_workspace_dir(&root);
-        self.probes.retain(|path, _| self.files.contains(path));
-        self.probe_errors
-            .retain(|path, _| self.files.contains(path));
+        self.probes.clear();
+        self.probe_errors.clear();
+        self.frame_preview.invalidate();
     }
 
     /// 读取一个目录的直接子项；重复调用已加载目录不会再次访问磁盘。
@@ -22,12 +23,9 @@ impl Engine {
             return false;
         }
         let listing = scan_dir(dir).unwrap_or_default();
-        for path in &listing.files {
-            if !self.files.iter().any(|loaded| loaded == path) {
-                self.files.push(path.clone());
-            }
-        }
+        self.files.extend(listing.files.iter().cloned());
         self.files.sort();
+        self.files.dedup();
         self.workspace_dirs.insert(dir.to_path_buf(), listing);
         true
     }
@@ -39,6 +37,8 @@ impl Engine {
         }
         std::fs::remove_file(path).map_err(|error| format!("删除文件失败：{error}"))?;
         self.probes.remove(path);
+        self.probe_generation = self.probe_generation.wrapping_add(1);
+        self.frame_preview.invalidate();
         self.probe_errors.remove(path);
         self.files.retain(|loaded| loaded != path);
         if let Some(parent) = path.parent()
@@ -68,7 +68,8 @@ impl Engine {
 
     /// 命中缓存直接返回；未命中则在后台线程起 ffprobe，结果经 `drain` 回到界面。
     pub fn request_probe(&mut self, path: &Path) {
-        if self.probes.contains_key(path)
+        if self.probing.len() >= 4
+            || self.probes.contains_key(path)
             || self.probe_errors.contains_key(path)
             || self.probing.iter().any(|p| p == path)
         {
@@ -77,21 +78,33 @@ impl Engine {
         let path = path.to_path_buf();
         self.probing.push(path.clone());
         let tx = self.probe_tx.clone();
+        let generation = self.probe_generation;
         std::thread::spawn(move || {
             let info = media::probe(&path).map_err(|error| error.to_string());
-            let _ = tx.send(ProbeResult { path, info });
+            let _ = tx.send(ProbeResult {
+                path,
+                info,
+                generation,
+            });
         });
     }
 
-    pub fn is_probing(&self, path: &Path) -> bool {
-        self.probing.iter().any(|p| p == path)
+    pub fn request_preview(&mut self, path: &Path) {
+        if let Some(info) = self.probes.get(path) {
+            self.frame_preview.request(path, info.duration);
+        }
+    }
+
+    pub fn preview(&self, path: &Path) -> Option<Option<&cpui::Bitmap>> {
+        self.frame_preview.ready(path)
     }
 
     pub(super) fn drain_probes(&mut self) {
+        self.frame_preview.drain();
         while let Ok(result) = self.probe_rx.try_recv() {
             self.probing.retain(|path| *path != result.path);
             // 文件可能在探测期间被删除或换目录，结果直接丢掉。
-            if !self.files.contains(&result.path) {
+            if result.generation != self.probe_generation || !self.files.contains(&result.path) {
                 continue;
             }
             match result.info {

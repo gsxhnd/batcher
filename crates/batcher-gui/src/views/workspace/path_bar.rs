@@ -1,17 +1,14 @@
 //! 工作区顶部的路径栏。
 //!
-//! 输入框始终可直接编辑（内容就是当前工作区的完整路径），回车或点确定即切换目录；
-//! 聚焦或输入时会在输入框下方弹出文件夹提示列表，和 CPUI 的 Combobox 一样支持
-//! 鼠标点击、上下键选择、回车确认和 Esc 取消。面包屑始终显示在路径框下方，
-//! 点击任意一级目录即可直接跳转。
+//! 面包屑与显式路径编辑共用同一行；候选列表以浮层展示。
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::components::outline_icon;
+use crate::components::ghost_icon;
 use crate::i18n::{Lang, tr};
 use crate::settings::selected_fill;
 use crate::views::sheets::path::{smart_dir_suggestions, suggestion_label};
-use cpui::{CursorIcon, IconName, Key, Place, Style, Ui};
+use cpui::{IconName, Key, Place, Shortcut, Style, Ui};
 
 /// 路径栏的返回动作。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,14 +38,11 @@ pub(super) struct Crumb {
 /// 补全弹层跨帧保留的状态。
 #[derive(Clone, Default)]
 struct PathBarState {
-    /// 提示列表是否展开。
+    editing: bool,
     open: bool,
-    /// 键盘高亮的候选项下标。
     active: Option<usize>,
-    /// 上一帧输入框是否持有焦点，用来识别“刚获得焦点”和“失去焦点”。
     focused: bool,
-    /// 上一帧弹层的矩形，用于判断按下是否落在弹层内。
-    overlay_rect: Option<cpui::Rect>,
+    overlay: Option<cpui::Rect>,
 }
 
 /// 把绝对路径拆成从根到当前目录的面包屑段。
@@ -118,9 +112,6 @@ fn move_active(active: Option<usize>, len: usize, down: bool) -> Option<usize> {
     })
 }
 
-/// 渲染路径栏，返回用户触发的动作。
-///
-/// `input` 始终可编辑，内容与当前目录同步；有输入时在输入框下方弹出候选项。
 pub(super) fn path_bar(
     ui: &mut Ui<'_>,
     lang: Lang,
@@ -128,278 +119,242 @@ pub(super) fn path_bar(
     input: &mut String,
 ) -> PathBarAction {
     let t = ui.theme();
+    let display = dir.to_string_lossy();
     let mut action = PathBarAction::None;
-    let display = dir.to_string_lossy().into_owned();
-    let mut state = ui.local(("workspace-path-bar", 0), PathBarState::default);
-
-    // 键盘处理必须放在 text_input 之前：先接管上下键、回车和 Esc，
-    // 否则输入框会把它们当成编辑按键（与 CPUI Combobox 的做法一致）。
-    let focused_or_open = state.open || state.focused;
-    if focused_or_open {
-        let suggestions = smart_dir_suggestions(input, dir, None, false);
-        if (state.open || input.trim() != display.trim()) && ui.take_key(Key::Escape) {
-            state.open = false;
-            state.active = None;
-            input.clear();
-            input.push_str(&display);
-        } else if !suggestions.is_empty() && ui.take_key(Key::Down) {
-            if state.open {
-                state.active = move_active(state.active, suggestions.len(), true);
-            } else {
-                state.open = true;
-                state.active = Some(0);
-            }
-        } else if !suggestions.is_empty() && ui.take_key(Key::Up) {
-            if state.open {
-                state.active = move_active(state.active, suggestions.len(), false);
-            } else {
-                state.open = true;
-                state.active = Some(suggestions.len() - 1);
-            }
-        } else if state.open && ui.take_key(Key::Enter) {
-            if let Some(index) = state.active
-                && let Some(path) = suggestions.get(index)
-            {
-                *input = path.to_string_lossy().into_owned();
-            }
-            action = PathBarAction::Apply;
-            state.open = false;
-            state.active = None;
+    let mut state = ui.local("workspace-path-bar", PathBarState::default);
+    if ui.shortcut_pressed(Shortcut::command('l')) {
+        state.editing = true;
+        state.open = true;
+        state.active = None;
+    }
+    let crumb_limit = if ui.window_size().0 < 1100.0 && t.font_size > 16.0 {
+        4
+    } else {
+        10
+    };
+    if !state.editing {
+        ui.row()
+            .w_fill()
+            .min_w(0)
+            .gap(4)
+            .items_center()
+            .children(|ui| {
+                if ghost_icon(
+                    ui,
+                    IconName::FolderOpen,
+                    tr(lang, "选择文件夹", "Choose folder"),
+                ) {
+                    action = PathBarAction::ChooseFolder;
+                }
+                let crumbs = split_crumbs(dir);
+                ui.row()
+                    .w_fill()
+                    .min_w(0)
+                    .gap(4)
+                    .items_center()
+                    .overflow_hidden()
+                    .children(|ui| {
+                        for (index, crumb) in crumbs.iter().enumerate() {
+                            if index > 0 {
+                                ui.icon(IconName::ChevronRight)
+                                    .size(12)
+                                    .text_color(t.muted_foreground);
+                            }
+                            let is_current = index + 1 == crumbs.len();
+                            if is_current {
+                                ui.text(crumb.label.as_str())
+                                    .text_sm()
+                                    .font_semibold()
+                                    .w_fill()
+                                    .truncate()
+                                    .tooltip(&display);
+                            } else if ui
+                                .button(short_crumb(&crumb.label, crumb_limit))
+                                .small()
+                                .ghost()
+                                .tooltip(crumb.path.to_string_lossy())
+                                .clicked()
+                            {
+                                action = PathBarAction::Jump(crumb.path.clone());
+                            }
+                        }
+                    });
+                if ghost_icon(
+                    ui,
+                    IconName::Edit,
+                    tr(lang, "编辑完整路径", "Edit full path"),
+                ) {
+                    state.editing = true;
+                    state.open = true;
+                    ui.request_repaint();
+                }
+            });
+    } else if ui.take_key(Key::Escape) {
+        state = PathBarState::default();
+        action = PathBarAction::Reset;
+        ui.request_repaint();
+    } else {
+        action = edit_path(ui, lang, dir, input, &display, &mut state);
+        if matches!(
+            action,
+            PathBarAction::Apply | PathBarAction::Jump(_) | PathBarAction::Reset
+        ) {
+            state = PathBarState::default();
+            ui.request_repaint();
         }
     }
+    ui.local_mut("workspace-path-bar", PathBarState::default, |kept| {
+        *kept = state
+    });
+    action
+}
 
-    ui.column().w_fill().px(14).py(9).gap(6).children(|ui| {
-        let dirty_before_bar = input.trim() != display.trim();
-        let bar = Style::row()
-            .w_fill()
-            .gap(8)
-            .items_center()
-            .pl(12)
-            .pr(8)
-            .py(6)
-            .rounded(t.radius)
-            .bg(t.surface)
-            .border(1, if dirty_before_bar { t.accent } else { t.border });
-        let (input_response, _) = ui.container(bar).children_with_response(|ui| {
-            ui.icon(IconName::FolderOpen).size(16).text_color(t.accent);
+fn short_crumb(label: &str, limit: usize) -> String {
+    let shortened: String = label.chars().take(limit).collect();
+    if shortened.len() < label.len() {
+        format!("{shortened}…")
+    } else {
+        shortened
+    }
+}
 
-            // 输入框始终可编辑：直接敲路径，回车或点确定切换目录。
+fn edit_path(
+    ui: &mut Ui<'_>,
+    lang: Lang,
+    dir: &Path,
+    input: &mut String,
+    display: &str,
+    state: &mut PathBarState,
+) -> PathBarAction {
+    let t = ui.theme();
+    let mut action = PathBarAction::None;
+    let suggestions = smart_dir_suggestions(input, dir, None, false);
+    let down = state.focused && ui.take_key(Key::Down);
+    if state.focused && (down || ui.take_key(Key::Up)) {
+        // 输入控件之前处理方向键，避免同时移动文本光标。
+        state.open = true;
+        state.active = move_active(state.active, suggestions.len(), down);
+    }
+    if state.focused && state.open && ui.take_key(Key::Enter) {
+        if let Some(path) = state.active.and_then(|index| suggestions.get(index)) {
+            *input = path.to_string_lossy().into_owned();
+        }
+        return PathBarAction::Apply;
+    }
+    let response = ui
+        .row()
+        .w_fill()
+        .min_w(0)
+        .gap(4)
+        .items_center()
+        .children(|ui| {
             let response = ui
                 .text_input(input)
-                .placeholder(&display)
+                .placeholder(display)
                 .aria_label(tr(lang, "工作区目录", "Workspace folder"))
-                .tooltip(tr(
-                    lang,
-                    "直接输入完整路径，回车切换目录；可用上下键选择提示",
-                    "Type a full path and press Enter; use Up/Down to pick a suggestion",
-                ))
-                .clearable()
-                .unframed()
-                .w_fill()
                 .small()
-                .mono()
+                .w_fill()
+                .autofocus()
                 .response();
-            if response.submitted() && matches!(action, PathBarAction::None) {
+            if response.changed() || response.clicked() {
+                state.open = true;
+                state.active = None;
+            }
+            if response.submitted()
+                || ghost_icon(ui, IconName::Check, tr(lang, "应用路径", "Apply path"))
+            {
                 action = PathBarAction::Apply;
             }
-            if matches!(action, PathBarAction::None) {
-                if response.changed() {
-                    state.open = true;
-                    state.active = None;
-                }
-                if response.clicked() {
-                    state.open = true;
-                    state.active = None;
-                }
-                if response.focused() && !state.focused {
-                    let suggestions = smart_dir_suggestions(input, dir, None, false);
-                    if !suggestions.is_empty() {
-                        state.open = true;
-                        state.active = None;
-                    }
-                }
-            }
-            let dirty = input.trim() != display.trim();
-            if dirty {
-                if outline_icon(ui, IconName::Check, tr(lang, "应用路径", "Apply path")) {
-                    action = PathBarAction::Apply;
-                }
-                if outline_icon(ui, IconName::Undo, tr(lang, "还原", "Reset")) {
-                    action = PathBarAction::Reset;
-                }
-            } else if outline_icon(
+            if ghost_icon(
                 ui,
                 IconName::Copy,
                 tr(lang, "复制完整路径", "Copy full path"),
             ) {
                 action = PathBarAction::CopyPath;
             }
-            if outline_icon(
+            if ghost_icon(
                 ui,
                 IconName::ExternalLink,
                 tr(lang, "在文件管理器中打开", "Open in file manager"),
             ) {
                 action = PathBarAction::OpenFolder;
             }
-            if ui
-                .button(tr(lang, "选择文件夹", "Choose folder"))
-                .small()
-                .icon(IconName::FolderPlus)
-                .outline()
-                .clicked()
-            {
-                action = PathBarAction::ChooseFolder;
+            if ghost_icon(ui, IconName::Close, tr(lang, "取消编辑", "Cancel edit")) {
+                action = PathBarAction::Reset;
             }
             response
         });
+    let rect = response.rect();
+    state.focused = response.focused();
+    if ui.input().pressed
+        && ui.input().pointer.is_some_and(|(x, y)| {
+            !rect.contains(x, y) && !state.overlay.is_some_and(|panel| panel.contains(x, y))
+        })
+    {
+        state.open = false;
+        state.active = None;
+    }
 
-        let input_focused = input_response.focused();
-        let input_rect = input_response.rect();
-        if state.open {
-            let (pointer, pressed, down) = {
-                let input = ui.input();
-                (input.pointer, input.pressed, input.down)
-            };
-            let in_rect = |rect: cpui::Rect| {
-                rect.w > 0.0 && rect.h > 0.0 && pointer.is_some_and(|(x, y)| rect.contains(x, y))
-            };
-            let in_input = in_rect(input_rect);
-            let in_overlay = state.overlay_rect.is_some_and(in_rect);
-            if pressed && !in_input && !in_overlay {
-                // 按下路径栏之外的位置：收起提示。
-                state.open = false;
-                state.active = None;
-            } else if state.focused && !input_focused && !down && !pressed && !in_overlay {
-                // 焦点离开了输入框，也没有正按着弹层里的选项。
-                state.open = false;
-                state.active = None;
-            }
-        }
-        state.focused = input_focused;
-        if !matches!(action, PathBarAction::None) {
-            state.open = false;
-            state.active = None;
-        }
-
-        let suggestions = if state.open {
-            smart_dir_suggestions(input, dir, None, false)
-        } else {
-            Vec::new()
-        };
-        if state.open && suggestions.is_empty() {
-            state.open = false;
-            state.active = None;
-        }
-        if let Some(index) = state.active
-            && index >= suggestions.len()
-        {
-            state.active = suggestions.last().map(|_| suggestions.len() - 1);
-        }
-
-        let mut chosen: Option<PathBuf> = None;
-        if state.open && !suggestions.is_empty() && input_rect.w > 0.0 {
-            let panel = Style::column()
-                .p(4.0)
-                .gap(2.0)
-                .w(input_rect.w)
-                .bg(t.surface)
-                .border(1, t.border)
-                .rounded(t.radius_lg)
-                .shadow(16, 4, t.shadow);
-            let ((), overlay_response) = ui
-                .overlay_for(&input_response, Place::Below(input_rect))
-                .style(panel)
-                .children_with_response(|ui| {
-                    for (index, path) in suggestions.iter().enumerate() {
-                        let active = state.active == Some(index);
-                        let label = suggestion_label(path, input, dir, lang);
-                        let bg = if active { selected_fill(&t) } else { t.surface };
-                        let ((), row) = ui.key(path, |ui| {
-                            ui.container(
-                                Style::row()
-                                    .w_fill()
-                                    .min_h(t.row_height)
-                                    .gap(8)
-                                    .px(8)
-                                    .py(4)
-                                    .items_center()
-                                    .rounded(t.radius_sm)
-                                    .bg(bg),
-                            )
-                            .hover(|s| {
-                                s.bg(if active {
-                                    t.accent.alpha(0.22)
-                                } else {
-                                    t.muted
-                                })
-                            })
-                            .children_with_response(|ui| {
-                                ui.icon(IconName::Folder).size(14).text_color(t.accent);
-                                ui.text(label.as_str()).text_sm().w_fill().truncate();
-                                if active {
-                                    ui.icon(IconName::ChevronRight)
-                                        .size(12)
-                                        .text_color(t.accent);
-                                }
-                            })
-                        });
-                        if row.hovered() {
-                            ui.set_cursor(CursorIcon::Pointer);
-                        }
-                        if row.clicked() {
-                            chosen = Some(path.clone());
-                        }
+    if state.open
+        && rect.w > 0.0
+        && !suggestions.is_empty()
+        && matches!(action, PathBarAction::None)
+    {
+        let panel = Style::column()
+            .p(4)
+            .gap(2)
+            .w(rect.w)
+            .bg(t.surface)
+            .border(1, t.border)
+            .rounded(t.radius)
+            .shadow(16, 4, t.shadow);
+        let (chosen, panel) = ui
+            .overlay_for(&response, Place::Below(rect))
+            .style(panel)
+            .children_with_response(|ui| {
+                let mut chosen = None;
+                for (index, path) in suggestions.iter().enumerate() {
+                    let label = suggestion_label(path, input, dir, lang);
+                    let bg = if state.active == Some(index) {
+                        selected_fill(&t)
+                    } else {
+                        t.surface
+                    };
+                    let (_, row) = ui.key(index, |ui| {
+                        ui.container(
+                            Style::row()
+                                .w_fill()
+                                .min_h(t.row_height)
+                                .px(8)
+                                .gap(8)
+                                .items_center()
+                                .rounded(t.radius_sm)
+                                .bg(bg),
+                        )
+                        .hover(|s| s.bg(t.muted))
+                        .children_with_response(|ui| {
+                            ui.icon(IconName::Folder)
+                                .size(14)
+                                .text_color(t.muted_foreground);
+                            ui.text(&label).text_sm().w_fill().truncate();
+                        })
+                    });
+                    if row.clicked() {
+                        chosen = Some(path.clone());
                     }
-                });
-            let rect = overlay_response.rect();
-            if rect.w > 0.0 && rect.h > 0.0 {
-                state.overlay_rect = Some(rect);
-            }
-        } else if !state.open {
-            state.overlay_rect = None;
+                }
+                chosen
+            });
+        if panel.rect().w > 0.0 {
+            state.overlay = Some(panel.rect());
         }
-
         if let Some(path) = chosen {
             *input = path.to_string_lossy().into_owned();
             action = PathBarAction::Apply;
-            state.open = false;
-            state.active = None;
-            state.overlay_rect = None;
         }
-
-        // 面包屑始终显示：点击任意一级目录直接跳转。
-        let crumbs = split_crumbs(dir);
-        let jump = ui.breadcrumb().children(|path| {
-            let mut jump = None;
-            for (index, crumb) in crumbs.iter().enumerate() {
-                if index + 1 == crumbs.len() {
-                    path.current(crumb.label.as_str());
-                } else if path
-                    .item(crumb.label.as_str())
-                    .tooltip(crumb.path.to_string_lossy().into_owned())
-                    .clicked()
-                {
-                    jump = Some(crumb.path.clone());
-                }
-            }
-            jump
-        });
-        if let Some(path) = jump {
-            if matches!(action, PathBarAction::None) {
-                action = PathBarAction::Jump(path);
-            }
-            state.open = false;
-            state.active = None;
-            state.overlay_rect = None;
-        }
-    });
-
-    ui.local_mut(("workspace-path-bar", 0), PathBarState::default, |kept| {
-        *kept = state;
-    });
+    }
     action
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,6 +409,9 @@ mod tests {
         fn ui(&mut self, ui: &mut Ui<'_>) {
             let action = path_bar(ui, Lang::En, &self.dir, &mut self.input);
             if !matches!(action, PathBarAction::None) {
+                if action == PathBarAction::Reset {
+                    self.input = self.dir.to_string_lossy().into_owned();
+                }
                 self.action = action;
             }
         }
@@ -506,14 +464,29 @@ mod tests {
         (app, target, ctx, std::time::Instant::now())
     }
 
+    fn enter_edit(
+        ctx: &mut cpui::Context,
+        target: &mut cpui::Offscreen,
+        app: &mut Harness,
+        time: &mut std::time::Instant,
+    ) {
+        let count = split_crumbs(&app.dir).len() + 1;
+        for _ in 0..count {
+            key(ctx, target, app, time, Key::Tab);
+        }
+        key(ctx, target, app, time, Key::Enter);
+        frame(ctx, target, app, time);
+        frame(ctx, target, app, time);
+    }
+
     #[test]
     fn keyboard_navigation_opens_dropdown_and_applies_suggestion() {
         let (mut app, mut target, mut ctx, mut time) = new_harness("keyboard");
         let dir = app.dir.clone();
         frame(&mut ctx, &mut target, &mut app, &mut time);
         frame(&mut ctx, &mut target, &mut app, &mut time);
-        // The first Tab stop is the path input; focusing it opens the suggestion list.
-        key(&mut ctx, &mut target, &mut app, &mut time, Key::Tab);
+        // Tab 到路径编辑按钮并按回车。
+        enter_edit(&mut ctx, &mut target, &mut app, &mut time);
         key(&mut ctx, &mut target, &mut app, &mut time, Key::Down);
         key(&mut ctx, &mut target, &mut app, &mut time, Key::Down);
         key(&mut ctx, &mut target, &mut app, &mut time, Key::Enter);
@@ -527,14 +500,14 @@ mod tests {
         let display = app.input.clone();
         frame(&mut ctx, &mut target, &mut app, &mut time);
         frame(&mut ctx, &mut target, &mut app, &mut time);
-        key(&mut ctx, &mut target, &mut app, &mut time, Key::Tab);
+        enter_edit(&mut ctx, &mut target, &mut app, &mut time);
         ctx.input.text = "partial".into();
         frame(&mut ctx, &mut target, &mut app, &mut time);
         ctx.input.text.clear();
         assert_ne!(app.input, display);
         key(&mut ctx, &mut target, &mut app, &mut time, Key::Escape);
         assert_eq!(app.input, display);
-        assert_eq!(app.action, PathBarAction::None);
+        assert_eq!(app.action, PathBarAction::Reset);
     }
 
     #[test]
@@ -543,8 +516,8 @@ mod tests {
         let dir = app.dir.clone();
         frame(&mut ctx, &mut target, &mut app, &mut time);
         frame(&mut ctx, &mut target, &mut app, &mut time);
-        // Tab past the input and the three icon/action buttons, onto the first crumb.
-        for _ in 0..5 {
+        // 文件夹选择之后是第一个面包屑。
+        for _ in 0..2 {
             key(&mut ctx, &mut target, &mut app, &mut time, Key::Tab);
         }
         key(&mut ctx, &mut target, &mut app, &mut time, Key::Enter);

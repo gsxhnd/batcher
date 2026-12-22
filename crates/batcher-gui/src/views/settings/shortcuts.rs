@@ -21,6 +21,11 @@ pub(crate) fn shortcut_list(ui: &mut Ui<'_>, lang: Lang) {
                     key(Shortcut::command('e')),
                 ),
                 (
+                    IconName::Edit,
+                    tr(lang, "编辑工作区路径", "Edit workspace path"),
+                    key(Shortcut::command('l')),
+                ),
+                (
                     IconName::Refresh,
                     tr(lang, "刷新数据", "Refresh"),
                     key(Shortcut::command('r')),
