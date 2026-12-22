@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use cpui::Ui;
 
 use crate::i18n::tr;
@@ -6,7 +8,9 @@ use crate::tf;
 use crate::views::settings::shortcut_list;
 use crate::views::sheets::{SheetAction, extract_form, new_task_form};
 
-use super::{DELETE_PRESET, DELETE_TASK, EXTRACT_TASK, NEW_TASK, RENAME_TASK, SHORTCUTS, Shell};
+use super::{
+    DELETE_FILE, DELETE_PRESET, DELETE_TASK, EXTRACT_TASK, NEW_TASK, RENAME_TASK, SHORTCUTS, Shell,
+};
 
 impl Shell {
     pub fn open_new_task(&mut self, ui: &mut Ui<'_>) {
@@ -30,14 +34,32 @@ impl Shell {
         ui.open_dialog(NEW_TASK);
     }
 
+    /// 用工作区里某个文件作为任务源打开新建任务。
+    pub fn open_new_task_for(&mut self, ui: &mut Ui<'_>, source: &Path) {
+        let output = self
+            .engine
+            .workspace_dir
+            .join("result")
+            .to_string_lossy()
+            .into_owned();
+        self.draft = TaskDraft::new(&source.to_string_lossy(), &output);
+        self.form_error.clear();
+        ui.open_dialog(NEW_TASK);
+    }
+
     pub fn open_extract_task(&mut self, ui: &mut Ui<'_>) {
         let source = self
             .files
             .get(self.ws_cursor)
             .filter(|file| !file.product)
-            .map(|file| file.path.to_string_lossy().into_owned())
+            .map(|file| file.path.clone())
             .unwrap_or_default();
-        self.extract = ExtractDraft::new(&source);
+        self.open_extract_task_for(ui, &source);
+    }
+
+    /// 用指定文件作为提取源；路径为空时表单留空等待用户填写。
+    pub fn open_extract_task_for(&mut self, ui: &mut Ui<'_>, source: &Path) {
+        self.extract = ExtractDraft::new(&source.to_string_lossy());
         self.form_error.clear();
         ui.open_dialog(EXTRACT_TASK);
     }
@@ -48,6 +70,7 @@ impl Shell {
         self.rename_dialog(ui);
         self.delete_task_dialog(ui);
         self.delete_preset_dialog(ui);
+        self.delete_file_dialog(ui);
         self.shortcuts_dialog(ui);
     }
 
@@ -298,6 +321,46 @@ impl Shell {
             }
         } else if ui.dialog_dismissed(DELETE_PRESET) {
             self.delete_preset_target = None;
+        }
+    }
+
+    fn delete_file_dialog(&mut self, ui: &mut Ui<'_>) {
+        let Some(path) = self.ws_delete_target.clone() else {
+            return;
+        };
+        let lang = self.settings.lang;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let confirmed = ui
+            .alert_dialog(
+                DELETE_FILE,
+                tf!(lang, "删除文件「{name}」？", "Delete file “{name}”?"),
+            )
+            .description(tr(
+                lang,
+                "文件会从磁盘上删除，无法恢复。",
+                "The file is removed from disk and cannot be recovered.",
+            ))
+            .cancel(tr(lang, "取消", "Cancel"))
+            .confirm(tr(lang, "删除", "Delete"))
+            .danger()
+            .confirmed();
+        if confirmed {
+            self.ws_delete_target = None;
+            match self.engine.delete_workspace_file(&path) {
+                Ok(()) => {
+                    self.sync_files();
+                    ui.toast(tf!(lang, "已删除「{name}」", "Deleted “{name}”"))
+                        .success();
+                }
+                Err(error) => {
+                    ui.toast(error).danger();
+                }
+            }
+        } else if ui.dialog_dismissed(DELETE_FILE) {
+            self.ws_delete_target = None;
         }
     }
 

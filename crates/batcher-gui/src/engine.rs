@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use batcher_core::media::MediaInfo;
+use batcher_core::media::{DirListing, MediaInfo};
 use batcher_core::model::{Preset, Task};
 use batcher_core::presets::builtin_presets;
 use batcher_core::queue::QueueEvent;
@@ -31,8 +31,10 @@ pub struct Engine {
     pub tasks: Vec<Task>,
     pub presets: Vec<Preset>,
     pub workspace_dir: PathBuf,
-    /// 工作区里扫描到的视频文件。
+    /// 已加载目录里的视频文件（随目录展开逐步增加）。
     pub files: Vec<PathBuf>,
+    /// 已加载的目录内容；目录只在展开时读取一层，不做递归扫描。
+    pub workspace_dirs: HashMap<PathBuf, DirListing>,
     /// 已经探测过的文件。命中缓存时界面直接读，不再起 ffprobe。
     pub probes: HashMap<PathBuf, MediaInfo>,
     pub probe_errors: HashMap<PathBuf, String>,
@@ -57,6 +59,7 @@ impl Engine {
             presets: Vec::new(),
             workspace_dir: PathBuf::from("."),
             files: Vec::new(),
+            workspace_dirs: HashMap::new(),
             probes: HashMap::new(),
             probe_errors: HashMap::new(),
             probing: Vec::new(),

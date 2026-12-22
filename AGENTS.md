@@ -36,7 +36,7 @@ crates/batcher/       唯一 bin：默认 GUI，支持 --gui / --tui / --help / 
   - `build_track_job` 生成逐轨提取：`-map 0:<index> -c copy`；附件用输入侧 `-dump_attachment:<index> <output> -i <input> -f null -`。后缀留空时根据编码/容器表自动选择，填了不兼容后缀会在规划阶段报错。输出名形如 `<stem>.a<index>.<ext>`、`.s<index>.<ext>`、`.v<index>.<ext>`、`.t<index>.<ext>`。
   - `build_remove_tracks_job` 生成额外的去轨道视频：`-map 0 -map -0:<index>... -c copy`，原视频不动。
   - `finish_plan` 按规范化路径（含大小写不敏感比较）去重输出路径，`check_output`/`input_paths` 用真实路径和 `same_file` 识别输入输出重合、硬链接、符号链接。两端创建任务都通过 `plan::TaskPlan` 校验与组装；`QueueJob::for_task_item` 执行前再次检查输出与输入。
-- **`media/`**：`scan_inputs_with` 扫描视频并排除输出目录；默认只扫第一层，递归时遍历子目录、跳过点目录、避免目录环。`probe` 调用 ffprobe，解析流类型、编码/profile、帧率、像素格式、位深、声道、采样率、语言、标题、默认/强制轨等；`StreamInfo`/`StreamKind` 可 serde。`scan_fonts` 识别 ttf/otf/ttc。
+- **`media/`**：`scan_inputs_with` 扫描视频并排除输出目录；默认只扫第一层，递归时遍历子目录、跳过点目录与 `node_modules`/`target`、避免目录环，并且不把 `.d.ts` 声明文件当成 `.ts` 视频。`scan_dir` 只读取目录一层（直接子目录与直接子视频文件），供工作区懒加载使用。`probe` 调用 ffprobe，解析流类型、编码/profile、帧率、像素格式、位深、声道、采样率、语言、标题、默认/强制轨等；`StreamInfo`/`StreamKind` 可 serde。`scan_fonts` 识别 ttf/otf/ttc。
 - **`queue/`**：`spawn_jobs` 在后台线程顺序执行一个批次的 `QueueJob`，发送 `Started/CommandStarted/Progress/Log/CommandFinished/Finished/Failed/Cancelled` 事件；只在 ffmpeg 上注入 `-progress pipe:1 -nostats`。`RunHandle.stop()` 取消并 kill 子进程，`join()` 等待 worker。带输出时先创建同目录临时文件，ffmpeg 写临时文件（对 ffmpeg 参数使用临时文件专属 `-y`，正式文件仍由提交器保护），成功再提交，失败/取消清理临时文件；目标已存在且无授权时在启动前失败。`with_input_probe` 让 worker 线程执行时 probe 输入时长，避免阻塞界面。
 - **`output.rs`**：`OutputCommit` 创建独占临时文件（保留目标扩展名），提交前检查临时输出是非空普通文件；不覆盖时用 `renameat_with(RENAME_NOREPLACE)`（macOS/Linux，依赖 rustix）或 `MoveFileExW`（Windows），回退硬链接；覆盖模式原子替换。`authorize_overwrite` 只对下一次提交生效，即使提交失败也会消耗授权。
 - **`store.rs`**：SQLite（SeaORM + sqlx-sqlite），默认 `~/.config/batcher/batcher.db`（`BATCHER_DATA_DIR` 覆盖目录，`open_dir` 只打开不导入旧文件）。关系型表结构见 `store/schema.rs`：`tasks`（主表）、`task_jobs`（子任务，PK `(task_id, position)`）、`task_attempts`（每次尝试）、`task_logs`（任务级日志 `scope = -1`，尝试日志用子任务序号）、`presets`（`position` 保序）、`meta`（少量程序设置，仍是 KV）。只有 ffmpeg argv 与 `task_form` 表单快照保留 JSON 文本列。打开时开 `foreign_keys`/WAL，删任务级联清子表；`save_task` 在一个事务里整批替换子表。`store/migrate.rs` 在打开时把旧 KV 库（`tasks(id, payload)`/`presets(id, payload)`）一次性搬进新表：先读出 payload，再在同一事务里删旧表、建新表、写入，失败整体回滚；迁移成功后不保留任何备份表，重复打开不会再次迁移。`initialize_presets(data_dir)` 在没有预设记录（`presetsSaved` 标记）时导入一次 `presets/advance_presets.json`（`presetsImported` 标记），支持对象或字符串数组；损坏记录去重写入 `warnings()`，损坏的任务 JSON 跳过不崩溃。`close()` 释放运行时/数据库连接。没有 bbolt 迁移。
@@ -57,7 +57,7 @@ crates/batcher/       唯一 bin：默认 GUI，支持 --gui / --tui / --help / 
 
 ## GUI（batcher-gui）
 
-- CPUI 无边框桌面窗口，`crates/batcher/src/main.rs` 默认调用 `batcher_gui::run()`。页面包括任务队列、文件工作区（目录树、勾选、result/ 产物、预览信息）、转码预设、设置；设置持久化到 `~/.config/batcher/shell.conf`（`BATCHER_SHELL_CONFIG` 覆盖）。
+- CPUI 无边框桌面窗口，`crates/batcher/src/main.rs` 默认调用 `batcher_gui::run()`。页面包括任务队列、文件工作区（目录树、勾选、result/ 产物、预览信息；单文件右键菜单可创建任务/提取任务/删除文件）、转码预设、设置；工作区目录按展开懒加载，只读取展开目录的一层内容，不递归扫描整个工作区；设置持久化到 `~/.config/batcher/shell.conf`（`BATCHER_SHELL_CONFIG` 覆盖）。侧边栏顺序：文件工作区、任务队列、转码预设。
 - `model.rs`/`components.rs`/`views/queue/` 必须覆盖 `Status::Skipped`/`Cancelled`；预设摘要使用 Core 的 `preset_args`；预设编辑页允许清除 `Preset.command_args` 回到结构化设置。
 
 ## 测试约定

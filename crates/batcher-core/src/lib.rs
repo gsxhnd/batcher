@@ -12,8 +12,8 @@ pub use command::{
     build_track_job, format_command, parse_advance,
 };
 pub use media::{
-    MediaInfo, ProbeError, StreamInfo, StreamKind, format_bitrate, format_duration, format_size,
-    probe, scan_fonts, scan_inputs, scan_inputs_with, scan_videos,
+    DirListing, MediaInfo, ProbeError, StreamInfo, StreamKind, format_bitrate, format_duration,
+    format_size, probe, scan_dir, scan_fonts, scan_inputs, scan_inputs_with, scan_videos,
 };
 pub use model::{
     LogLevel, LogLine, Preset, PresetList, Status, Subtask, SubtitleGroup, Task, VideoBatchOption,

@@ -144,6 +144,16 @@ pub fn outline_icon(ui: &mut Ui<'_>, icon: IconName, tip: &str) -> bool {
         .clicked()
 }
 
+pub fn primary_icon(ui: &mut Ui<'_>, icon: IconName, tip: &str) -> bool {
+    ui.button(tip)
+        .small()
+        .icon(icon)
+        .primary()
+        .icon_only()
+        .tooltip(tip)
+        .clicked()
+}
+
 pub fn mini_progress(ui: &mut Ui<'_>, fraction: f32, color: Color, width: f32) {
     let f = fraction.clamp(0.0, 1.0);
     ui.canvas(width, 5.0).paint(move |p| {
@@ -209,17 +219,6 @@ pub fn segmented_progress(ui: &mut Ui<'_>, task: &Task, height: f32) {
                 );
             }
         }
-    });
-}
-
-pub fn kv_row(ui: &mut Ui<'_>, key: &str, value: impl Display) {
-    ui.row().w_fill().gap(8).items_start().children(|ui| {
-        ui.text(key).text_sm().muted().w(64.0).line_height(20.0);
-        ui.text(value)
-            .text_sm()
-            .w_fill()
-            .line_height(20.0)
-            .selectable();
     });
 }
 

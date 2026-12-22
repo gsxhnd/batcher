@@ -2,21 +2,72 @@
 
 mod files;
 mod info;
+mod path_bar;
 mod tree;
 
-use crate::app::Shell;
-use crate::components::{divider, outline_icon, page_header};
+use crate::app::{DELETE_FILE, Shell};
+use crate::components::{divider, outline_icon, page_header, primary_icon};
 use crate::i18n::tr;
 use crate::model::FileEntry;
 use crate::tf;
 use cpui::{IconName, Ui};
-use files::files_panel;
+use files::{FileAction, files_panel};
 use info::info_panel;
+use path_bar::{PathBarAction, path_bar};
+
+const FOLDER_DIALOG: &str = "workspace-folder-dialog";
+
+/// 用系统文件管理器打开目录：macOS `open`、Windows `explorer`、Linux `xdg-open`。
+fn open_in_file_manager(dir: &std::path::Path, ui: &mut Ui<'_>, lang: crate::i18n::Lang) {
+    let (program, args): (&str, Vec<std::ffi::OsString>) = {
+        #[cfg(target_os = "macos")]
+        {
+            ("open", vec![dir.as_os_str().to_owned()])
+        }
+        #[cfg(target_os = "windows")]
+        {
+            ("explorer", vec![dir.as_os_str().to_owned()])
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            ("xdg-open", vec![dir.as_os_str().to_owned()])
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]
+        {
+            ("", Vec::new())
+        }
+    };
+    let result = if program.is_empty() {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "unsupported platform",
+        ))
+    } else {
+        std::process::Command::new(program)
+            .args(&args)
+            .spawn()
+            .map(|_| ())
+    };
+    match result {
+        Ok(()) => {
+            ui.toast(tr(lang, "已在文件管理器中打开", "Opened in file manager"))
+                .success();
+        }
+        Err(_) => {
+            ui.toast(tr(
+                lang,
+                "打开文件管理器失败",
+                "Could not open file manager",
+            ))
+            .danger();
+        }
+    }
+}
 
 impl Shell {
     pub fn workspace_page(&mut self, ui: &mut Ui<'_>) {
         let lang = self.settings.lang;
-        if let Some(paths) = ui.file_dialog_result("workspace-folder-dialog")
+        if let Some(paths) = ui.file_dialog_result(FOLDER_DIALOG)
             && let Some(path) = paths.first().cloned()
         {
             let text = path.to_string_lossy().into_owned();
@@ -54,77 +105,57 @@ impl Shell {
                 ) {
                     refresh = true;
                 }
-                if ui
-                    .button(tr(lang, "提取任务", "Extract Task"))
-                    .icon(IconName::Scissors)
-                    .small()
-                    .outline()
-                    .clicked()
-                {
+                if outline_icon(ui, IconName::Scissors, tr(lang, "提取任务", "Extract Task")) {
                     open_extract = true;
                 }
-                if ui
-                    .button(tr(lang, "新建任务", "New Task"))
-                    .icon(IconName::Plus)
-                    .small()
-                    .primary()
-                    .clicked()
-                {
+                if primary_icon(ui, IconName::Plus, tr(lang, "新建任务", "New Task")) {
                     open_new = true;
                 }
             },
         );
         if refresh {
             self.engine.rescan_workspace();
+            self.ws_expanded.clear();
             self.sync_files();
+            ui.request_repaint();
             ui.toast(tr(lang, "已重新扫描目录", "Folder rescanned"))
                 .success();
         }
-        let muted_fg = ui.theme().muted_foreground;
-        let mut choose_folder = false;
-        let switch_folder = ui
-            .row()
-            .w_fill()
-            .px(14)
-            .py(7)
-            .gap(8)
-            .items_center()
-            .children(|ui| {
-                ui.icon(IconName::FolderOpen).size(15).text_color(muted_fg);
-                let submitted = ui
-                    .text_input(&mut self.ws_dir_input)
-                    .placeholder(&workspace_display)
-                    .aria_label(tr(lang, "工作区目录", "Workspace folder"))
-                    .tooltip(&workspace_display)
-                    .w_fill()
-                    .small()
-                    .submitted();
-                let picked = ui
-                    .button(tr(lang, "选择文件夹", "Choose folder"))
-                    .icon(IconName::FolderOpen)
-                    .outline()
-                    .small()
-                    .clicked();
-                if picked {
-                    choose_folder = true;
-                }
-                let clicked = ui
-                    .button(tr(lang, "切换目录", "Switch folder"))
-                    .outline()
-                    .small()
-                    .clicked();
-                submitted || clicked
-            });
-        if choose_folder {
-            ui.show_file_dialog(
-                "workspace-folder-dialog",
-                cpui::FileDialog::open_folder()
-                    .title(tr(lang, "选择工作区文件夹", "Choose workspace folder"))
-                    .directory(self.engine.workspace_dir.clone()),
-            );
+
+        // 输入框始终显示当前目录；只有工作区目录真的变了（面包屑/双击/对话框/回车）
+        // 才回填，避免每帧覆盖用户正在输入的内容。
+        if self.ws_dir_synced != self.engine.workspace_dir {
+            self.ws_dir_synced = self.engine.workspace_dir.clone();
+            self.ws_dir_input = workspace_display.clone();
         }
-        if switch_folder {
-            self.apply_workspace_dir(ui);
+        let action = path_bar(ui, lang, &self.engine.workspace_dir, &mut self.ws_dir_input);
+        match action {
+            PathBarAction::None => {}
+            PathBarAction::Jump(path) => {
+                self.apply_workspace_path(ui, path);
+            }
+            PathBarAction::Apply => {
+                self.apply_workspace_dir(ui);
+            }
+            PathBarAction::Reset => {
+                self.ws_dir_input = workspace_display.clone();
+            }
+            PathBarAction::ChooseFolder => {
+                ui.show_file_dialog(
+                    FOLDER_DIALOG,
+                    cpui::FileDialog::open_folder()
+                        .title(tr(lang, "选择工作区文件夹", "Choose workspace folder"))
+                        .directory(self.engine.workspace_dir.clone()),
+                );
+            }
+            PathBarAction::OpenFolder => {
+                open_in_file_manager(&self.engine.workspace_dir, ui, lang);
+            }
+            PathBarAction::CopyPath => {
+                ui.copy_text(&workspace_display);
+                ui.toast(tr(lang, "已复制工作区路径", "Workspace path copied"))
+                    .success();
+            }
         }
         divider(ui);
         if open_new {
@@ -135,13 +166,16 @@ impl Shell {
         }
 
         let mut dirty = false;
+        let mut file_action: Option<(usize, FileAction)> = None;
+        let mut expand_request: Option<std::path::PathBuf> = None;
+        let mut enter_request: Option<std::path::PathBuf> = None;
         {
             let Shell {
                 engine,
                 files,
                 ws_cursor,
                 ws_query,
-                ws_collapsed,
+                ws_expanded,
                 ws_info_width,
                 ..
             } = self;
@@ -156,6 +190,8 @@ impl Shell {
             let files_ref: &[FileEntry] = files.as_slice();
             let probes = &engine.probes;
             let probe_errors = &engine.probe_errors;
+            let workspace_dir = &engine.workspace_dir;
+            let listings = &engine.workspace_dirs;
             let probing: Vec<&std::path::PathBuf> = engine
                 .files
                 .iter()
@@ -168,24 +204,28 @@ impl Shell {
                     .max(430.0)
                     .min_rest(360.0)
                     .first(|ui| {
-                        files_panel(
+                        file_action = files_panel(
                             ui,
                             lang,
-                            &engine.workspace_dir,
+                            workspace_dir,
+                            listings,
                             files_ref,
                             probes,
                             ws_query,
                             show_products,
-                            ws_collapsed,
+                            ws_expanded,
                             cursor_now,
                             &mut cursor_edit,
                             &mut toggles,
+                            &mut expand_request,
+                            &mut enter_request,
                         );
                     })
                     .second(|ui| {
                         info_panel(
                             ui,
                             lang,
+                            workspace_dir,
                             files_ref,
                             cursor_now,
                             probes,
@@ -207,6 +247,32 @@ impl Shell {
             }
             if dirty {
                 ui.request_repaint();
+            }
+        }
+
+        // 双击目录：进入该目录并把它作为新的工作区根目录。
+        // 双击的第一下已经触发过展开/折叠，这里直接切目录，丢弃那次展开请求。
+        if let Some(path) = enter_request {
+            self.apply_workspace_path(ui, path);
+        } else if let Some(path) = expand_request {
+            // 展开目录时只读取该目录的一层内容。
+            if self.engine.load_workspace_dir(&path) {
+                self.sync_files();
+            }
+            ui.request_repaint();
+        }
+
+        // 右键菜单操作：在借用块结束后再改 Shell 状态。
+        if let Some((index, action)) = file_action
+            && let Some(path) = self.files.get(index).map(|file| file.path.clone())
+        {
+            match action {
+                FileAction::CreateTask => self.open_new_task_for(ui, &path),
+                FileAction::ExtractTask => self.open_extract_task_for(ui, &path),
+                FileAction::Delete => {
+                    self.ws_delete_target = Some(path);
+                    ui.open_dialog(DELETE_FILE);
+                }
             }
         }
 

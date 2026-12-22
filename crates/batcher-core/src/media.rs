@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub use format::{format_bitrate, format_duration, format_elapsed, format_size};
 pub use probe::{ProbeError, parse_frame_rate, probe};
-pub use scan::{scan_fonts, scan_inputs, scan_inputs_with, scan_videos};
+pub use scan::{DirListing, scan_dir, scan_fonts, scan_inputs, scan_inputs_with, scan_videos};
 
 /// 流类型。附件与数据流也保留，界面自行决定是否展示。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -209,13 +209,41 @@ mod tests {
     fn scan_videos_finds_known_extensions_recursively() {
         let dir = temp_dir("scan");
         std::fs::create_dir_all(dir.join("nested")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(dir.join("target/debug")).unwrap();
         std::fs::write(dir.join("a.mp4"), b"").unwrap();
         std::fs::write(dir.join("nested").join("b.MKV"), b"").unwrap();
+        std::fs::write(dir.join("nested").join("types.d.ts"), b"").unwrap();
+        std::fs::write(dir.join("nested").join("stream.ts"), b"").unwrap();
+        std::fs::write(dir.join("node_modules/pkg/index.ts"), b"").unwrap();
+        std::fs::write(dir.join("target/debug/out.mp4"), b"").unwrap();
         std::fs::write(dir.join("note.txt"), b"").unwrap();
         let files = scan_videos(&dir).unwrap();
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 3);
         assert!(files[0].ends_with("a.mp4"));
         assert!(files[1].ends_with("b.MKV"));
+        assert!(files[2].ends_with("stream.ts"));
+    }
+
+    #[test]
+    fn scan_dir_reads_one_level_without_recursing() {
+        let dir = temp_dir("scan-dir");
+        std::fs::create_dir_all(dir.join("clips/nested")).unwrap();
+        std::fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::write(dir.join("a.mp4"), b"").unwrap();
+        std::fs::write(dir.join("types.d.ts"), b"").unwrap();
+        std::fs::write(dir.join("note.txt"), b"").unwrap();
+        std::fs::write(dir.join("clips/b.mkv"), b"").unwrap();
+        std::fs::write(dir.join("clips/nested/c.mkv"), b"").unwrap();
+        let listing = scan_dir(&dir).unwrap();
+        let dir_names: Vec<String> = listing
+            .dirs
+            .iter()
+            .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(dir_names, vec!["clips"]);
+        assert_eq!(listing.files, vec![dir.join("a.mp4")]);
     }
 
     #[test]

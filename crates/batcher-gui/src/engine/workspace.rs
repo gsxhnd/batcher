@@ -1,15 +1,53 @@
 use std::path::{Path, PathBuf};
 
-use batcher_core::media::{self, scan_videos};
+use batcher_core::media::{self, scan_dir};
 
 use super::{Engine, ProbeResult};
 
 impl Engine {
+    /// 回到工作区根目录：清空目录缓存，只读取根目录的一层内容。
     pub fn rescan_workspace(&mut self) {
-        self.files = scan_videos(&self.workspace_dir).unwrap_or_default();
+        self.files.clear();
+        self.workspace_dirs.clear();
+        let root = self.workspace_dir.clone();
+        self.load_workspace_dir(&root);
         self.probes.retain(|path, _| self.files.contains(path));
         self.probe_errors
             .retain(|path, _| self.files.contains(path));
+    }
+
+    /// 读取一个目录的直接子项；重复调用已加载目录不会再次访问磁盘。
+    pub fn load_workspace_dir(&mut self, dir: &Path) -> bool {
+        if self.workspace_dirs.contains_key(dir) {
+            return false;
+        }
+        let listing = scan_dir(dir).unwrap_or_default();
+        for path in &listing.files {
+            if !self.files.iter().any(|loaded| loaded == path) {
+                self.files.push(path.clone());
+            }
+        }
+        self.files.sort();
+        self.workspace_dirs.insert(dir.to_path_buf(), listing);
+        true
+    }
+
+    /// 删除工作区里的单个文件，并清掉探测缓存后刷新它所在目录。
+    pub fn delete_workspace_file(&mut self, path: &Path) -> Result<(), String> {
+        if !path.is_file() {
+            return Err(format!("文件不存在：{}", path.display()));
+        }
+        std::fs::remove_file(path).map_err(|error| format!("删除文件失败：{error}"))?;
+        self.probes.remove(path);
+        self.probe_errors.remove(path);
+        self.files.retain(|loaded| loaded != path);
+        if let Some(parent) = path.parent()
+            && self.workspace_dirs.contains_key(parent)
+        {
+            self.workspace_dirs.remove(parent);
+            self.load_workspace_dir(parent);
+        }
+        Ok(())
     }
 
     pub fn set_workspace_dir(&mut self, dir: impl Into<PathBuf>) -> bool {
@@ -52,6 +90,10 @@ impl Engine {
     pub(super) fn drain_probes(&mut self) {
         while let Ok(result) = self.probe_rx.try_recv() {
             self.probing.retain(|path| *path != result.path);
+            // 文件可能在探测期间被删除或换目录，结果直接丢掉。
+            if !self.files.contains(&result.path) {
+                continue;
+            }
             match result.info {
                 Ok(info) => {
                     self.probes.insert(result.path, info);

@@ -5,6 +5,16 @@ const VIDEO_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "mov", "avi", "webm", "m4v", "ts", "m2ts", "mpg", "mpeg",
 ];
 
+/// 扫描工作区时直接跳过的依赖/构建目录，避免扫描大型工程把大量无关文件带进列表。
+const SKIPPED_DIR_NAMES: &[&str] = &["node_modules", "target"];
+
+/// TypeScript 声明文件（`.d.ts`）不是 MPEG-TS 视频，避免被 `.ts` 扩展名误收。
+fn is_typescript_declaration(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().ends_with(".d.ts"))
+}
+
 /// 解析一次任务的输入文件。
 ///
 /// 源是目录时递归扫描，并**排除输出目录下的产物**，否则上一批的输出会被当成下一批的输入再转一遍。
@@ -69,10 +79,15 @@ fn scan_tree(
                 continue;
             }
             if path.is_dir() {
-                if recursive {
+                let skipped = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| SKIPPED_DIR_NAMES.contains(&name));
+                if recursive && !skipped {
                     subdirs.push(path);
                 }
             } else if path.is_file()
+                && !(wanted.is_empty() && is_typescript_declaration(&path))
                 && path
                     .extension()
                     .and_then(|ext| ext.to_str())
@@ -122,6 +137,62 @@ pub fn scan_fonts(dir: impl AsRef<Path>) -> std::io::Result<Vec<PathBuf>> {
 /// 递归扫描目录下已知扩展名的视频文件，按路径排序。
 pub fn scan_videos(dir: impl AsRef<Path>) -> std::io::Result<Vec<PathBuf>> {
     scan_tree(dir.as_ref(), true, "", None)
+}
+
+/// 单层目录内容：直接子目录与直接子视频文件，按名称排序。
+#[derive(Debug, Default)]
+pub struct DirListing {
+    pub dirs: Vec<PathBuf>,
+    pub files: Vec<PathBuf>,
+}
+
+fn sort_by_file_name(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        let name = |path: &Path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        name(a).cmp(&name(b)).then_with(|| a.cmp(b))
+    });
+}
+
+/// 只读取目录的一层：返回直接子目录与直接子视频文件，不进入子目录。
+///
+/// 工作区按需展开目录时使用，避免一次性递归扫描大型目录。
+pub fn scan_dir(dir: impl AsRef<Path>) -> std::io::Result<DirListing> {
+    let mut listing = DirListing::default();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let name = name.to_string_lossy();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if SKIPPED_DIR_NAMES.contains(&name.as_ref()) {
+                continue;
+            }
+            listing.dirs.push(path);
+        } else if path.is_file()
+            && !is_typescript_declaration(&path)
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    VIDEO_EXTENSIONS
+                        .iter()
+                        .any(|video| video.eq_ignore_ascii_case(ext))
+                })
+        {
+            listing.files.push(path);
+        }
+    }
+    sort_by_file_name(&mut listing.dirs);
+    sort_by_file_name(&mut listing.files);
+    Ok(listing)
 }
 
 #[cfg(test)]

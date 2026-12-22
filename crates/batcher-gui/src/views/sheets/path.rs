@@ -3,7 +3,7 @@ use crate::model::TaskDraft;
 use cpui::{FileDialog, IconName, Ui};
 use std::path::{Path, PathBuf};
 
-pub(super) fn expand_home(raw: &str) -> PathBuf {
+pub(crate) fn expand_home(raw: &str) -> PathBuf {
     let trimmed = raw.trim();
     if trimmed == "~" {
         return home_dir().unwrap_or_else(|| PathBuf::from("~"));
@@ -55,7 +55,7 @@ fn child_dir_suggestions(dir: &Path, prefix: &str, limit: usize) -> Vec<PathBuf>
     out
 }
 
-pub(super) fn smart_dir_suggestions(
+pub(crate) fn smart_dir_suggestions(
     input: &str,
     workspace_dir: &Path,
     source_hint: Option<&Path>,
@@ -121,7 +121,12 @@ pub(super) fn smart_dir_suggestions(
     out
 }
 
-fn suggestion_label(path: &Path, current_input: &str, workspace_dir: &Path, lang: Lang) -> String {
+pub(crate) fn suggestion_label(
+    path: &Path,
+    current_input: &str,
+    workspace_dir: &Path,
+    lang: Lang,
+) -> String {
     if path == workspace_dir {
         return tr(lang, "工作区根目录", "Workspace").to_string();
     }
@@ -139,7 +144,7 @@ fn suggestion_label(path: &Path, current_input: &str, workspace_dir: &Path, lang
         .unwrap_or_else(|| path.to_string_lossy().into_owned())
 }
 
-pub(super) fn dir_suggestion_row(
+pub(crate) fn dir_suggestion_row(
     ui: &mut Ui<'_>,
     lang: Lang,
     suggestions: &[PathBuf],
@@ -173,12 +178,31 @@ pub(super) fn dir_suggestion_row(
     chosen
 }
 
+/// 源对应的默认输出目录：目录源是 `<源>/result`，单个文件是 `<文件所在目录>/result`。
+pub(super) fn default_output_for(source: &str) -> PathBuf {
+    let path = expand_home(source);
+    let is_file_like = path.is_file()
+        || (!path.is_dir()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| !ext.is_empty()));
+    let base = if is_file_like {
+        path.parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        path
+    };
+    base.join("result")
+}
+
 pub(super) fn sync_output_with_source(draft: &mut TaskDraft, old_source: &str) {
-    let old_auto = expand_home(old_source).join("result");
+    let old_auto = default_output_for(old_source);
     let current_output = expand_home(&draft.output);
     if draft.output.trim().is_empty() || current_output == old_auto {
-        draft.output = expand_home(&draft.source)
-            .join("result")
+        draft.output = default_output_for(&draft.source)
             .to_string_lossy()
             .into_owned();
     }
@@ -246,6 +270,14 @@ mod tests {
         custom.source = "/videos/new".into();
         sync_output_with_source(&mut custom, "/videos/old");
         assert_eq!(custom.output, "/custom/out");
+    }
+
+    #[test]
+    fn single_file_source_outputs_under_its_folder() {
+        let mut draft = TaskDraft::new("/videos/clip.mp4", "/videos/result");
+        draft.source = "/videos/clips/clip.mp4".into();
+        sync_output_with_source(&mut draft, "/videos/clip.mp4");
+        assert_eq!(draft.output, "/videos/clips/result");
     }
 
     #[test]

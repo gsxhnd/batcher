@@ -237,3 +237,42 @@ fn resumes_at_the_second_command_and_leaves_the_completed_subtask_untouched() {
     assert!(pending.is_file());
     assert_eq!(fs::read(done).unwrap(), "原有输出".as_bytes());
 }
+
+#[test]
+fn workspace_loads_only_root_until_directory_expands() {
+    let (mut engine, dir) = test_engine("lazy-workspace");
+    let clips = dir.join("clips");
+    let nested = clips.join("nested");
+    fs::create_dir_all(&nested).unwrap();
+    fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+    fs::write(dir.join("a.mp4"), b"").unwrap();
+    fs::write(clips.join("b.mkv"), b"").unwrap();
+    fs::write(nested.join("c.mov"), b"").unwrap();
+    fs::write(dir.join("node_modules/pkg/skip.mp4"), b"").unwrap();
+
+    assert!(engine.set_workspace_dir(&dir));
+    assert_eq!(engine.files, vec![dir.join("a.mp4")]);
+    let root = engine.workspace_dirs.get(&dir).unwrap();
+    assert_eq!(root.dirs, vec![clips.clone()]);
+    assert_eq!(root.files, vec![dir.join("a.mp4")]);
+    assert!(!engine.files.contains(&clips.join("b.mkv")));
+
+    assert!(engine.load_workspace_dir(&clips));
+    assert_eq!(engine.files, vec![dir.join("a.mp4"), clips.join("b.mkv")]);
+    assert!(!engine.files.contains(&nested.join("c.mov")));
+    assert!(!engine.load_workspace_dir(&clips));
+
+    assert!(engine.load_workspace_dir(&nested));
+    assert!(engine.files.contains(&nested.join("c.mov")));
+
+    engine.delete_workspace_file(&clips.join("b.mkv")).unwrap();
+    assert!(!engine.files.contains(&clips.join("b.mkv")));
+    assert!(
+        !engine
+            .workspace_dirs
+            .get(&clips)
+            .unwrap()
+            .files
+            .contains(&clips.join("b.mkv"))
+    );
+}

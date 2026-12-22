@@ -1,7 +1,7 @@
 //! 新建任务与提取任务的侧边表单。
 
 mod extract;
-mod path;
+pub(crate) mod path;
 mod task;
 
 pub use extract::extract_form;

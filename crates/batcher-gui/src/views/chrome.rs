@@ -132,14 +132,14 @@ impl Shell {
         ui.column().w_fill().pt(8).gap(2).children(|ui| {
             for (page, icon, badge) in [
                 (
-                    Page::Queue,
-                    IconName::ListTree,
-                    (active > 0).then_some(active),
-                ),
-                (
                     Page::Workspace,
                     IconName::FolderOpen,
                     (selected > 0).then_some(selected),
+                ),
+                (
+                    Page::Queue,
+                    IconName::ListTree,
+                    (active > 0).then_some(active),
                 ),
                 (
                     Page::Presets,

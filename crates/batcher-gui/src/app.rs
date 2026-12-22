@@ -21,6 +21,7 @@ pub const EXTRACT_TASK: &str = "extract-task";
 pub const RENAME_TASK: &str = "rename-task";
 pub const DELETE_TASK: &str = "delete-task";
 pub const DELETE_PRESET: &str = "delete-preset";
+pub const DELETE_FILE: &str = "delete-file";
 pub const SHORTCUTS: &str = "shortcuts";
 
 pub struct Shell {
@@ -39,10 +40,13 @@ pub struct Shell {
     pub files: Vec<FileEntry>,
     pub ws_cursor: usize,
     pub ws_query: String,
-    pub ws_collapsed: HashSet<PathBuf>,
+    /// 展开的目录；目录内容只在展开时按需加载。
+    pub ws_expanded: HashSet<PathBuf>,
     pub ws_info_width: f32,
     /// 工作区目录输入框的内容。
     pub ws_dir_input: String,
+    /// 上一次同步进输入框的工作区目录；目录变化时把输入框回填成新路径。
+    pub ws_dir_synced: PathBuf,
     pub selected_preset: usize,
     pub delete_preset_target: Option<usize>,
     pub draft: TaskDraft,
@@ -50,6 +54,8 @@ pub struct Shell {
     pub rename_text: String,
     pub rename_target: Option<String>,
     pub delete_target: Option<String>,
+    /// 工作区里等待确认删除的文件。
+    pub ws_delete_target: Option<PathBuf>,
     /// 上一次操作的错误信息，弹窗内展示。
     pub form_error: String,
 }
@@ -74,9 +80,10 @@ impl Shell {
             files: Vec::new(),
             ws_cursor: 0,
             ws_query: String::new(),
-            ws_collapsed: HashSet::new(),
+            ws_expanded: HashSet::new(),
             ws_info_width: 284.0,
             ws_dir_input: String::new(),
+            ws_dir_synced: PathBuf::new(),
             selected_preset: 0,
             delete_preset_target: None,
             draft: TaskDraft::new(&workspace, &output),
@@ -84,15 +91,17 @@ impl Shell {
             rename_text: String::new(),
             rename_target: None,
             delete_target: None,
+            ws_delete_target: None,
             form_error: String::new(),
         };
         shell.sync_files();
         shell
     }
 
-    /// 用 engine 的扫描结果重建文件列表，保留仍然存在的勾选状态。
+    /// 用 engine 当前已加载的文件重建列表，保留仍然存在的勾选状态与光标位置。
     pub fn sync_files(&mut self) {
         let output_dir = self.engine.workspace_dir.join("result");
+        let cursor_path = self.files.get(self.ws_cursor).map(|file| file.path.clone());
         let previous: Vec<(PathBuf, bool)> = self
             .files
             .iter()
@@ -110,6 +119,11 @@ impl Shell {
                 entry
             })
             .collect();
+        if let Some(path) = cursor_path
+            && let Some(index) = self.files.iter().position(|file| file.path == path)
+        {
+            self.ws_cursor = index;
+        }
         if self.ws_cursor >= self.files.len() {
             self.ws_cursor = self.files.len().saturating_sub(1);
         }
@@ -117,24 +131,33 @@ impl Shell {
 
     /// 切换工作区目录：成功后重新扫描，失败时保留原目录并提示。
     pub fn apply_workspace_dir(&mut self, ui: &mut Ui<'_>) {
-        let lang = self.settings.lang;
         let input = self.ws_dir_input.trim().to_string();
         if input.is_empty() {
             return;
         }
-        if !self.engine.set_workspace_dir(&input) {
+        // 支持 `~` 开头，与新建任务表单的路径输入保持一致。
+        let path = crate::views::sheets::path::expand_home(&input);
+        self.apply_workspace_path(ui, path);
+    }
+
+    /// 直接按给定路径切换工作区（供面包屑点击跳转使用）。
+    pub fn apply_workspace_path(&mut self, ui: &mut Ui<'_>, path: PathBuf) -> bool {
+        let lang = self.settings.lang;
+        let shown = path.to_string_lossy().into_owned();
+        if !self.engine.set_workspace_dir(&path) {
             ui.toast(tf!(
                 lang,
-                "目录不存在：{input}",
-                "Folder not found: {input}"
+                "目录不存在：{shown}",
+                "Folder not found: {shown}"
             ))
             .danger();
-            return;
+            return false;
         }
-        self.ws_dir_input.clear();
+        self.ws_expanded.clear();
         self.sync_files();
         ui.toast(tr(lang, "已切换工作区目录", "Workspace folder switched"))
             .success();
+        true
     }
 
     fn apply_settings_if_needed(&mut self, ui: &mut Ui<'_>) {
@@ -153,6 +176,7 @@ impl Shell {
     /// 从数据库重新加载任务、预设与工作区。
     pub fn refresh(&mut self) {
         self.engine.reload();
+        self.ws_expanded.clear();
         self.sync_files();
         if self.selected_task >= self.engine.tasks.len() {
             self.selected_task = self.engine.tasks.len().saturating_sub(1);

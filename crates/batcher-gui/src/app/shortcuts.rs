@@ -5,7 +5,9 @@ use crate::model::Page;
 use crate::i18n::tr;
 use crate::settings::ThemeMode;
 
-use super::{DELETE_PRESET, DELETE_TASK, EXTRACT_TASK, NEW_TASK, RENAME_TASK, SHORTCUTS, Shell};
+use super::{
+    DELETE_FILE, DELETE_PRESET, DELETE_TASK, EXTRACT_TASK, NEW_TASK, RENAME_TASK, SHORTCUTS, Shell,
+};
 
 impl Shell {
     pub(super) fn shortcuts(&mut self, ui: &mut Ui<'_>) {
@@ -14,6 +16,7 @@ impl Shell {
             || ui.is_dialog_open(RENAME_TASK)
             || ui.is_dialog_open(DELETE_TASK)
             || ui.is_dialog_open(DELETE_PRESET)
+            || ui.is_dialog_open(DELETE_FILE)
             || ui.is_dialog_open(SHORTCUTS);
         if modal {
             return;
