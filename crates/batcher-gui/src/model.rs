@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use batcher_core::media::StreamKind as CoreStreamKind;
 use batcher_core::model::{LogLevel as CoreLogLevel, Preset};
 use cpui::{Color, IconName, Theme};
+use serde::{Deserialize, Serialize};
 
 use crate::i18n::{Lang, tr};
 
@@ -297,6 +298,7 @@ pub fn language_title(index: usize) -> &'static str {
 }
 
 /// 一条字幕流的表单状态。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SubtitleDraft {
     /// 勾选后按「视频同名 + 后缀」在视频所在目录匹配字幕文件。
     pub same_name: bool,
@@ -391,5 +393,170 @@ impl ExtractDraft {
             subtitle: true,
             overwrite: false,
         }
+    }
+}
+
+// ---- 表单快照：随任务落库，供“修改任务”重新打开表单 ----
+
+/// GUI 创建的转码任务表单快照。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskFormSnapshot {
+    pub checked_files: Vec<PathBuf>,
+    pub source: String,
+    pub output: String,
+    pub queue_name: String,
+    /// 预设 id：预设顺序变化后仍能找回同一条预设。
+    pub preset: String,
+    pub add_subtitle: bool,
+    pub groups: Vec<SubtitleDraft>,
+    pub add_fonts: bool,
+    pub fonts_dir: String,
+    pub overwrite: bool,
+}
+
+/// GUI 创建的提取任务表单快照。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExtractFormSnapshot {
+    pub source: String,
+    pub video: bool,
+    pub audio: bool,
+    pub subtitle: bool,
+    pub overwrite: bool,
+}
+
+/// 写进 `Task.task_form` 的 GUI 快照；与 TUI 的 `{"draft": …}` 快照互不干扰。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FormSnapshot {
+    Task(TaskFormSnapshot),
+    Extract(ExtractFormSnapshot),
+}
+
+impl FormSnapshot {
+    /// 按当前草稿与实际使用的预设 id 生成快照。
+    pub fn from_task_draft(draft: &TaskDraft, preset_id: &str) -> Self {
+        Self::Task(TaskFormSnapshot {
+            checked_files: draft.checked_files.clone(),
+            source: draft.source.clone(),
+            output: draft.output.clone(),
+            queue_name: draft.queue_name.clone(),
+            preset: preset_id.to_string(),
+            add_subtitle: draft.add_subtitle,
+            groups: draft.groups.clone(),
+            add_fonts: draft.add_fonts,
+            fonts_dir: draft.fonts_dir.clone(),
+            overwrite: draft.overwrite,
+        })
+    }
+
+    pub fn from_extract_draft(draft: &ExtractDraft) -> Self {
+        Self::Extract(ExtractFormSnapshot {
+            source: draft.source.clone(),
+            video: draft.video,
+            audio: draft.audio,
+            subtitle: draft.subtitle,
+            overwrite: draft.overwrite,
+        })
+    }
+
+    /// 从 `Task.task_form` 读出 GUI 快照；不是 GUI 快照或已损坏时返回 `None`。
+    pub fn from_task_form(form: &serde_json::Value) -> Option<Self> {
+        serde_json::from_value(form.get("gui")?.clone()).ok()
+    }
+
+    /// 包装成写进 `Task.task_form` 的 JSON。
+    pub fn to_task_form(&self) -> serde_json::Value {
+        let mut form = serde_json::Map::new();
+        if let Ok(gui) = serde_json::to_value(self) {
+            form.insert("gui".into(), gui);
+        }
+        serde_json::Value::Object(form)
+    }
+}
+
+impl TaskFormSnapshot {
+    /// 还原成可继续编辑的草稿；`preset` 是该预设在当前列表里的下标。
+    pub fn into_draft(self, preset: usize) -> TaskDraft {
+        let mut draft = TaskDraft::new(&self.source, &self.output);
+        draft.checked_files = self.checked_files;
+        draft.queue_name = self.queue_name;
+        draft.preset = preset;
+        draft.add_subtitle = self.add_subtitle;
+        draft.groups = self.groups;
+        draft.add_fonts = self.add_fonts;
+        draft.fonts_dir = self.fonts_dir;
+        draft.overwrite = self.overwrite;
+        draft
+    }
+}
+
+impl ExtractFormSnapshot {
+    /// 还原成可继续编辑的提取草稿。
+    pub fn into_draft(self) -> ExtractDraft {
+        ExtractDraft {
+            source: self.source,
+            video: self.video,
+            audio: self.audio,
+            subtitle: self.subtitle,
+            overwrite: self.overwrite,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_form_snapshot_round_trips_through_task_form() {
+        let mut draft = TaskDraft::new("/videos", "/videos/result");
+        draft.queue_name = "剧集".into();
+        draft.preset = 2;
+        draft.add_subtitle = true;
+        draft.groups.push(SubtitleDraft {
+            same_name: true,
+            suffix: "zh.srt".into(),
+            file: String::new(),
+            language: 0,
+            title: "简体中文".into(),
+            default: true,
+        });
+        draft.add_fonts = true;
+        draft.fonts_dir = "/fonts".into();
+        draft.overwrite = true;
+        draft.checked_files.push(PathBuf::from("/videos/a.mkv"));
+
+        let form = FormSnapshot::from_task_draft(&draft, "preset-id").to_task_form();
+        let Some(FormSnapshot::Task(restored)) = FormSnapshot::from_task_form(&form) else {
+            panic!("应当读回转码任务快照");
+        };
+        let restored = restored.into_draft(3);
+        assert_eq!(restored.source, draft.source);
+        assert_eq!(restored.output, draft.output);
+        assert_eq!(restored.queue_name, draft.queue_name);
+        assert_eq!(restored.preset, 3);
+        assert!(restored.add_subtitle && restored.add_fonts && restored.overwrite);
+        assert_eq!(restored.fonts_dir, draft.fonts_dir);
+        assert_eq!(restored.checked_files, draft.checked_files);
+        assert_eq!(restored.groups, draft.groups);
+    }
+
+    #[test]
+    fn extract_form_snapshot_round_trips_and_ignores_tui_snapshots() {
+        let mut draft = ExtractDraft::new("/videos/a.mkv");
+        draft.audio = false;
+        draft.overwrite = true;
+        let form = FormSnapshot::from_extract_draft(&draft).to_task_form();
+        let Some(FormSnapshot::Extract(restored)) = FormSnapshot::from_task_form(&form) else {
+            panic!("应当读回提取任务快照");
+        };
+        let restored = restored.into_draft();
+        assert_eq!(restored.source, draft.source);
+        assert!(restored.video && !restored.audio && restored.subtitle && restored.overwrite);
+
+        // TUI 写下的快照不是 GUI 快照，修改任务不能误读。
+        let tui = serde_json::json!({ "draft": { "source": "/videos" }, "preset": "x264" });
+        assert!(FormSnapshot::from_task_form(&tui).is_none());
+        assert!(FormSnapshot::from_task_form(&serde_json::json!({ "gui": 1 })).is_none());
     }
 }

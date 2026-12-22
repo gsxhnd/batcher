@@ -152,8 +152,42 @@ impl Engine {
         }
     }
 
+    /// 任务是否正在执行（有运行中的 ffmpeg 队列）。
+    pub fn is_running(&self, task_id: &str) -> bool {
+        self.runs.contains_key(task_id)
+    }
+
     /// 启动（或继续）一个任务：按快照里的命令逐条执行。
     pub fn start(&mut self, task_id: &str) -> Result<(), String> {
+        self.start_with(task_id, false)
+    }
+
+    /// 重新执行：把全部子任务重置为等待后从头启动，并允许覆盖已有输出。
+    pub fn rerun(&mut self, task_id: &str) -> Result<(), String> {
+        if self.runs.contains_key(task_id) {
+            return Err("任务已在执行".into());
+        }
+        let Some(task) = self.task_mut(task_id) else {
+            return Err("任务不存在".into());
+        };
+        if task.commands.is_empty() {
+            return Err("该任务没有可执行命令".into());
+        }
+        task.status = Status::Queued;
+        task.elapsed = "—".into();
+        task.speed = "—".into();
+        for sub in &mut task.subtasks {
+            sub.status = Status::Queued;
+            sub.progress = 0.0;
+            sub.duration.clear();
+        }
+        task.push_log(LogLevel::Info, "重新执行：已重置全部子任务");
+        self.persist(task_id);
+        self.start_with(task_id, true)
+    }
+
+    /// 启动（或继续）一个任务；`force_overwrite` 时忽略命令里的 `-y`，一律允许覆盖已有输出。
+    fn start_with(&mut self, task_id: &str, force_overwrite: bool) -> Result<(), String> {
         if self.runs.contains_key(task_id) {
             return Err("任务已在执行".into());
         }
@@ -176,10 +210,11 @@ impl Engine {
             .enumerate()
             .skip(resume_from)
             .map(|(item, argv)| {
-                let overwrite = argv
-                    .iter()
-                    .take_while(|arg| arg.as_str() != "-i")
-                    .any(|arg| arg == "-y");
+                let overwrite = force_overwrite
+                    || argv
+                        .iter()
+                        .take_while(|arg| arg.as_str() != "-i")
+                        .any(|arg| arg == "-y");
                 QueueJob::for_task_item(task, item, overwrite)
             })
             .collect::<Result<_, _>>()?;

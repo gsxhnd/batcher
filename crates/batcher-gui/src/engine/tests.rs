@@ -336,3 +336,207 @@ fn checked_sources_enqueue_only_the_list_even_across_directories() {
     assert!(error.contains("also-selected.mkv"));
     assert_eq!(engine.store.list_tasks().unwrap().len(), 1);
 }
+
+/// 一条用 lavfi 生成 0.2 秒视频的命令，输出路径是最后一个参数。
+fn lavfi_job(output: &std::path::Path) -> PlannedJob {
+    let mut argv = [
+        "ffmpeg",
+        "-hide_banner",
+        "-nostdin",
+        "-n",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=size=16x16:rate=10",
+        "-t",
+        "0.2",
+        "-c:v",
+        "ffv1",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    argv.push(output.to_string_lossy().into_owned());
+    PlannedJob {
+        argv,
+        output: output.to_path_buf(),
+        label: String::new(),
+        notes: Vec::new(),
+    }
+}
+
+/// 等后台队列把事件都回报完。
+fn pump(engine: &mut Engine, id: &str) {
+    while engine.runs.contains_key(id) {
+        let event = engine
+            .events_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        engine.apply_event(event);
+    }
+}
+
+#[test]
+fn rerun_resets_every_subtask_and_overwrites_existing_outputs() {
+    let (mut engine, dir) = test_engine("rerun");
+    let outputs = [dir.join("first.mkv"), dir.join("second.mkv")];
+    for output in &outputs {
+        fs::write(output, "原有输出".as_bytes()).unwrap();
+    }
+    let jobs = outputs.iter().map(|output| lavfi_job(output)).collect();
+    let plan = TaskPlan::new(jobs, Vec::new()).unwrap();
+    let mut task = plan.into_task(Task::new("rerun", "重跑", "队列"), "—");
+    task.status = Status::Done;
+    for sub in &mut task.subtasks {
+        sub.status = Status::Done;
+        sub.progress = 1.0;
+        sub.duration = "12:34".into();
+    }
+    engine.tasks = vec![task];
+
+    engine.rerun("rerun").unwrap();
+    pump(&mut engine, "rerun");
+
+    let task = engine.task("rerun").unwrap();
+    assert_eq!(task.status, Status::Done);
+    assert!(task.logs.iter().any(|line| line.text.contains("重新执行")));
+    // 已经完成的子任务也重跑了一遍：旧输出被覆盖，旧耗时不再保留。
+    for output in &outputs {
+        assert_ne!(fs::read(output).unwrap(), "原有输出".as_bytes());
+    }
+    assert!(
+        task.subtasks.iter().all(|sub| sub.status == Status::Done
+            && sub.progress == 1.0
+            && sub.duration != "12:34")
+    );
+}
+
+#[test]
+fn rerun_and_update_refuse_while_the_task_is_running() {
+    let (mut engine, dir) = test_engine("rerun-busy");
+    let output = dir.join("busy.mkv");
+    let plan = TaskPlan::new(vec![lavfi_job(&output)], Vec::new()).unwrap();
+    engine.tasks = vec![plan.into_task(Task::new("busy", "运行中", "队列"), "—")];
+    engine.start("busy").unwrap();
+    assert!(engine.is_running("busy"));
+    assert!(engine.rerun("busy").unwrap_err().contains("已在执行"));
+    let update = engine.update_task(
+        "busy",
+        TaskSource::Path(dir.to_str().unwrap()),
+        "",
+        "改不了",
+        0,
+        false,
+        Vec::new(),
+        false,
+        Vec::new(),
+        false,
+    );
+    assert!(update.unwrap_err().contains("正在执行"));
+
+    engine.stop("busy");
+    pump(&mut engine, "busy");
+    assert!(!engine.is_running("busy"));
+}
+
+#[test]
+fn update_task_keeps_the_id_and_resets_progress() {
+    let (mut engine, dir) = test_engine("update-task");
+    fs::write(dir.join("a.mkv"), b"video").unwrap();
+    let output = dir.join("result");
+    let source = dir.to_str().unwrap();
+    let id = engine
+        .create_task(
+            TaskSource::Path(source),
+            output.to_str().unwrap(),
+            "原任务",
+            0,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+    engine.attach_form(
+        &id,
+        serde_json::json!({ "gui": { "kind": "task", "source": source } }),
+    );
+    {
+        let task = engine.task_mut(&id).unwrap();
+        task.status = Status::Done;
+        for sub in &mut task.subtasks {
+            sub.status = Status::Done;
+            sub.progress = 1.0;
+        }
+    }
+
+    engine
+        .update_task(
+            &id,
+            TaskSource::Path(source),
+            output.to_str().unwrap(),
+            "新任务",
+            0,
+            false,
+            Vec::new(),
+            false,
+            Vec::new(),
+            false,
+        )
+        .unwrap();
+
+    assert_eq!(engine.tasks.len(), 1);
+    let task = engine.task(&id).unwrap();
+    assert_eq!(task.queue, "新任务");
+    assert!(task.title.contains("新任务"));
+    assert_eq!(task.status, Status::Queued);
+    assert!(
+        task.subtasks
+            .iter()
+            .all(|sub| sub.status == Status::Queued && sub.progress == 0.0)
+    );
+    // 表单快照在重新规划后仍然保留，等调用方写入新的快照。
+    assert!(task.task_form.is_some());
+    let stored = engine.store.list_tasks().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, id);
+    assert_eq!(stored[0].queue, "新任务");
+
+    let missing = engine.update_task(
+        "missing",
+        TaskSource::Path(source),
+        output.to_str().unwrap(),
+        "不存在",
+        0,
+        false,
+        Vec::new(),
+        false,
+        Vec::new(),
+        false,
+    );
+    assert!(missing.is_err());
+}
+
+#[test]
+fn update_extract_task_keeps_the_id() {
+    let (mut engine, dir) = test_engine("update-extract");
+    let source = dir.join("clip.mkv");
+    fs::write(&source, b"video").unwrap();
+    let path = source.to_str().unwrap();
+    let id = engine
+        .create_extract_task(path, "", true, true, true, false)
+        .unwrap();
+
+    engine
+        .update_extract_task(&id, path, "", true, false, false, true)
+        .unwrap();
+
+    assert_eq!(engine.tasks.len(), 1);
+    let task = engine.task(&id).unwrap();
+    assert_eq!(task.status, Status::Queued);
+    assert_eq!(task.commands.len(), 1);
+    let stored = engine.store.list_tasks().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].id, id);
+}

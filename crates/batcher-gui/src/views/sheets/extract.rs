@@ -18,6 +18,7 @@ pub fn extract_form(
     workspace: &Path,
     form_error: &str,
     auto_start: bool,
+    editing: bool,
 ) -> SheetAction {
     if let Some(paths) = ui.file_dialog_result(VIDEO_DIALOG)
         && let Some(path) = paths.first()
@@ -94,16 +95,23 @@ pub fn extract_form(
             );
         });
     });
-    let submit = if auto_start {
+    let submit = if editing {
+        tr(lang, "保存修改", "Save changes")
+    } else if auto_start {
         tr(lang, "加入并开始", "Add & Start")
     } else {
         tr(lang, "加入队列", "Add to Queue")
+    };
+    let icon = if editing {
+        IconName::Check
+    } else {
+        IconName::Scissors
     };
     sheet_footer(
         ui,
         lang,
         tr(lang, "1 个 MKV · 不重新编码", "1 MKV · No re-encoding"),
         submit,
-        IconName::Scissors,
+        icon,
     )
 }

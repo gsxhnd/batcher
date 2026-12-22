@@ -3,7 +3,7 @@ use std::path::Path;
 use cpui::Ui;
 
 use crate::i18n::tr;
-use crate::model::{ExtractDraft, TaskDraft};
+use crate::model::{ExtractDraft, FormSnapshot, TaskDraft};
 use crate::tf;
 use crate::views::settings::shortcut_list;
 use crate::views::sheets::{SheetAction, extract_form, new_task_form};
@@ -31,6 +31,7 @@ impl Shell {
             );
         }
         self.form_error.clear();
+        self.edit_target = None;
         ui.open_dialog(NEW_TASK);
     }
 
@@ -44,6 +45,7 @@ impl Shell {
             .into_owned();
         self.draft = TaskDraft::new(&source.to_string_lossy(), &output);
         self.form_error.clear();
+        self.edit_target = None;
         ui.open_dialog(NEW_TASK);
     }
 
@@ -62,7 +64,54 @@ impl Shell {
     pub fn open_extract_task_for(&mut self, ui: &mut Ui<'_>, source: &Path) {
         self.extract = ExtractDraft::new(&source.to_string_lossy());
         self.form_error.clear();
+        self.edit_target = None;
         ui.open_dialog(EXTRACT_TASK);
+    }
+
+    /// 用任务保存的表单快照重新打开表单；正在执行或没有快照时给出提示。
+    pub fn open_edit_task(&mut self, ui: &mut Ui<'_>, task_id: &str) {
+        let lang = self.settings.lang;
+        if self.engine.is_running(task_id) {
+            ui.toast(tr(
+                lang,
+                "执行中的任务不能修改",
+                "A running task cannot be edited",
+            ))
+            .warning();
+            return;
+        }
+        let Some(snapshot) = self
+            .engine
+            .task(task_id)
+            .and_then(|task| task.task_form.as_ref())
+            .and_then(FormSnapshot::from_task_form)
+        else {
+            ui.toast(tr(
+                lang,
+                "这个任务没有保存创建表单，无法修改；可以重命名或重新执行",
+                "This task has no saved form to edit; rename or run it again instead",
+            ))
+            .warning();
+            return;
+        };
+        match snapshot {
+            FormSnapshot::Task(form) => {
+                let preset = self
+                    .engine
+                    .presets
+                    .iter()
+                    .position(|preset| preset.id == form.preset)
+                    .unwrap_or(0);
+                self.draft = form.into_draft(preset);
+                ui.open_dialog(NEW_TASK);
+            }
+            FormSnapshot::Extract(form) => {
+                self.extract = form.into_draft();
+                ui.open_dialog(EXTRACT_TASK);
+            }
+        }
+        self.edit_target = Some(task_id.to_string());
+        self.form_error.clear();
     }
 
     pub(super) fn overlays(&mut self, ui: &mut Ui<'_>) {
@@ -78,6 +127,7 @@ impl Shell {
     fn new_task_sheet(&mut self, ui: &mut Ui<'_>) {
         let lang = self.settings.lang;
         let auto_start = self.settings.auto_start;
+        let editing = self.edit_target.is_some();
         let workspace_dir = self.engine.workspace_dir.clone();
         let preset_opts: Vec<(usize, String)> = self
             .engine
@@ -91,7 +141,11 @@ impl Shell {
             let draft = &mut self.draft;
             let form_error = &self.form_error;
             ui.sheet(NEW_TASK)
-                .title(tr(lang, "新建任务", "New Task"))
+                .title(if editing {
+                    tr(lang, "修改任务", "Edit Task")
+                } else {
+                    tr(lang, "新建任务", "New Task")
+                })
                 .size(480.0)
                 .children(|ui| {
                     action = new_task_form(
@@ -100,49 +154,68 @@ impl Shell {
                         draft,
                         &workspace_dir,
                         &preset_opts,
-                        auto_start,
+                        auto_start && !editing,
                         form_error,
+                        editing,
                     );
                 });
         }
         if ui.dialog_dismissed(NEW_TASK) {
             self.form_error.clear();
+            self.edit_target = None;
         }
         match action {
             SheetAction::Cancel => {
                 self.form_error.clear();
+                self.edit_target = None;
                 ui.close_dialog(NEW_TASK);
             }
-            SheetAction::Submit => match self.enqueue_from_draft(ui) {
-                Ok(started) => {
-                    self.form_error.clear();
-                    ui.close_dialog(NEW_TASK);
-                    if started || !auto_start {
-                        ui.toast(if started {
-                            tr(lang, "已加入并开始执行", "Added and started")
-                        } else {
-                            tr(lang, "已加入队列", "Added to queue")
-                        })
-                        .success();
+            SheetAction::Submit => {
+                let result = if editing {
+                    self.update_from_draft().map(|()| false)
+                } else {
+                    self.enqueue_from_draft(ui)
+                };
+                match result {
+                    Ok(started) => {
+                        self.form_error.clear();
+                        self.edit_target = None;
+                        ui.close_dialog(NEW_TASK);
+                        if editing {
+                            ui.toast(tr(lang, "任务已更新", "Task updated")).success();
+                        } else if started || !auto_start {
+                            ui.toast(if started {
+                                tr(lang, "已加入并开始执行", "Added and started")
+                            } else {
+                                tr(lang, "已加入队列", "Added to queue")
+                            })
+                            .success();
+                        }
+                    }
+                    Err(error) => {
+                        self.form_error = error;
+                        ui.request_repaint();
                     }
                 }
-                Err(error) => {
-                    self.form_error = error;
-                    ui.request_repaint();
-                }
-            },
+            }
             SheetAction::None => {}
         }
     }
 
     fn extract_sheet(&mut self, ui: &mut Ui<'_>) {
         let lang = self.settings.lang;
+        let auto_start = self.settings.auto_start;
+        let editing = self.edit_target.is_some();
         let mut action = SheetAction::None;
         {
             let draft = &mut self.extract;
             let form_error = &self.form_error;
             ui.sheet(EXTRACT_TASK)
-                .title(tr(lang, "提取单个文件", "Extract one file"))
+                .title(if editing {
+                    tr(lang, "修改提取任务", "Edit extract task")
+                } else {
+                    tr(lang, "提取单个文件", "Extract one file")
+                })
                 .size(440.0)
                 .children(|ui| {
                     action = extract_form(
@@ -151,36 +224,49 @@ impl Shell {
                         draft,
                         &self.engine.workspace_dir,
                         form_error,
-                        self.settings.auto_start,
+                        auto_start && !editing,
+                        editing,
                     );
                 });
         }
         if ui.dialog_dismissed(EXTRACT_TASK) {
             self.form_error.clear();
+            self.edit_target = None;
         }
         match action {
             SheetAction::Cancel => {
                 self.form_error.clear();
+                self.edit_target = None;
                 ui.close_dialog(EXTRACT_TASK);
             }
-            SheetAction::Submit => match self.enqueue_extract(ui) {
-                Ok(started) => {
-                    self.form_error.clear();
-                    ui.close_dialog(EXTRACT_TASK);
-                    if started || !self.settings.auto_start {
-                        ui.toast(if started {
-                            tr(lang, "已加入并开始执行", "Added and started")
-                        } else {
-                            tr(lang, "已加入队列", "Added to queue")
-                        })
-                        .success();
+            SheetAction::Submit => {
+                let result = if editing {
+                    self.update_extract().map(|()| false)
+                } else {
+                    self.enqueue_extract(ui)
+                };
+                match result {
+                    Ok(started) => {
+                        self.form_error.clear();
+                        self.edit_target = None;
+                        ui.close_dialog(EXTRACT_TASK);
+                        if editing {
+                            ui.toast(tr(lang, "任务已更新", "Task updated")).success();
+                        } else if started || !auto_start {
+                            ui.toast(if started {
+                                tr(lang, "已加入并开始执行", "Added and started")
+                            } else {
+                                tr(lang, "已加入队列", "Added to queue")
+                            })
+                            .success();
+                        }
+                    }
+                    Err(error) => {
+                        self.form_error = error;
+                        ui.request_repaint();
                     }
                 }
-                Err(error) => {
-                    self.form_error = error;
-                    ui.request_repaint();
-                }
-            },
+            }
             SheetAction::None => {}
         }
     }

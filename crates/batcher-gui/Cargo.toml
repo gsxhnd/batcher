@@ -7,3 +7,5 @@ publish = false
 [dependencies]
 batcher-core = { workspace = true }
 cpui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

@@ -154,6 +154,83 @@ impl Engine {
         font_files: Vec<PathBuf>,
         overwrite: bool,
     ) -> Result<String, String> {
+        let id = Self::next_id();
+        let task = self.build_task(
+            id.clone(),
+            selection,
+            output,
+            queue_name,
+            preset_index,
+            add_subtitle,
+            subtitles,
+            add_fonts,
+            font_files,
+            overwrite,
+        )?;
+        self.enqueue(task)
+    }
+
+    /// 用表单内容替换已有任务：沿用原 id 重新规划命令，并把进度重置为等待。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_task(
+        &mut self,
+        task_id: &str,
+        selection: TaskSource<'_>,
+        output: &str,
+        queue_name: &str,
+        preset_index: usize,
+        add_subtitle: bool,
+        subtitles: Vec<SubtitleSpec>,
+        add_fonts: bool,
+        font_files: Vec<PathBuf>,
+        overwrite: bool,
+    ) -> Result<(), String> {
+        let index = self
+            .tasks
+            .iter()
+            .position(|task| task.id == task_id)
+            .ok_or_else(|| "任务不存在".to_string())?;
+        if self.runs.contains_key(task_id) {
+            return Err("任务正在执行，无法修改".into());
+        }
+        let task = self.build_task(
+            task_id.to_string(),
+            selection,
+            output,
+            queue_name,
+            preset_index,
+            add_subtitle,
+            subtitles,
+            add_fonts,
+            font_files,
+            overwrite,
+        )?;
+        // 重新规划的快照不带表单，沿用原来的，等调用方写入新的快照。
+        let mut task = task;
+        task.task_form = self.tasks[index].task_form.clone();
+        self.store
+            .save_task(&task)
+            .map_err(|error| format!("保存任务失败：{error}"))?;
+        self.tasks[index] = task;
+        self.status = format!("已更新任务 {task_id}");
+        Ok(())
+    }
+
+    /// 按表单内容规划一个转码任务；`id` 由调用方给（新建用新 id，修改沿用原 id）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_task(
+        &self,
+        id: String,
+        selection: TaskSource<'_>,
+        output: &str,
+        queue_name: &str,
+        preset_index: usize,
+        add_subtitle: bool,
+        subtitles: Vec<SubtitleSpec>,
+        add_fonts: bool,
+        font_files: Vec<PathBuf>,
+        overwrite: bool,
+    ) -> Result<Task, String> {
         let source = selection.path();
         if source.as_os_str().is_empty() {
             return Err("请填写源目录或文件".into());
@@ -260,12 +337,7 @@ impl Engine {
         } else {
             queue_name.trim().to_string()
         };
-        let id = Self::next_id();
-        let mut task = Task::new(
-            id.clone(),
-            format!("{queue_name} · {}", preset.name),
-            queue_name,
-        );
+        let mut task = Task::new(id, format!("{queue_name} · {}", preset.name), queue_name);
         task.summary = format!(
             "{} 个视频 · {} · 字幕 {} 条 · 字体 {} 个",
             inputs.len(),
@@ -284,7 +356,7 @@ impl Engine {
                 if add_fonts { font_files.len() } else { 0 }
             ),
         );
-        self.enqueue(task)
+        Ok(task)
     }
 
     /// 创建提取任务（只重新封装，不重新编码）。
@@ -297,6 +369,68 @@ impl Engine {
         subtitle: bool,
         overwrite: bool,
     ) -> Result<String, String> {
+        let id = Self::next_id();
+        let task = Self::build_extract_task(
+            id.clone(),
+            source,
+            output,
+            video,
+            audio,
+            subtitle,
+            overwrite,
+        )?;
+        self.enqueue(task)
+    }
+
+    /// 用表单内容替换已有的提取任务：沿用原 id 并把进度重置为等待。
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_extract_task(
+        &mut self,
+        task_id: &str,
+        source: &str,
+        output: &str,
+        video: bool,
+        audio: bool,
+        subtitle: bool,
+        overwrite: bool,
+    ) -> Result<(), String> {
+        let index = self
+            .tasks
+            .iter()
+            .position(|task| task.id == task_id)
+            .ok_or_else(|| "任务不存在".to_string())?;
+        if self.runs.contains_key(task_id) {
+            return Err("任务正在执行，无法修改".into());
+        }
+        let mut task = Self::build_extract_task(
+            task_id.to_string(),
+            source,
+            output,
+            video,
+            audio,
+            subtitle,
+            overwrite,
+        )?;
+        // 重新规划的快照不带表单，沿用原来的，等调用方写入新的快照。
+        task.task_form = self.tasks[index].task_form.clone();
+        self.store
+            .save_task(&task)
+            .map_err(|error| format!("保存任务失败：{error}"))?;
+        self.tasks[index] = task;
+        self.status = format!("已更新任务 {task_id}");
+        Ok(())
+    }
+
+    /// 按表单内容规划一个提取任务；`id` 由调用方给（新建用新 id，修改沿用原 id）。
+    fn build_extract_task(
+        id: String,
+        source: &str,
+        output: &str,
+        video: bool,
+        audio: bool,
+        subtitle: bool,
+        overwrite: bool,
+    ) -> Result<Task, String> {
         let source = crate::views::sheets::path::expand_home(source);
         if !source.is_file() {
             return Err(format!("源文件不存在: {}", source.display()));
@@ -327,14 +461,13 @@ impl Engine {
         };
         let plan = TaskPlan::new(vec![job], Vec::new()).map_err(|error| error.to_string())?;
 
-        let id = Self::next_id();
-        let mut task = Task::new(id.clone(), format!("提取 · {name}"), "提取任务");
+        let mut task = Task::new(id, format!("提取 · {name}"), "提取任务");
         task.summary = "提取视频/音频/字幕 · 不重新编码".into();
         task.source = source.to_string_lossy().into_owned();
         task.output = output.to_string_lossy().into_owned();
         let mut task = plan.into_task(task, "—");
-        task.push_log(LogLevel::Info, "已创建提取任务，等待执行");
-        self.enqueue(task)
+        task.push_log(LogLevel::Info, "提取任务已就绪，等待执行");
+        Ok(task)
     }
 
     fn enqueue(&mut self, task: Task) -> Result<String, String> {
@@ -359,6 +492,15 @@ impl Engine {
         }
         self.status = format!("已删除任务 {task_id}");
         Ok(())
+    }
+
+    /// 把 GUI 表单快照写进任务并落库，供“修改任务”重新打开表单。
+    pub fn attach_form(&mut self, task_id: &str, form: serde_json::Value) {
+        let Some(task) = self.task_mut(task_id) else {
+            return;
+        };
+        task.task_form = Some(form);
+        self.persist(task_id);
     }
 
     pub fn rename(&mut self, task_id: &str, title: &str) -> Result<(), String> {

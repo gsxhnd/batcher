@@ -28,6 +28,7 @@ pub fn new_task_form(
     preset_opts: &[(usize, String)],
     auto_start: bool,
     form_error: &str,
+    editing: bool,
 ) -> SheetAction {
     if let Some(paths) = ui.file_dialog_result(SOURCE_FOLDER_DIALOG)
         && let Some(path) = paths.first()
@@ -224,12 +225,19 @@ pub fn new_task_form(
     } else {
         tr(lang, "请选择有效的源路径", "Choose a valid source path").into()
     };
-    let submit = if auto_start {
+    let submit = if editing {
+        tr(lang, "保存修改", "Save changes")
+    } else if auto_start {
         tr(lang, "加入并开始", "Add & Start")
     } else {
         tr(lang, "加入队列", "Add to Queue")
     };
-    sheet_footer(ui, lang, &hint, submit, IconName::Plus)
+    let icon = if editing {
+        IconName::Check
+    } else {
+        IconName::Plus
+    };
+    sheet_footer(ui, lang, &hint, submit, icon)
 }
 
 fn checked_files(ui: &mut Ui<'_>, files: &[PathBuf], workspace: &Path) {

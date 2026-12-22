@@ -92,13 +92,23 @@ pub(super) fn visible_tasks(tasks: &[Task], query: &str, filter: usize) -> Vec<u
         .collect()
 }
 
+/// 任务行上的一次操作：选中，或右键菜单里选中的动作。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueueRowAction {
+    Select,
+    Edit,
+    Rename,
+    Rerun,
+    Delete,
+}
+
 pub(super) fn queue_list(
     ui: &mut Ui<'_>,
     lang: Lang,
     tasks: &[Task],
     visible: &[usize],
     selected: usize,
-) -> Option<usize> {
+) -> Option<(usize, QueueRowAction)> {
     let t = ui.theme();
     let mut clicked = None;
     ui.column().fill().min_h(0).bg(t.surface).children(|ui| {
@@ -131,8 +141,8 @@ pub(super) fn queue_list(
                     .children(|ui| section_label(ui, category.section(lang)));
                 for index in rows {
                     ui.key(("queue-list", index), |ui| {
-                        if task_row(ui, lang, &tasks[index], index == selected) {
-                            clicked = Some(index);
+                        if let Some(action) = task_row(ui, lang, &tasks[index], index == selected) {
+                            clicked = Some((index, action));
                         }
                     });
                 }
@@ -143,7 +153,7 @@ pub(super) fn queue_list(
     clicked
 }
 
-fn task_row(ui: &mut Ui<'_>, lang: Lang, task: &Task, selected: bool) -> bool {
+fn task_row(ui: &mut Ui<'_>, lang: Lang, task: &Task, selected: bool) -> Option<QueueRowAction> {
     let t = ui.theme();
     let fill = if selected {
         selected_fill(&t)
@@ -192,10 +202,58 @@ fn task_row(ui: &mut Ui<'_>, lang: Lang, task: &Task, selected: bool) -> bool {
                     .tabular_nums(true);
             });
         });
+    // 左键或右键都先选中这一行，让右侧详情跟着切换。
+    let mut action =
+        (response.clicked() || response.secondary_clicked()).then_some(QueueRowAction::Select);
+    // 执行中的任务不能改、不能重跑、不能删；没有表单快照的任务点“修改任务”会给出提示。
+    let running = task.status == Status::Running;
+    if let Some(chosen) = ui
+        .context_menu(&response)
+        .children(|ui| {
+            let mut chosen = None;
+            if ui
+                .menu_item(tr(lang, "修改任务", "Edit task"))
+                .icon(IconName::Settings)
+                .disabled(running)
+                .clicked()
+            {
+                chosen = Some(QueueRowAction::Edit);
+            }
+            if ui
+                .menu_item(tr(lang, "重命名任务", "Rename task"))
+                .icon(IconName::Edit)
+                .clicked()
+            {
+                chosen = Some(QueueRowAction::Rename);
+            }
+            if ui
+                .menu_item(tr(lang, "重新执行任务", "Run task again"))
+                .icon(IconName::RotateCcw)
+                .disabled(running)
+                .clicked()
+            {
+                chosen = Some(QueueRowAction::Rerun);
+            }
+            ui.menu_separator();
+            if ui
+                .menu_item(tr(lang, "删除任务", "Delete task"))
+                .icon(IconName::Trash)
+                .disabled(running)
+                .danger()
+                .clicked()
+            {
+                chosen = Some(QueueRowAction::Delete);
+            }
+            chosen
+        })
+        .flatten()
+    {
+        action = Some(chosen);
+    }
     if response.hovered() {
         ui.set_cursor(CursorIcon::Pointer);
     }
-    response.clicked()
+    action
 }
 pub(super) fn empty_queue(shell: &mut Shell, ui: &mut Ui<'_>, lang: Lang) {
     let t = ui.theme();

@@ -12,7 +12,7 @@ default-members = ["crates/batcher"]
 batcher-core = { path = "crates/batcher-core" }
 batcher-gui = { path = "crates/batcher-gui" }
 batcher-tui = { path = "crates/batcher-tui" }
-cpui = "0.4.1"
+cpui = "0.4.3"
 crossterm = "0.28"
 home = "0.5"
 ratatui = "0.30.2"

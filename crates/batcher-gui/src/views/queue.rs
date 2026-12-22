@@ -10,7 +10,7 @@ use batcher_core::command::format_command;
 use batcher_core::model::Task;
 use cpui::{IconName, Ui};
 use detail::{DetailAction, queue_detail};
-use list::{empty_queue, queue_filters, queue_list, visible_tasks};
+use list::{QueueRowAction, empty_queue, queue_filters, queue_list, visible_tasks};
 
 impl Shell {
     pub fn queue_page(&mut self, ui: &mut Ui<'_>) {
@@ -52,6 +52,7 @@ impl Shell {
         }
 
         let mut action = DetailAction::None;
+        let mut row_action: Option<(usize, QueueRowAction)> = None;
         let detail_id;
         {
             let Shell {
@@ -78,14 +79,15 @@ impl Shell {
                         .max(380.0)
                         .min_rest(425.0)
                         .first(|ui| {
-                            if let Some(next) = queue_list(
+                            if let Some((index, row)) = queue_list(
                                 ui,
                                 lang,
                                 tasks_ref,
                                 &visible,
                                 selected_now.unwrap_or(usize::MAX),
                             ) {
-                                selected_next = Some(next);
+                                selected_next = Some(index);
+                                row_action = Some((index, row));
                             }
                         })
                         .second(|ui| {
@@ -120,6 +122,36 @@ impl Shell {
                 *selected_task = next;
             }
             detail_id = selected_now.map(|index| tasks_ref[index].id.clone());
+        }
+
+        // 任务行的左键选中与右键菜单动作：借用块结束后再改 Shell 状态。
+        if let Some((index, row)) = row_action
+            && let Some(id) = self.engine.tasks.get(index).map(|task| task.id.clone())
+        {
+            match row {
+                QueueRowAction::Select => {}
+                QueueRowAction::Edit => self.open_edit_task(ui, &id),
+                QueueRowAction::Rename => {
+                    if let Some(task) = self.engine.task(&id) {
+                        self.rename_text = task.title.clone();
+                        self.rename_target = Some(id);
+                        ui.open_dialog(crate::app::RENAME_TASK);
+                    }
+                }
+                QueueRowAction::Rerun => match self.engine.rerun(&id) {
+                    Ok(()) => {
+                        ui.toast(tr(lang, "已重新执行任务", "Task started again"))
+                            .success();
+                    }
+                    Err(error) => {
+                        ui.toast(error).danger();
+                    }
+                },
+                QueueRowAction::Delete => {
+                    self.delete_target = Some(id);
+                    ui.open_dialog(DELETE_TASK);
+                }
+            }
         }
 
         match action {

@@ -56,6 +56,8 @@ pub struct Shell {
     pub rename_text: String,
     pub rename_target: Option<String>,
     pub delete_target: Option<String>,
+    /// 正在修改的任务 id；`None` 表示表单处于新建模式。
+    pub edit_target: Option<String>,
     /// 工作区里等待确认删除的文件。
     pub ws_delete_target: Option<PathBuf>,
     /// 上一次操作的错误信息，弹窗内展示。
@@ -95,6 +97,7 @@ impl Shell {
             rename_text: String::new(),
             rename_target: None,
             delete_target: None,
+            edit_target: None,
             ws_delete_target: None,
             form_error: String::new(),
         };

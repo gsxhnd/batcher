@@ -14,7 +14,7 @@ cargo run -- --tui           # 终端 TUI，默认以当前目录为源
 
 - CI 在 `.github/workflows/test.yml`：`cargo fmt --all -- --check` 和 `cargo test --workspace`。
 - `batcher-core` 的队列测试会真实调用 `ffmpeg`，本机需要同时安装 `ffmpeg` 和同发行版的 `ffprobe`。
-- GUI 用 CPUI 渲染截图验收（注意是 `cpui = "0.4.1"`，不是 GPUI）。
+- GUI 用 CPUI 渲染截图验收（注意是 `cpui = "0.4.3"`，不是 GPUI）。
 - 提交信息使用英文 conventional commits。
 
 ## Workspace 包
@@ -59,6 +59,7 @@ crates/batcher/       唯一 bin：默认 GUI，支持 --gui / --tui / --help / 
 
 - CPUI 无边框桌面窗口，`crates/batcher/src/main.rs` 默认调用 `batcher_gui::run()`。页面包括任务队列、文件工作区（目录树、勾选、result/ 产物、预览信息；单文件右键菜单可创建任务/提取任务/删除文件）、转码预设、设置；工作区目录按展开懒加载，只读取展开目录的一层内容，不递归扫描整个工作区；设置持久化到 `~/.config/batcher/shell.conf`（`BATCHER_SHELL_CONFIG` 覆盖）。侧边栏顺序：文件工作区、任务队列、转码预设。
 - `model.rs`/`components.rs`/`views/queue/` 必须覆盖 `Status::Skipped`/`Cancelled`；预设摘要使用 Core 的 `preset_args`；预设编辑页允许清除 `Preset.command_args` 回到结构化设置。
+- 任务列表行有自定义右键菜单：修改任务（用 `Task.task_form` 里的 `{"gui": …}` 快照重新打开新建/提取表单，保存后沿用原 id 重新规划并重置进度，不自动开始）、重命名任务、重新执行任务（`engine.rerun`：重置全部子任务并允许覆盖已有输出后立即开始）、删除任务；执行中的任务这几项都不可用。GUI 新建任务会把表单快照写进 `task_form`（`model.rs` 的 `FormSnapshot`），没有快照的旧任务或 TUI 任务只能重命名/重新执行。
 
 ## 测试约定
 
