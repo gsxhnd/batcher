@@ -2,7 +2,7 @@
 //!
 //! 只有本身是列表或随版本演进的字段保留 JSON 文本列：
 //! - `tasks.command`、`task_jobs.argv`：ffmpeg 参数列表；
-//! - `tasks.task_form`：TUI 表单快照，结构跟随界面版本。
+//! - `tasks.task_form`：GUI / TUI 表单快照，结构跟随界面版本。
 
 use std::collections::HashMap;
 
@@ -28,55 +28,67 @@ const UPSERT_TASK: &str = "INSERT INTO tasks
         task_form = excluded.task_form";
 
 const INSERT_JOB: &str = "INSERT INTO task_jobs
-        (task_id, position, name, status, progress, duration, argv, output)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        (task_id, position, name, status, progress, duration, argv, output)";
 
 const INSERT_ATTEMPT: &str =
-    "INSERT INTO task_attempts (task_id, job_position, attempt, status, duration)
-     VALUES (?, ?, ?, ?, ?)";
+    "INSERT INTO task_attempts (task_id, job_position, attempt, status, duration)";
 
 const INSERT_LOG: &str = "INSERT INTO task_logs
-        (task_id, scope, attempt, position, time, level, text)
-     VALUES (?, ?, ?, ?, ?, ?, ?)";
+        (task_id, scope, attempt, position, time, level, text)";
 
 const INSERT_PRESET: &str = "INSERT INTO presets
         (position, id, name, description, builtin, codec, crf, speed, resolution, audio,
-         faststart, metadata, args, command_args)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+         faststart, metadata, args, command_args)";
 
-/// 一个子任务（作业）对应的行。
-struct JobRow {
-    name: String,
-    status: Status,
-    progress: f32,
-    duration: String,
-    argv: Vec<String>,
-    output: String,
+/// 每条语句最多绑定 900 个参数，兼容变量上限为 999 的 SQLite。
+/// SQL 只拼接固定表头和占位符，所有行数据都通过参数绑定。
+async fn insert_rows<const N: usize>(
+    db: &impl ConnectionTrait,
+    insert: &'static str,
+    mut rows: impl Iterator<Item = [Value; N]>,
+) -> Result<(), DbErr> {
+    let placeholders = format!("({})", ["?"; N].join(","));
+    loop {
+        let values: Vec<_> = rows.by_ref().take(900 / N).flatten().collect();
+        if values.is_empty() {
+            return Ok(());
+        }
+        let groups = vec![placeholders.as_str(); values.len() / N].join(",");
+        let sql = format!("{insert} VALUES {groups}");
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            sql,
+            values,
+        ))
+        .await?;
+    }
 }
 
-/// 三个并行数组（子任务/命令/输出）按最长长度补齐成行。
-///
-/// 旧记录里三者长度可能不一致，读回来后 `Task::restore()` 也会补齐，
-/// 这里统一在写库时补齐，读回来就一定等长。
-fn job_rows(task: &Task) -> Vec<JobRow> {
+/// 旧快照的子任务、命令、输出可能不等长，按最长列表补齐缺失列。
+fn job_rows(task: &Task) -> impl Iterator<Item = [Value; 8]> {
     let len = task
         .subtasks
         .len()
         .max(task.commands.len())
         .max(task.outputs.len());
-    (0..len)
-        .map(|index| {
-            let subtask = task.subtasks.get(index);
-            JobRow {
-                name: subtask.map(|sub| sub.name.clone()).unwrap_or_default(),
-                status: subtask.map(|sub| sub.status).unwrap_or_default(),
-                progress: subtask.map(|sub| sub.progress).unwrap_or_default(),
-                duration: subtask.map(|sub| sub.duration.clone()).unwrap_or_default(),
-                argv: task.commands.get(index).cloned().unwrap_or_default(),
-                output: task.outputs.get(index).cloned().unwrap_or_default(),
-            }
-        })
-        .collect()
+    (0..len).map(|index| {
+        let sub = task.subtasks.get(index);
+        let argv = task
+            .commands
+            .get(index)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        [
+            Value::from(task.id.as_str()),
+            Value::from(index as i64),
+            Value::from(sub.map_or("", |s| s.name.as_str())),
+            Value::from(status_text(sub.map(|s| s.status).unwrap_or_default())),
+            Value::from(f64::from(sub.map_or(0.0, |s| s.progress))),
+            Value::from(sub.map_or("", |s| s.duration.as_str())),
+            Value::from(json_text(argv)),
+            Value::from(task.outputs.get(index).map_or("", String::as_str)),
+        ]
+    })
 }
 
 fn status_text(status: Status) -> String {
@@ -101,7 +113,7 @@ fn level_from(text: &str) -> Option<LogLevel> {
     serde_json::from_value(serde_json::Value::String(text.to_string())).ok()
 }
 
-fn json_text<T: serde::Serialize>(value: &T) -> String {
+fn json_text(value: &[String]) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "[]".to_string())
 }
 
@@ -145,46 +157,24 @@ pub async fn write_task<C: ConnectionTrait>(db: &C, task: &Task) -> Result<(), D
         .await?;
     }
 
-    for (position, job) in job_rows(task).into_iter().enumerate() {
-        let position = position as i64;
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            INSERT_JOB,
-            [
-                Value::from(task.id.clone()),
-                Value::from(position),
-                Value::from(job.name),
-                Value::from(status_text(job.status)),
-                Value::from(f64::from(job.progress)),
-                Value::from(job.duration),
-                Value::from(json_text(&job.argv)),
-                Value::from(job.output),
-            ],
-        ))
-        .await?;
-    }
-
+    insert_rows(db, INSERT_JOB, job_rows(task)).await?;
     for (scope, attempts) in task.attempts.iter().enumerate() {
         let scope = scope as i64;
+        let records = attempts.iter().enumerate().map(|(attempt, record)| {
+            [
+                Value::from(task.id.as_str()),
+                Value::from(scope),
+                Value::from(attempt as i64),
+                Value::from(status_text(record.status)),
+                Value::from(record.duration.as_str()),
+            ]
+        });
+        insert_rows(db, INSERT_ATTEMPT, records).await?;
         for (attempt, record) in attempts.iter().enumerate() {
-            let attempt = attempt as i64;
-            db.execute_raw(Statement::from_sql_and_values(
-                DbBackend::Sqlite,
-                INSERT_ATTEMPT,
-                [
-                    Value::from(task.id.clone()),
-                    Value::from(scope),
-                    Value::from(attempt),
-                    Value::from(status_text(record.status)),
-                    Value::from(record.duration.clone()),
-                ],
-            ))
-            .await?;
-            write_logs(db, &task.id, scope, attempt, &record.logs).await?;
+            write_logs(db, &task.id, scope, attempt as i64, &record.logs).await?;
         }
     }
-    write_logs(db, &task.id, TASK_SCOPE, TASK_SCOPE, &task.logs).await?;
-    Ok(())
+    write_logs(db, &task.id, TASK_SCOPE, TASK_SCOPE, &task.logs).await
 }
 
 async fn write_logs<C: ConnectionTrait>(
@@ -194,23 +184,18 @@ async fn write_logs<C: ConnectionTrait>(
     attempt: i64,
     logs: &[LogLine],
 ) -> Result<(), DbErr> {
-    for (position, log) in logs.iter().enumerate() {
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            INSERT_LOG,
-            [
-                Value::from(task_id.to_string()),
-                Value::from(scope),
-                Value::from(attempt),
-                Value::from(position as i64),
-                Value::from(log.time.clone()),
-                Value::from(level_text(log.level)),
-                Value::from(log.text.clone()),
-            ],
-        ))
-        .await?;
-    }
-    Ok(())
+    let rows = logs.iter().enumerate().map(|(position, log)| {
+        [
+            Value::from(task_id),
+            Value::from(scope),
+            Value::from(attempt),
+            Value::from(position as i64),
+            Value::from(log.time.as_str()),
+            Value::from(level_text(log.level)),
+            Value::from(log.text.as_str()),
+        ]
+    });
+    insert_rows(db, INSERT_LOG, rows).await
 }
 
 /// 整批替换预设列表，`position` 保留界面上的顺序。
@@ -220,30 +205,25 @@ pub async fn write_presets<C: ConnectionTrait>(db: &C, presets: &[Preset]) -> Re
         "DELETE FROM presets",
     ))
     .await?;
-    for (position, preset) in presets.iter().enumerate() {
-        db.execute_raw(Statement::from_sql_and_values(
-            DbBackend::Sqlite,
-            INSERT_PRESET,
-            [
-                Value::from(position as i64),
-                Value::from(preset.id.clone()),
-                Value::from(preset.name.clone()),
-                Value::from(preset.description.clone()),
-                Value::from(i64::from(preset.builtin)),
-                Value::from(preset.codec.clone()),
-                Value::from(preset.crf),
-                Value::from(preset.speed.clone()),
-                Value::from(preset.resolution.clone()),
-                Value::from(preset.audio.clone()),
-                Value::from(i64::from(preset.faststart)),
-                Value::from(i64::from(preset.metadata)),
-                Value::from(preset.args.clone()),
-                Value::from(preset.command_args.clone()),
-            ],
-        ))
-        .await?;
-    }
-    Ok(())
+    let rows = presets.iter().enumerate().map(|(position, preset)| {
+        [
+            Value::from(position as i64),
+            Value::from(preset.id.clone()),
+            Value::from(preset.name.clone()),
+            Value::from(preset.description.clone()),
+            Value::from(i64::from(preset.builtin)),
+            Value::from(preset.codec.clone()),
+            Value::from(preset.crf),
+            Value::from(preset.speed.clone()),
+            Value::from(preset.resolution.clone()),
+            Value::from(preset.audio.clone()),
+            Value::from(i64::from(preset.faststart)),
+            Value::from(i64::from(preset.metadata)),
+            Value::from(preset.args.clone()),
+            Value::from(preset.command_args.clone()),
+        ]
+    });
+    insert_rows(db, INSERT_PRESET, rows).await
 }
 
 /// 读出全部任务，按 id 排序（与旧 KV 模式一致）。
@@ -345,19 +325,22 @@ pub async fn read_tasks<C: ConnectionTrait>(
              FROM task_attempts ORDER BY task_id, job_position, attempt",
         ))
         .await?;
-    let mut attempts: HashMap<(String, i64), Vec<Attempt>> = HashMap::new();
     for row in attempt_rows {
         let task_id: String = row.try_get("", "task_id")?;
-        let job_position: i64 = row.try_get("", "job_position")?;
-        let status_text: String = row.try_get("", "status")?;
-        attempts
-            .entry((task_id, job_position))
-            .or_default()
-            .push(Attempt {
-                status: status_from(&status_text).unwrap_or_default(),
-                duration: row.try_get("", "duration")?,
-                logs: Vec::new(),
-            });
+        let Some(task) = tasks.get_mut(&task_id) else {
+            continue;
+        };
+        let position: i64 = row.try_get("", "job_position")?;
+        let index = position.max(0) as usize;
+        if task.attempts.len() <= index {
+            task.attempts.resize_with(index + 1, Vec::new);
+        }
+        let status: String = row.try_get("", "status")?;
+        task.attempts[index].push(Attempt {
+            status: status_from(&status).unwrap_or_default(),
+            duration: row.try_get("", "duration")?,
+            logs: Vec::new(),
+        });
     }
 
     let log_rows = db
@@ -382,23 +365,13 @@ pub async fn read_tasks<C: ConnectionTrait>(
         };
         if scope == TASK_SCOPE {
             task.logs.push(log);
-        } else if let Some(record) = attempts
-            .get_mut(&(task_id, scope))
+        } else if let Some(record) = task
+            .attempts
+            .get_mut(scope as usize)
             .and_then(|list| list.get_mut(attempt.max(0) as usize))
         {
             record.logs.push(log);
         }
-    }
-
-    for ((task_id, job_position), list) in attempts {
-        let Some(task) = tasks.get_mut(&task_id) else {
-            continue;
-        };
-        let index = job_position.max(0) as usize;
-        if task.attempts.len() <= index {
-            task.attempts.resize(index + 1, Vec::new());
-        }
-        task.attempts[index] = list;
     }
 
     let mut list: Vec<Task> = tasks.into_values().collect();

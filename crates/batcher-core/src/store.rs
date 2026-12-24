@@ -445,6 +445,49 @@ mod tests {
     }
 
     #[test]
+    fn large_task_keeps_order_and_rolls_back_on_a_late_log_error() {
+        let store = Store::open_dir(temp_dir("batch-save")).unwrap();
+        let mut task = sample_task("many");
+        for i in 1..230 {
+            let name = format!("电影 '{i}'.mkv");
+            task.subtasks.push(Subtask {
+                name: name.clone(),
+                ..task.subtasks[0].clone()
+            });
+            task.commands.push(vec!["ffmpeg".into(), "-i".into(), name]);
+            task.outputs.push(format!("result/{i}.mkv"));
+        }
+        for i in 1..500 {
+            task.push_log(LogLevel::Info, format!("进度 {i}：'?,()'"));
+        }
+        task.attempts = vec![
+            Vec::new(),
+            vec![Attempt {
+                status: Status::Failed,
+                duration: "00:03".into(),
+                logs: task.logs.clone(),
+            }],
+        ];
+        store.save_task(&task).unwrap();
+        let saved = store.list_tasks().unwrap();
+        assert_eq!(saved, [task.clone()]);
+
+        // 强制最后一批日志写入失败，主表和先写入的子表都必须回滚。
+        store
+            .rt
+            .block_on(store.db.execute_unprepared(
+                "CREATE TRIGGER fail_log BEFORE INSERT ON task_logs
+             WHEN NEW.scope = -1 AND NEW.position = 499
+             BEGIN SELECT RAISE(ABORT, '测试回滚'); END",
+            ))
+            .unwrap();
+        task.title = "不应写入的新标题".into();
+        task.remove_subtask(0);
+        assert!(store.save_task(&task).is_err());
+        assert_eq!(store.list_tasks().unwrap(), saved);
+    }
+
+    #[test]
     fn presets_and_meta_round_trip() {
         let dir = temp_dir("presets");
         let store = Store::open_dir(&dir).unwrap();

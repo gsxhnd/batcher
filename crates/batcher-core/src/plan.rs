@@ -4,6 +4,9 @@ use crate::command::{PlannedJob, finish_plan, input_paths};
 use crate::model::{LogLevel, Status, Subtask, Task};
 
 pub mod subtitle;
+mod video;
+
+pub use video::VideoBatch;
 
 /// 已校验过输出路径的任务计划。界面可以补充标题、摘要和表单快照。
 pub struct TaskPlan {

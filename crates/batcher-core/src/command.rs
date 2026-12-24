@@ -10,7 +10,8 @@ mod extract;
 mod paths;
 
 pub use args::parse_advance;
-pub use batch::{build_batch_plan, plan_batch_target, plan_directory_batch};
+pub(crate) use batch::main_job;
+pub use batch::{BatchTarget, build_batch_plan, plan_batch_target, plan_directory_batch};
 pub use display::format_command;
 
 pub use extract::{build_remove_tracks_job, build_track_job, supports_track};
@@ -25,7 +26,7 @@ fn base_args(overwrite: bool) -> Vec<String> {
         if overwrite { "-y" } else { "-n" },
     ]
     .map(str::to_owned)
-    .to_vec()
+    .into()
 }
 
 fn append_attachment(args: &mut Vec<String>, font: &std::path::Path, index: usize) {

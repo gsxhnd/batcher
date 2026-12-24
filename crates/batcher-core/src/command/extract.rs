@@ -159,24 +159,23 @@ pub fn build_track_job(
 }
 
 /// 生成一条去掉已勾选流、其余流原样复制的视频子任务，原视频文件不会被改写。
-pub fn build_remove_tracks_job(
+pub fn build_remove_tracks_job<'a>(
     input: &Path,
-    streams: &[StreamInfo],
+    streams: impl IntoIterator<Item = &'a StreamInfo>,
     output_dir: &Path,
     input_format: &str,
 ) -> Result<PlannedJob, String> {
     let mut indices: Vec<i64> = streams
-        .iter()
+        .into_iter()
         .filter(|stream| matches!(stream.kind, Some(StreamKind::Audio | StreamKind::Subtitle)))
         .map(|stream| stream.index)
         .filter(|index| *index >= 0)
-        .collect::<std::collections::HashSet<_>>()
-        .into_iter()
         .collect();
     if indices.is_empty() {
         return Err("没有可移除的音频或字幕轨道".into());
     }
     indices.sort_unstable();
+    indices.dedup();
     let suffix = super::source_ext(input, input_format);
     let stem = input.file_stem().unwrap_or_default().to_string_lossy();
     let output = output_dir.join(format!("{stem}.{suffix}"));
