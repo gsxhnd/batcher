@@ -52,14 +52,37 @@ fn color_override_row<'a>(
 }
 
 pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -> bool {
-    let previous = settings.theme_mode;
+    ui.column().w_fill().gap(14).children(|ui| {
+        let theme_changed =
+            appearance_group(ui, tr(lang, "主题与配色", "Theme & colors"), |ui| {
+                theme_settings(ui, settings, lang)
+            });
+        let window_changed = appearance_group(ui, tr(lang, "窗口", "Window"), |ui| {
+            window_settings(ui, settings, lang)
+        });
+        let layout_changed = appearance_group(ui, tr(lang, "界面布局", "Layout"), |ui| {
+            layout_settings(ui, settings, lang)
+        });
+        let motion_changed = appearance_group(ui, tr(lang, "动效", "Motion"), |ui| {
+            motion_settings(ui, settings, lang)
+        });
+        theme_changed || window_changed || layout_changed || motion_changed
+    })
+}
+
+fn appearance_group<'a>(
+    ui: &mut Ui<'a>,
+    title: &str,
+    content: impl FnOnce(&mut Ui<'a>) -> bool,
+) -> bool {
+    ui.column().w_fill().children(|ui| {
+        ui.text(title).text_size(16.0).font_semibold();
+        content(ui)
+    })
+}
+
+fn theme_settings(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -> bool {
     let previous_preset = settings.theme_preset;
-    let previous_motion = (
-        settings.motion_scroll,
-        settings.motion_popup,
-        settings.motion_feedback,
-        settings.motion_reorder,
-    );
     let swatches: Vec<Color> = theme_presets::PRESETS
         .iter()
         .map(|preset| Color::hex(preset.accent_light))
@@ -70,7 +93,7 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
     let background_fallback = color_hex(active.background);
     let surface_fallback = color_hex(active.surface);
 
-    setting_row(ui, tr(lang, "显示模式", "Appearance"), "", |ui| {
+    let mode_changed = setting_row(ui, tr(lang, "显示模式", "Appearance"), "", |ui| {
         let before = settings.theme_mode;
         ui.segmented(&mut settings.theme_mode)
             .small()
@@ -83,7 +106,7 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
     });
 
     // 主题画廊：每张卡片用真实配色渲染迷你预览，一眼看清整体气质。
-    ui.column().w_fill().pb(12).gap(8).children(|ui| {
+    ui.column().w_fill().py(12).gap(8).children(|ui| {
         ui.text(tr(lang, "主题风格", "Theme")).font_medium();
         let dark = ui.theme().is_dark();
         ui.grid_cols(4).w_fill().gap(8).children(|ui| {
@@ -132,47 +155,19 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
     });
     divider(ui);
 
-    let name = tr(lang, "自定义强调色", "Custom accent");
-    let mut custom_color = Color::hex(
-        settings
-            .custom_accent
-            .unwrap_or_else(|| color_hex(active.accent)),
-    );
-    let mut custom_value = settings.custom_accent;
-    let custom_changed = setting_row(
+    let custom_changed = color_override_row(
         ui,
-        name,
+        &mut settings.custom_accent,
+        color_hex(active.accent),
+        &swatches,
+        tr(lang, "自定义强调色", "Custom accent"),
         tr(
             lang,
             "覆盖当前主题的强调色，用于按钮和选中状态。",
             "Override the theme accent used for buttons and selections.",
         ),
-        |ui| {
-            ui.row().gap(8).items_center().children(|ui| {
-                let mut changed = ui
-                    .color_picker(&mut custom_color)
-                    .presets(&swatches)
-                    .changed();
-                if changed {
-                    custom_value = Some(color_hex(custom_color));
-                }
-                if settings.custom_accent.is_some()
-                    && ui
-                        .button(tr(lang, "清除", "Clear"))
-                        .small()
-                        .outline()
-                        .clicked()
-                {
-                    custom_value = None;
-                    changed = true;
-                }
-                changed
-            })
-        },
+        lang,
     );
-    if custom_changed {
-        settings.custom_accent = custom_value;
-    }
 
     let background_changed = color_override_row(
         ui,
@@ -201,6 +196,43 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
         lang,
     );
 
+    mode_changed
+        || settings.theme_preset != previous_preset
+        || custom_changed
+        || background_changed
+        || surface_changed
+}
+
+fn window_settings(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -> bool {
+    let name = tr(lang, "窗口大小", "Window size");
+    let sizes: Vec<(usize, String)> = WINDOW_SIZES
+        .iter()
+        .enumerate()
+        .map(|(index, (width, height))| (index, format!("{width} × {height}")))
+        .collect();
+    let mut window_size = window_size_index(settings.window_size);
+    let window_changed = setting_row(
+        ui,
+        name,
+        tr(
+            lang,
+            "设置下次启动时的窗口尺寸。",
+            "Applied the next time the app starts.",
+        ),
+        |ui| {
+            ui.select(&mut window_size, &sizes)
+                .w(160)
+                .aria_label(name)
+                .changed()
+        },
+    );
+    if window_changed {
+        settings.window_size = window_size;
+    }
+    window_changed
+}
+
+fn layout_settings(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -> bool {
     let font_changed = pixel_slider(
         ui,
         &mut settings.font_size,
@@ -250,6 +282,16 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
             "Use smaller controls to fit more on screen.",
         ),
     );
+    font_changed || radius_changed || spacing_changed || compact_changed
+}
+
+fn motion_settings(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -> bool {
+    let previous_motion = (
+        settings.motion_scroll,
+        settings.motion_popup,
+        settings.motion_feedback,
+        settings.motion_reorder,
+    );
     let animations_changed = switch_row(
         ui,
         &mut settings.animations,
@@ -298,43 +340,7 @@ pub(super) fn appearance(ui: &mut Ui<'_>, settings: &mut Settings, lang: Lang) -
     });
     divider(ui);
 
-    let name = tr(lang, "窗口大小", "Window size");
-    let sizes: Vec<(usize, String)> = WINDOW_SIZES
-        .iter()
-        .enumerate()
-        .map(|(index, (width, height))| (index, format!("{width} × {height}")))
-        .collect();
-    let mut window_size = window_size_index(settings.window_size);
-    let window_changed = setting_row(
-        ui,
-        name,
-        tr(
-            lang,
-            "设置下次启动时的窗口尺寸。",
-            "Applied the next time the app starts.",
-        ),
-        |ui| {
-            ui.select(&mut window_size, &sizes)
-                .w(160)
-                .aria_label(name)
-                .changed()
-        },
-    );
-    if window_changed {
-        settings.window_size = window_size;
-    }
-
-    settings.theme_mode != previous
-        || settings.theme_preset != previous_preset
-        || custom_changed
-        || background_changed
-        || surface_changed
-        || font_changed
-        || radius_changed
-        || spacing_changed
-        || compact_changed
-        || animations_changed
-        || window_changed
+    animations_changed
         || previous_motion
             != (
                 settings.motion_scroll,
