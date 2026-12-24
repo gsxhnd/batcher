@@ -376,6 +376,7 @@ impl TaskDraft {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ExtractDraft {
     pub source: String,
     pub video: bool,
@@ -414,22 +415,12 @@ pub struct TaskFormSnapshot {
     pub overwrite: bool,
 }
 
-/// GUI 创建的提取任务表单快照。
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ExtractFormSnapshot {
-    pub source: String,
-    pub video: bool,
-    pub audio: bool,
-    pub subtitle: bool,
-    pub overwrite: bool,
-}
-
 /// 写进 `Task.task_form` 的 GUI 快照；与 TUI 的 `{"draft": …}` 快照互不干扰。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum FormSnapshot {
     Task(TaskFormSnapshot),
-    Extract(ExtractFormSnapshot),
+    Extract(ExtractDraft),
 }
 
 impl FormSnapshot {
@@ -449,28 +440,19 @@ impl FormSnapshot {
         })
     }
 
-    pub fn from_extract_draft(draft: &ExtractDraft) -> Self {
-        Self::Extract(ExtractFormSnapshot {
-            source: draft.source.clone(),
-            video: draft.video,
-            audio: draft.audio,
-            subtitle: draft.subtitle,
-            overwrite: draft.overwrite,
-        })
-    }
-
     /// 从 `Task.task_form` 读出 GUI 快照；不是 GUI 快照或已损坏时返回 `None`。
     pub fn from_task_form(form: &serde_json::Value) -> Option<Self> {
-        serde_json::from_value(form.get("gui")?.clone()).ok()
+        Self::deserialize(form.get("gui")?).ok()
     }
 
     /// 包装成写进 `Task.task_form` 的 JSON。
-    pub fn to_task_form(&self) -> serde_json::Value {
-        let mut form = serde_json::Map::new();
-        if let Ok(gui) = serde_json::to_value(self) {
-            form.insert("gui".into(), gui);
+    pub fn to_task_form(&self) -> Result<serde_json::Value, String> {
+        #[derive(Serialize)]
+        struct TaskForm<'a> {
+            gui: &'a FormSnapshot,
         }
-        serde_json::Value::Object(form)
+        serde_json::to_value(TaskForm { gui: self })
+            .map_err(|error| format!("保存表单快照失败：{error}"))
     }
 }
 
@@ -487,19 +469,6 @@ impl TaskFormSnapshot {
         draft.fonts_dir = self.fonts_dir;
         draft.overwrite = self.overwrite;
         draft
-    }
-}
-
-impl ExtractFormSnapshot {
-    /// 还原成可继续编辑的提取草稿。
-    pub fn into_draft(self) -> ExtractDraft {
-        ExtractDraft {
-            source: self.source,
-            video: self.video,
-            audio: self.audio,
-            subtitle: self.subtitle,
-            overwrite: self.overwrite,
-        }
     }
 }
 
@@ -526,7 +495,9 @@ mod tests {
         draft.overwrite = true;
         draft.checked_files.push(PathBuf::from("/videos/a.mkv"));
 
-        let form = FormSnapshot::from_task_draft(&draft, "preset-id").to_task_form();
+        let form = FormSnapshot::from_task_draft(&draft, "preset-id")
+            .to_task_form()
+            .unwrap();
         let Some(FormSnapshot::Task(restored)) = FormSnapshot::from_task_form(&form) else {
             panic!("应当读回转码任务快照");
         };
@@ -546,11 +517,10 @@ mod tests {
         let mut draft = ExtractDraft::new("/videos/a.mkv");
         draft.audio = false;
         draft.overwrite = true;
-        let form = FormSnapshot::from_extract_draft(&draft).to_task_form();
+        let form = FormSnapshot::Extract(draft.clone()).to_task_form().unwrap();
         let Some(FormSnapshot::Extract(restored)) = FormSnapshot::from_task_form(&form) else {
             panic!("应当读回提取任务快照");
         };
-        let restored = restored.into_draft();
         assert_eq!(restored.source, draft.source);
         assert!(restored.video && !restored.audio && restored.subtitle && restored.overwrite);
 

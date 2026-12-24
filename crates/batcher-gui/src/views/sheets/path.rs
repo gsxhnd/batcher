@@ -1,29 +1,8 @@
+use crate::engine::expand_home;
 use crate::i18n::{Lang, tr};
 use crate::model::TaskDraft;
 use cpui::FileDialog;
 use std::path::{Path, PathBuf};
-
-pub(crate) fn expand_home(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if trimmed == "~" {
-        return home_dir().unwrap_or_else(|| PathBuf::from("~"));
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-        && let Some(home) = home_dir()
-    {
-        return home.join(rest);
-    }
-    PathBuf::from(trimmed)
-}
-
-fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-}
 
 fn child_dir_suggestions(dir: &Path, prefix: &str, limit: usize) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {

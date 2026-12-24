@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -116,9 +117,13 @@ impl App {
         };
         match rx.try_recv() {
             Ok(Ok((candidates, notes))) => {
-                self.draft
-                    .extract_picks
-                    .retain(|pick| candidates.iter().any(|candidate| candidate.matches(pick)));
+                if !self.draft.extract_picks.is_empty() {
+                    let available: HashSet<_> =
+                        candidates.iter().map(ExtractCandidate::key).collect();
+                    self.draft
+                        .extract_picks
+                        .retain(|pick| available.contains(&pick.key()));
+                }
                 self.draft.extract_candidates = candidates;
                 self.draft.extract_probe_notes = notes;
             }

@@ -7,6 +7,13 @@ mod task;
 pub use extract::extract_form;
 pub use task::new_task_form;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SubmitMode {
+    Edit,
+    Queue,
+    Start,
+}
+
 pub enum SheetAction {
     None,
     Cancel,
@@ -42,9 +49,14 @@ fn sheet_footer(
     ui: &mut Ui<'_>,
     lang: Lang,
     hint: &str,
-    submit_label: &str,
+    mode: SubmitMode,
     icon: IconName,
 ) -> SheetAction {
+    let (submit_label, icon) = match mode {
+        SubmitMode::Edit => (tr(lang, "保存修改", "Save changes"), IconName::Check),
+        SubmitMode::Start => (tr(lang, "加入并开始", "Add & Start"), icon),
+        SubmitMode::Queue => (tr(lang, "加入队列", "Add to Queue"), icon),
+    };
     let mut action = SheetAction::None;
     divider(ui);
     ui.row()

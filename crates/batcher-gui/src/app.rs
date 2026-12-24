@@ -139,7 +139,7 @@ impl Shell {
             return;
         }
         // 支持 `~` 开头，与新建任务表单的路径输入保持一致。
-        let path = crate::views::sheets::path::expand_home(&input);
+        let path = crate::engine::expand_home(&input);
         self.apply_workspace_path(ui, path);
     }
 

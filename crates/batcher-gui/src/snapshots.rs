@@ -17,9 +17,9 @@ use batcher_core::store::Store;
 use cpui::{App, Context, Offscreen, Theme, Ui, Window};
 
 use crate::app::{EXTRACT_TASK, NEW_TASK, SHORTCUTS, Shell, empty_subtitle_group};
-use crate::engine::{Engine, SubtitleSpec, TaskSource};
+use crate::engine::Engine;
 use crate::i18n::Lang;
-use crate::model::Page;
+use crate::model::{Page, SubtitleDraft, TaskDraft};
 use crate::settings;
 use crate::views::settings::SettingsSection;
 
@@ -208,40 +208,24 @@ fn build_shell_with(with_tasks: bool) -> Shell {
         return Shell::new(engine);
     }
 
-    let subtitle = SubtitleSpec {
+    let output = workspace.join("result");
+    let mut batch = TaskDraft::new(workspace.to_str().unwrap(), output.to_str().unwrap());
+    batch.queue_name = "电影批处理".into();
+    batch.add_subtitle = true;
+    batch.groups.push(SubtitleDraft {
         same_name: false,
-        suffix: String::new(),
-        file: workspace.join("sub.srt"),
-        language: "zho".into(),
-        title: "简体中文".into(),
-        default_track: true,
-    };
-    let first = engine
-        .create_task(
-            TaskSource::Path(workspace.to_str().unwrap()),
-            workspace.join("result").to_str().unwrap(),
-            "电影批处理",
-            0,
-            true,
-            vec![subtitle],
-            false,
-            Vec::new(),
-            false,
-        )
-        .unwrap();
-    engine
-        .create_task(
-            TaskSource::Path(workspace.join("ep02.mp4").to_str().unwrap()),
-            workspace.join("result").to_str().unwrap(),
-            "纪录片",
-            1,
-            false,
-            Vec::new(),
-            false,
-            Vec::new(),
-            false,
-        )
-        .unwrap();
+        file: workspace.join("sub.srt").to_string_lossy().into_owned(),
+        default: true,
+        ..empty_subtitle_group()
+    });
+    let first = engine.save_task(&batch, None).unwrap();
+    let mut single = TaskDraft::new(
+        workspace.join("ep02.mp4").to_str().unwrap(),
+        output.to_str().unwrap(),
+    );
+    single.queue_name = "纪录片".into();
+    single.preset = 1;
+    engine.save_task(&single, None).unwrap();
 
     // 伪造一个「执行到一半」的状态，让截图里能看到进度、速度和日志。
     if let Some(task) = engine.tasks.iter_mut().find(|task| task.id == first) {

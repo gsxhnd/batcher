@@ -1,15 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use batcher_core::command::{
-    build_remove_tracks_job, build_track_job, parse_advance, plan_directory_batch,
-};
+use batcher_core::command::{BatchTarget, build_remove_tracks_job, build_track_job, parse_advance};
 use batcher_core::media::{StreamInfo, StreamKind, scan_fonts, scan_inputs_with};
 use batcher_core::model::{Preset, Task, VideoBatchOption};
-use batcher_core::plan::TaskPlan;
-use batcher_core::plan::subtitle::{
-    SubtitlePattern, resolve_subtitles_for_video, subtitle_lookups,
-};
+use batcher_core::plan::subtitle::SubtitlePattern;
+use batcher_core::plan::{TaskPlan, VideoBatch};
 
 use crate::app::{App, Mode, new_id};
 use crate::task_form::{Draft, FieldKey, is_iso639_code};
@@ -278,19 +274,11 @@ impl Draft {
             .any(|candidate| candidate.stream.kind == Some(kind))
     }
 
-    fn plan_jobs(
-        &self,
-        mut template: VideoBatchOption,
-        inputs: &[PathBuf],
-    ) -> Result<(TaskPlan, bool, bool), (Option<FieldKey>, String)> {
-        let output = template.output.clone();
-        let lookups = if self.add_subtitle {
-            subtitle_lookups(inputs)
-        } else {
-            HashMap::new()
-        };
-        let patterns: Vec<_> = self
-            .groups
+    fn subtitle_patterns(&self) -> Vec<SubtitlePattern> {
+        if !self.add_subtitle {
+            return Vec::new();
+        }
+        self.groups
             .iter()
             .filter(|group| !group.is_empty())
             .map(|group| SubtitlePattern {
@@ -299,7 +287,36 @@ impl Draft {
                 title: group.resolved_title(),
                 default_track: group.default_track,
             })
-            .collect();
+            .collect()
+    }
+
+    /// 用快照中的路径和轨道号查找最新探测结果，并保留探测顺序。
+    fn selected_tracks(&self) -> HashMap<&Path, Vec<&StreamInfo>> {
+        let picked: HashSet<_> = self.extract_picks.iter().map(|pick| pick.key()).collect();
+        let mut selected = HashMap::<&Path, Vec<&StreamInfo>>::new();
+        for candidate in &self.extract_candidates {
+            if self.extract_candidate_enabled(candidate) && picked.contains(&candidate.key()) {
+                selected
+                    .entry(&candidate.input)
+                    .or_default()
+                    .push(&candidate.stream);
+            }
+        }
+        selected
+    }
+
+    fn plan_jobs(
+        &self,
+        template: VideoBatchOption,
+        inputs: &[PathBuf],
+    ) -> Result<(TaskPlan, bool, bool), (Option<FieldKey>, String)> {
+        let output = template.output.clone();
+        let mut batch = VideoBatch::new(
+            template,
+            inputs,
+            self.subtitle_patterns(),
+            BatchTarget::Directory,
+        );
         let mut jobs = Vec::new();
         let mut notes = self.extract_probe_notes.clone();
         for (enabled, kind) in [
@@ -314,15 +331,7 @@ impl Draft {
                 ));
             }
         }
-        let mut selected = HashMap::<&Path, Vec<&StreamInfo>>::new();
-        for candidate in &self.extract_candidates {
-            if self.extract_candidate_enabled(candidate) && self.is_extract_picked(candidate) {
-                selected
-                    .entry(&candidate.input)
-                    .or_default()
-                    .push(&candidate.stream);
-            }
-        }
+        let selected = self.selected_tracks();
         let mut audio = false;
         let mut subtitles = false;
         let audio_format = self.resolved_extract_audio_format();
@@ -330,19 +339,7 @@ impl Draft {
         let input_format = self.resolved_input_format();
         for input in inputs {
             if self.has_main_job() {
-                if let Some(lookup) = lookups.get(input.parent().unwrap_or_else(|| Path::new(".")))
-                {
-                    let (groups, missing) = resolve_subtitles_for_video(input, &patterns, lookup);
-                    template.subtitles = groups;
-                    notes.extend(missing);
-                } else {
-                    template.subtitles.clear();
-                }
-                let (main_jobs, skipped) =
-                    plan_directory_batch(&template, std::slice::from_ref(input), &output)
-                        .map_err(|error| (None, error))?;
-                jobs.extend(main_jobs);
-                notes.extend(skipped);
+                jobs.push(batch.plan_video(input, &mut notes));
             }
             let Some(streams) = selected.get(input.as_path()) else {
                 continue;
@@ -365,9 +362,8 @@ impl Draft {
                 );
             }
             if self.remove_extracted {
-                let streams: Vec<_> = streams.iter().map(|stream| (*stream).clone()).collect();
                 jobs.push(
-                    build_remove_tracks_job(input, &streams, &output, &input_format)
+                    build_remove_tracks_job(input, streams.iter().copied(), &output, &input_format)
                         .map_err(|error| (None, error))?,
                 );
             }

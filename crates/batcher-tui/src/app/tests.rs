@@ -529,6 +529,50 @@ fn task_extract_audio_and_subtitle_and_remove_generate_separate_jobs() {
 }
 
 #[test]
+fn each_video_is_followed_by_its_own_selected_tracks_in_probe_order() {
+    use crate::task_form::ExtractCandidate;
+    use batcher_core::media::StreamKind;
+
+    let dir = media_dir("mixed-batch").canonicalize().unwrap();
+    std::fs::write(dir.join("b.mp4"), b"").unwrap();
+    let mut app = App::new(temp_store("mixed-batch"));
+    open_convert_task(&mut app, &dir, "混合任务");
+    app.draft.extract_audio = true;
+    app.draft.remove_extracted = true;
+    let track = |name: &str, index| ExtractCandidate {
+        input: dir.join(name),
+        stream: fake_stream(index, StreamKind::Audio, "aac"),
+    };
+    install_task_probe(
+        &mut app,
+        vec![
+            track("a.mp4", 1),
+            track("a.mp4", 2),
+            track("b.mp4", 1),
+            track("b.mp4", 2),
+        ],
+    );
+    for index in [3, 1, 0] {
+        app.draft.toggle_extract_candidate(index);
+    }
+    assert!(app.plan_new_task() && app.confirm_preview(false));
+    let outputs: Vec<_> = app.tasks[0]
+        .outputs
+        .iter()
+        .map(|path| Path::new(path).file_name().unwrap().to_str().unwrap())
+        .collect();
+    assert_eq!(
+        outputs,
+        [
+            "a.mkv", "a.a1.m4a", "a.a2.m4a", "a.mp4", "b.mkv", "b.a2.m4a", "b.mp4"
+        ]
+    );
+    let last = app.tasks[0].commands.last().unwrap();
+    assert!(last.iter().any(|arg| arg == "-0:2"));
+    assert!(!last.iter().any(|arg| arg == "-0:1"));
+}
+
+#[test]
 fn task_validation_reports_invalid_advance_and_subtitles() {
     let dir = media_dir("task-validate");
     let mut app = App::new(temp_store("task-validate-store"));

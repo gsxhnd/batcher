@@ -66,23 +66,20 @@ impl SubtitleDraft {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExtractCandidate {
     pub input: PathBuf,
     pub stream: StreamInfo,
 }
 
 impl ExtractCandidate {
-    pub fn matches(&self, pick: &ExtractPick) -> bool {
-        self.input == pick.input && self.stream.index == pick.stream.index
+    pub fn key(&self) -> (&Path, i64) {
+        (&self.input, self.stream.index)
     }
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct ExtractPick {
-    pub input: PathBuf,
-    pub stream: StreamInfo,
-}
+/// 勾选的轨道随草稿保存，探测出的候选列表仅在编辑期间保留。
+pub type ExtractPick = ExtractCandidate;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Draft {
@@ -204,27 +201,24 @@ impl Draft {
     pub fn is_extract_picked(&self, candidate: &ExtractCandidate) -> bool {
         self.extract_picks
             .iter()
-            .any(|pick| candidate.matches(pick))
+            .any(|pick| candidate.key() == pick.key())
     }
 
     pub fn toggle_extract_candidate(&mut self, index: usize) {
-        let Some(candidate) = self.extract_candidates.get(index).cloned() else {
+        let Some(candidate) = self.extract_candidates.get(index) else {
             return;
         };
-        if !self.extract_candidate_enabled(&candidate) {
+        if !self.extract_candidate_enabled(candidate) {
             return;
         }
         if let Some(position) = self
             .extract_picks
             .iter()
-            .position(|pick| candidate.matches(pick))
+            .position(|pick| candidate.key() == pick.key())
         {
             self.extract_picks.remove(position);
         } else {
-            self.extract_picks.push(ExtractPick {
-                input: candidate.input,
-                stream: candidate.stream,
-            });
+            self.extract_picks.push(candidate.clone());
         }
     }
 

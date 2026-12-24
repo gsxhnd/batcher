@@ -1,10 +1,10 @@
 use super::path::{
-    dialog_start, expand_home, folder_dialog, smart_dir_suggestions, suggestion_label,
-    sync_output_with_source,
+    dialog_start, folder_dialog, smart_dir_suggestions, suggestion_label, sync_output_with_source,
 };
-use super::{SheetAction, render_form_error, sheet_footer};
+use super::{SheetAction, SubmitMode, render_form_error, sheet_footer};
 use crate::app::empty_subtitle_group;
 use crate::components::{divider, ghost_icon, section_label};
+use crate::engine::expand_home;
 use crate::i18n::{Lang, tr};
 use crate::model::{LANGUAGES, SubtitleDraft, TaskDraft, language_label, language_title};
 use crate::tf;
@@ -25,10 +25,9 @@ pub fn new_task_form(
     lang: Lang,
     draft: &mut TaskDraft,
     workspace_dir: &Path,
-    preset_opts: &[(usize, String)],
-    auto_start: bool,
+    presets: &[batcher_core::model::Preset],
+    mode: SubmitMode,
     form_error: &str,
-    editing: bool,
 ) -> SheetAction {
     if let Some(paths) = ui.file_dialog_result(SOURCE_FOLDER_DIALOG)
         && let Some(path) = paths.first()
@@ -57,9 +56,7 @@ pub fn new_task_form(
     let t = ui.theme();
     let picked = draft.checked_files.len();
     let mut show_files = draft.show_checked_files;
-    if !form_error.is_empty() {
-        render_form_error(ui, form_error);
-    }
+    render_form_error(ui, form_error);
     ui.scroll().fill().children(|ui| {
         ui.column().w_fill().pb(12).gap(10).children(|ui| {
             if picked == 0 {
@@ -120,12 +117,17 @@ pub fn new_task_form(
                 });
                 ui.field(tr(lang, "转码预设", "Transcode preset"))
                     .children(|ui| {
-                        if preset_opts.is_empty() {
+                        if presets.is_empty() {
                             ui.text(tr(lang, "暂无预设", "No presets"))
                                 .text_sm()
                                 .muted();
                         } else {
-                            ui.select(&mut draft.preset, preset_opts).small().w_fill();
+                            let options: Vec<_> = presets
+                                .iter()
+                                .map(|preset| preset.name.as_str())
+                                .enumerate()
+                                .collect();
+                            ui.select(&mut draft.preset, &options).small().w_fill();
                         }
                     });
             });
@@ -225,19 +227,7 @@ pub fn new_task_form(
     } else {
         tr(lang, "请选择有效的源路径", "Choose a valid source path").into()
     };
-    let submit = if editing {
-        tr(lang, "保存修改", "Save changes")
-    } else if auto_start {
-        tr(lang, "加入并开始", "Add & Start")
-    } else {
-        tr(lang, "加入队列", "Add to Queue")
-    };
-    let icon = if editing {
-        IconName::Check
-    } else {
-        IconName::Plus
-    };
-    sheet_footer(ui, lang, &hint, submit, icon)
+    sheet_footer(ui, lang, &hint, mode, IconName::Plus)
 }
 
 fn checked_files(ui: &mut Ui<'_>, files: &[PathBuf], workspace: &Path) {

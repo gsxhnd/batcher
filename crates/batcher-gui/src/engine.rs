@@ -5,11 +5,11 @@
 
 mod execution;
 mod preview;
+mod source;
 mod task;
 mod workspace;
 
-pub(crate) use task::extract_output;
-pub use task::{SourceCount, SubtitleSpec, TaskSource};
+pub(crate) use source::{SourceCount, expand_home, extract_output};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

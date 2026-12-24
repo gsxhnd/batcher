@@ -1,8 +1,9 @@
 use std::path::Path;
 
-use super::path::{dialog_start, expand_home};
-use super::{SheetAction, render_form_error, sheet_footer};
+use super::path::dialog_start;
+use super::{SheetAction, SubmitMode, render_form_error, sheet_footer};
 use crate::components::{divider, ghost_icon, section_label};
+use crate::engine::expand_home;
 use crate::engine::extract_output;
 use crate::i18n::{Lang, tr};
 use crate::model::ExtractDraft;
@@ -16,9 +17,8 @@ pub fn extract_form(
     lang: Lang,
     draft: &mut ExtractDraft,
     workspace: &Path,
+    mode: SubmitMode,
     form_error: &str,
-    auto_start: bool,
-    editing: bool,
 ) -> SheetAction {
     if let Some(paths) = ui.file_dialog_result(VIDEO_DIALOG)
         && let Some(path) = paths.first()
@@ -95,23 +95,11 @@ pub fn extract_form(
             );
         });
     });
-    let submit = if editing {
-        tr(lang, "保存修改", "Save changes")
-    } else if auto_start {
-        tr(lang, "加入并开始", "Add & Start")
-    } else {
-        tr(lang, "加入队列", "Add to Queue")
-    };
-    let icon = if editing {
-        IconName::Check
-    } else {
-        IconName::Scissors
-    };
     sheet_footer(
         ui,
         lang,
         tr(lang, "1 个 MKV · 不重新编码", "1 MKV · No re-encoding"),
-        submit,
-        icon,
+        mode,
+        IconName::Scissors,
     )
 }

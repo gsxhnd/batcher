@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::*;
+use crate::model::{ExtractDraft, FormSnapshot, SubtitleDraft, TaskDraft};
 use batcher_core::command::PlannedJob;
 use batcher_core::model::Status;
 use batcher_core::plan::TaskPlan;
@@ -14,14 +15,11 @@ fn test_engine(name: &str) -> (Engine, PathBuf) {
     (Engine::new(store), root)
 }
 
-fn same_name(suffix: &str, default_track: bool) -> SubtitleSpec {
-    SubtitleSpec {
-        same_name: true,
+fn same_name(suffix: &str, default: bool) -> SubtitleDraft {
+    SubtitleDraft {
         suffix: suffix.into(),
-        file: PathBuf::new(),
-        language: "zho".into(),
-        title: "简体中文".into(),
-        default_track,
+        default,
+        ..crate::app::empty_subtitle_group()
     }
 }
 
@@ -31,22 +29,15 @@ fn rejects_gui_batch_and_extraction_that_would_overwrite_the_source() {
     let input = dir.join("source.mkv");
     fs::write(&input, b"video").unwrap();
     let path = input.to_str().unwrap();
-    let batch_error = engine
-        .create_task(
-            TaskSource::Path(path),
-            path,
-            "任务",
-            0,
-            false,
-            Vec::new(),
-            false,
-            Vec::new(),
-            true,
-        )
-        .unwrap_err();
-    let extract_error = engine
-        .create_extract_task(path, path, true, false, false, true)
-        .unwrap_err();
+    let mut batch = TaskDraft::new(path, path);
+    batch.overwrite = true;
+    let batch_error = engine.save_task(&batch, None).unwrap_err();
+
+    fs::create_dir(dir.join("result")).unwrap();
+    fs::hard_link(&input, extract_output(&input)).unwrap();
+    let mut extract = ExtractDraft::new(path);
+    extract.overwrite = true;
+    let extract_error = engine.save_extract_task(&extract, None).unwrap_err();
     assert!(batch_error.contains("输出与输入是同一个文件"));
     assert!(extract_error.contains("输出与输入是同一个文件"));
     assert!(engine.store.list_tasks().unwrap().is_empty());
@@ -66,19 +57,13 @@ fn same_name_subtitles_resolve_per_video_and_fonts_are_attached() {
     fs::create_dir_all(&fonts).unwrap();
     fs::write(fonts.join("SourceHan.otf"), b"font").unwrap();
 
-    let id = engine
-        .create_task(
-            TaskSource::Path(dir.to_str().unwrap()),
-            output.to_str().unwrap(),
-            "队列",
-            0,
-            true,
-            vec![same_name("zh.srt", true)],
-            true,
-            vec![fonts.join("SourceHan.otf")],
-            false,
-        )
-        .unwrap();
+    let mut draft = TaskDraft::new(dir.to_str().unwrap(), output.to_str().unwrap());
+    draft.add_subtitle = true;
+    draft.groups.push(same_name("zh.srt", true));
+    draft.add_fonts = true;
+    draft.fonts_dir = fonts.to_string_lossy().into_owned();
+    draft.sync_fonts(&fonts);
+    let id = engine.save_task(&draft, None).unwrap();
     let task = engine.task(&id).unwrap();
     assert_eq!(task.commands.len(), 2);
     for (command, stem) in task.commands.iter().zip(["ep01", "ep02"]) {
@@ -103,81 +88,29 @@ fn subtitle_and_font_options_are_validated() {
     let output = dir.join("result");
     let output = output.to_str().unwrap();
 
-    let no_subtitle = engine
-        .create_task(
-            TaskSource::Path(source),
-            output,
-            "队列",
-            0,
-            true,
-            Vec::new(),
-            false,
-            Vec::new(),
-            false,
-        )
-        .unwrap_err();
+    let mut draft = TaskDraft::new(source, output);
+    draft.add_subtitle = true;
+    let no_subtitle = engine.save_task(&draft, None).unwrap_err();
     assert!(no_subtitle.contains("至少添加一条字幕"));
 
-    let empty_suffix = engine
-        .create_task(
-            TaskSource::Path(source),
-            output,
-            "队列",
-            0,
-            true,
-            vec![same_name("", false)],
-            false,
-            Vec::new(),
-            false,
-        )
-        .unwrap_err();
+    draft.groups = vec![same_name("", false)];
+    let empty_suffix = engine.save_task(&draft, None).unwrap_err();
     assert!(empty_suffix.contains("后缀"));
 
-    let two_defaults = engine
-        .create_task(
-            TaskSource::Path(source),
-            output,
-            "队列",
-            0,
-            true,
-            vec![same_name("zh.srt", true), same_name("zh-Hant.srt", true)],
-            false,
-            Vec::new(),
-            false,
-        )
-        .unwrap_err();
+    draft.groups = vec![same_name("zh.srt", true), same_name("zh-Hant.srt", true)];
+    let two_defaults = engine.save_task(&draft, None).unwrap_err();
     assert!(two_defaults.contains("默认字幕"));
 
-    let missing_font = engine
-        .create_task(
-            TaskSource::Path(source),
-            output,
-            "队列",
-            0,
-            false,
-            Vec::new(),
-            true,
-            Vec::new(),
-            false,
-        )
-        .unwrap_err();
+    draft.add_subtitle = false;
+    draft.add_fonts = true;
+    let missing_font = engine.save_task(&draft, None).unwrap_err();
     assert!(missing_font.contains("字体"));
 
     let mp4 = dir.join("clip.mp4");
     fs::write(&mp4, b"video").unwrap();
-    let wrong_container = engine
-        .create_task(
-            TaskSource::Path(mp4.to_str().unwrap()),
-            output,
-            "队列",
-            0,
-            false,
-            Vec::new(),
-            true,
-            vec![dir.join("SourceHan.otf")],
-            false,
-        )
-        .unwrap_err();
+    draft.source = mp4.to_string_lossy().into_owned();
+    draft.font_files = vec![dir.join("SourceHan.otf")];
+    let wrong_container = engine.save_task(&draft, None).unwrap_err();
     assert!(wrong_container.contains("mkv/mka"));
     assert!(engine.store.list_tasks().unwrap().is_empty());
 }
@@ -188,32 +121,7 @@ fn resumes_at_the_second_command_and_leaves_the_completed_subtask_untouched() {
     let done = dir.join("done.mkv");
     let pending = dir.join("pending.mkv");
     fs::write(&done, "原有输出".as_bytes()).unwrap();
-    let jobs = [&done, &pending].map(|output| {
-        let mut argv = vec![
-            "ffmpeg",
-            "-hide_banner",
-            "-nostdin",
-            "-n",
-            "-f",
-            "lavfi",
-            "-i",
-            "color=size=16x16:rate=10",
-            "-t",
-            "0.2",
-            "-c:v",
-            "ffv1",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<Vec<_>>();
-        argv.push(output.to_string_lossy().into_owned());
-        PlannedJob {
-            argv,
-            output: output.clone(),
-            label: String::new(),
-            notes: Vec::new(),
-        }
-    });
+    let jobs = [lavfi_job(&done), lavfi_job(&pending)];
     let plan = TaskPlan::new(jobs.into(), Vec::new()).unwrap();
     let mut task = plan.into_task(Task::new("resume", "恢复", "队列"), "—");
     task.status = Status::Paused;
@@ -223,13 +131,7 @@ fn resumes_at_the_second_command_and_leaves_the_completed_subtask_untouched() {
     let completed = task.subtasks[0].clone();
     engine.tasks = vec![task];
     engine.start("resume").unwrap();
-    while engine.runs.contains_key("resume") {
-        let event = engine
-            .events_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap();
-        engine.apply_event(event);
-    }
+    pump(&mut engine, "resume");
     let task = engine.task("resume").unwrap();
     assert_eq!(task.status, Status::Done);
     assert_eq!(task.subtasks[0], completed);
@@ -291,23 +193,9 @@ fn checked_sources_enqueue_only_the_list_even_across_directories() {
         fs::write(file, b"video").unwrap();
     }
     let output = dir.join("output.v1");
-    let make_source = || TaskSource::Checked {
-        workspace: dir.to_str().unwrap(),
-        files: &files,
-    };
-    let id = engine
-        .create_task(
-            make_source(),
-            output.to_str().unwrap(),
-            "勾选测试",
-            0,
-            false,
-            Vec::new(),
-            false,
-            Vec::new(),
-            false,
-        )
-        .unwrap();
+    let mut draft = TaskDraft::new(dir.to_str().unwrap(), output.to_str().unwrap());
+    draft.checked_files = files.to_vec();
+    let id = engine.save_task(&draft, None).unwrap();
     let stored = engine.store.list_tasks().unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].id, id);
@@ -320,19 +208,7 @@ fn checked_sources_enqueue_only_the_list_even_across_directories() {
         assert!(PathBuf::from(argv.last().unwrap()).starts_with(&output));
     }
     fs::remove_file(&files[1]).unwrap();
-    let error = engine
-        .create_task(
-            make_source(),
-            output.to_str().unwrap(),
-            "勾选测试",
-            0,
-            false,
-            Vec::new(),
-            false,
-            Vec::new(),
-            false,
-        )
-        .unwrap_err();
+    let error = engine.save_task(&draft, None).unwrap_err();
     assert!(error.contains("also-selected.mkv"));
     assert_eq!(engine.store.list_tasks().unwrap().len(), 1);
 }
@@ -420,18 +296,8 @@ fn rerun_and_update_refuse_while_the_task_is_running() {
     engine.start("busy").unwrap();
     assert!(engine.is_running("busy"));
     assert!(engine.rerun("busy").unwrap_err().contains("已在执行"));
-    let update = engine.update_task(
-        "busy",
-        TaskSource::Path(dir.to_str().unwrap()),
-        "",
-        "改不了",
-        0,
-        false,
-        Vec::new(),
-        false,
-        Vec::new(),
-        false,
-    );
+    let draft = TaskDraft::new(dir.to_str().unwrap(), "");
+    let update = engine.save_task(&draft, Some("busy"));
     assert!(update.unwrap_err().contains("正在执行"));
 
     engine.stop("busy");
@@ -445,23 +311,14 @@ fn update_task_keeps_the_id_and_resets_progress() {
     fs::write(dir.join("a.mkv"), b"video").unwrap();
     let output = dir.join("result");
     let source = dir.to_str().unwrap();
-    let id = engine
-        .create_task(
-            TaskSource::Path(source),
-            output.to_str().unwrap(),
-            "原任务",
-            0,
-            false,
-            Vec::new(),
-            false,
-            Vec::new(),
-            false,
-        )
-        .unwrap();
-    engine.attach_form(
-        &id,
-        serde_json::json!({ "gui": { "kind": "task", "source": source } }),
-    );
+    let mut draft = TaskDraft::new(source, output.to_str().unwrap());
+    draft.queue_name = "原任务".into();
+    draft.preset = usize::MAX;
+    let id = engine.save_task(&draft, None).unwrap();
+    let original = engine.store.list_tasks().unwrap().remove(0);
+    let snapshot = original.task_form.as_ref().unwrap();
+    assert_eq!(snapshot["gui"]["preset"], engine.presets[0].id);
+    assert_eq!(snapshot["gui"]["queue_name"], "原任务");
     {
         let task = engine.task_mut(&id).unwrap();
         task.status = Status::Done;
@@ -471,21 +328,8 @@ fn update_task_keeps_the_id_and_resets_progress() {
         }
     }
 
-    engine
-        .update_task(
-            &id,
-            TaskSource::Path(source),
-            output.to_str().unwrap(),
-            "新任务",
-            0,
-            false,
-            Vec::new(),
-            false,
-            Vec::new(),
-            false,
-        )
-        .unwrap();
-
+    draft.queue_name = "新任务".into();
+    engine.save_task(&draft, Some(&id)).unwrap();
     assert_eq!(engine.tasks.len(), 1);
     let task = engine.task(&id).unwrap();
     assert_eq!(task.queue, "新任务");
@@ -496,26 +340,13 @@ fn update_task_keeps_the_id_and_resets_progress() {
             .iter()
             .all(|sub| sub.status == Status::Queued && sub.progress == 0.0)
     );
-    // 表单快照在重新规划后仍然保留，等调用方写入新的快照。
-    assert!(task.task_form.is_some());
     let stored = engine.store.list_tasks().unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].id, id);
-    assert_eq!(stored[0].queue, "新任务");
-
-    let missing = engine.update_task(
-        "missing",
-        TaskSource::Path(source),
-        output.to_str().unwrap(),
-        "不存在",
-        0,
-        false,
-        Vec::new(),
-        false,
-        Vec::new(),
-        false,
+    assert_eq!(stored, engine.tasks);
+    assert_eq!(
+        stored[0].task_form.as_ref().unwrap()["gui"]["queue_name"],
+        "新任务"
     );
-    assert!(missing.is_err());
+    assert!(engine.save_task(&draft, Some("missing")).is_err());
 }
 
 #[test]
@@ -523,20 +354,41 @@ fn update_extract_task_keeps_the_id() {
     let (mut engine, dir) = test_engine("update-extract");
     let source = dir.join("clip.mkv");
     fs::write(&source, b"video").unwrap();
-    let path = source.to_str().unwrap();
-    let id = engine
-        .create_extract_task(path, "", true, true, true, false)
-        .unwrap();
-
-    engine
-        .update_extract_task(&id, path, "", true, false, false, true)
-        .unwrap();
+    let mut draft = ExtractDraft::new(source.to_str().unwrap());
+    let id = engine.save_extract_task(&draft, None).unwrap();
+    draft.audio = false;
+    draft.subtitle = false;
+    draft.overwrite = true;
+    engine.save_extract_task(&draft, Some(&id)).unwrap();
 
     assert_eq!(engine.tasks.len(), 1);
     let task = engine.task(&id).unwrap();
     assert_eq!(task.status, Status::Queued);
     assert_eq!(task.commands.len(), 1);
+    assert!(task.command.iter().any(|arg| arg == "0:v?"));
+    assert!(
+        !task
+            .command
+            .iter()
+            .any(|arg| arg == "0:a?" || arg == "0:s?")
+    );
     let stored = engine.store.list_tasks().unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].id, id);
+    assert_eq!(stored, engine.tasks);
+    assert_eq!(
+        FormSnapshot::from_task_form(stored[0].task_form.as_ref().unwrap()),
+        Some(FormSnapshot::Extract(draft))
+    );
+}
+
+#[test]
+fn invalid_edit_preserves_the_saved_plan_and_form() {
+    let (mut engine, dir) = test_engine("invalid-edit");
+    fs::write(dir.join("a.mkv"), b"video").unwrap();
+    let mut draft = TaskDraft::new(dir.to_str().unwrap(), "");
+    let id = engine.save_task(&draft, None).unwrap();
+    let original = engine.store.list_tasks().unwrap();
+    draft.add_subtitle = true;
+    assert!(engine.save_task(&draft, Some(&id)).is_err());
+    assert_eq!(engine.tasks, original);
+    assert_eq!(engine.store.list_tasks().unwrap(), original);
 }
