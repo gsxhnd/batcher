@@ -1,17 +1,17 @@
 [workspace]
 members = [
-    "crates/batcher-core",
-    "crates/batcher-gui",
-    "crates/batcher-tui",
-    "crates/batcher",
+    "crates/otter-core",
+    "crates/otter-gui",
+    "crates/otter-tui",
+    "crates/otter",
 ]
 resolver = "2"
-default-members = ["crates/batcher"]
+default-members = ["crates/otter"]
 
 [workspace.dependencies]
-batcher-core = { path = "crates/batcher-core" }
-batcher-gui = { path = "crates/batcher-gui" }
-batcher-tui = { path = "crates/batcher-tui" }
+otter-core = { path = "crates/otter-core" }
+otter-gui = { path = "crates/otter-gui" }
+otter-tui = { path = "crates/otter-tui" }
 cpui = "0.4.3"
 crossterm = "0.28"
 home = "0.5"

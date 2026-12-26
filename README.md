@@ -1,4 +1,4 @@
-# batcher
+# otter
 
 基于 ffmpeg 的视频批处理工具，提供 Rust 桌面界面（GUI）和终端界面（TUI）。支持视频转码、添加字幕、添加字体、提取音频 / 字幕的任意组合；同一条 ffmpeg 命令可以一次完成多个输出操作，也可以逐条探测并选择具体轨道提取。
 
@@ -6,23 +6,23 @@
 
 ```text
 crates/
-  batcher-core/        核心库：任务快照、命令规划、媒体扫描/探测、队列与 SQLite 存储
-  batcher-gui/         CPUI 桌面界面：app/ 处理交互，engine/ 管理工作区和执行，views/ 渲染
-  batcher-tui/         ratatui + crossterm 终端界面：app/ 管理任务与预览，ui/ 渲染
-  batcher/             可执行入口：默认 GUI，--tui 启动终端界面
+  otter-core/        核心库：任务快照、命令规划、媒体扫描/探测、队列与 SQLite 存储
+  otter-gui/         CPUI 桌面界面：app/ 处理交互，engine/ 管理工作区和执行，views/ 渲染
+  otter-tui/         ratatui + crossterm 终端界面：app/ 管理任务与预览，ui/ 渲染
+  otter/             可执行入口：默认 GUI，--tui 启动终端界面
 ```
 
 ```bash
 cargo run                   # 启动桌面 GUI
 cargo run -- --tui         # 启动终端 TUI
-cargo build --release -p batcher
+cargo build --release -p otter
 ```
 
-GUI 和 TUI 共用 `batcher-core` 的命令生成、输出校验、任务快照和执行队列；界面各自负责表单、预览和调度。
+GUI 和 TUI 共用 `otter-core` 的命令生成、输出校验、任务快照和执行队列；界面各自负责表单、预览和调度。
 
 ## Rust TUI
 
-使用已构建的二进制时，进入待处理目录后运行 `batcher --tui`。TUI 以**启动时的当前目录**为默认源，输出默认放在源目录下的 `result/`；可以在表单中改成另一个目录或单个视频文件。
+使用已构建的二进制时，进入待处理目录后运行 `otter --tui`。TUI 以**启动时的当前目录**为默认源，输出默认放在源目录下的 `result/`；可以在表单中改成另一个目录或单个视频文件。
 
 | 按键 | 操作 |
 | --- | --- |
@@ -47,9 +47,9 @@ GUI 和 TUI 共用 `batcher-core` 的命令生成、输出校验、任务快照�
 
 ## 数据存储
 
-数据目录默认是 `~/.config/batcher/`，可用 `BATCHER_DATA_DIR` 覆盖：
+数据目录默认是 `~/.config/otter/`，可用 `OTTER_DATA_DIR` 覆盖：
 
-- `batcher.db`：SQLite，通过 SeaORM 访问；保存任务、任务快照、自定义预设和元数据。
+- `otter.db`：SQLite，通过 SeaORM 访问；保存任务、任务快照、自定义预设和元数据。
 - `shell.conf`：GUI 设置。
 - 首次打开且数据库里没有预设记录时写入内置预设；之后以数据库为准。数据目录下的旧版 `presets/advance_presets.json` 会在初始化时导入一次。
 - 旧 Go 版的 bbolt 数据库不会自动转换。
@@ -59,7 +59,7 @@ GUI 和 TUI 共用 `batcher-core` 的命令生成、输出校验、任务快照�
 ```bash
 cargo fmt --all -- --check
 cargo test --workspace
-cargo build -p batcher
+cargo build -p otter
 ```
 
 ffmpeg 相关测试需要本机已安装 `ffmpeg` 和 `ffprobe`。测试会在临时目录运行时生成微型媒体文件，不依赖仓库内 testdata。ffmpeg 常用参数速查见 [docs/ffmpeg.md](docs/ffmpeg.md)。

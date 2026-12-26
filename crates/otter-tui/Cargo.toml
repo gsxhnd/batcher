@@ -1,0 +1,14 @@
+[package]
+name = "otter-tui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+otter-core = { workspace = true }
+base64 = "0.22"
+crossterm = { workspace = true }
+ratatui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+unicode-width = { workspace = true }

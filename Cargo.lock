@@ -450,53 +450,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
-name = "batcher"
-version = "0.1.0"
-dependencies = [
- "batcher-core",
- "batcher-gui",
- "batcher-tui",
-]
-
-[[package]]
-name = "batcher-core"
-version = "0.1.0"
-dependencies = [
- "home",
- "rustix 1.1.6",
- "same-file",
- "sea-orm",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "batcher-gui"
-version = "0.1.0"
-dependencies = [
- "batcher-core",
- "cpui",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "batcher-tui"
-version = "0.1.0"
-dependencies = [
- "base64",
- "batcher-core",
- "crossterm 0.28.1",
- "ratatui",
- "serde",
- "serde_json",
- "unicode-width",
-]
-
-[[package]]
 name = "bit-set"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2557,6 +2510,53 @@ checksum = "9aa2b01e1d916879f73a53d01d1d6cee68adbb31d6d9177a8cfce093cced1d50"
 dependencies = [
  "futures-core",
  "pin-project-lite",
+]
+
+[[package]]
+name = "otter"
+version = "0.1.0"
+dependencies = [
+ "otter-core",
+ "otter-gui",
+ "otter-tui",
+]
+
+[[package]]
+name = "otter-core"
+version = "0.1.0"
+dependencies = [
+ "home",
+ "rustix 1.1.6",
+ "same-file",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "otter-gui"
+version = "0.1.0"
+dependencies = [
+ "cpui",
+ "otter-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "otter-tui"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "crossterm 0.28.1",
+ "otter-core",
+ "ratatui",
+ "serde",
+ "serde_json",
+ "unicode-width",
 ]
 
 [[package]]

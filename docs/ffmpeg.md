@@ -2,7 +2,7 @@
 
 > 系统环境中需要预先安装 ffmpeg
 
-batcher 中勾选"视频转码"后填写/选择的"高级自定义参数"会解析为独立参数，放在所有输入之后、输出路径之前。支持引号和转义，不经 shell 执行。以下是常用组合参考。
+otter 中勾选"视频转码"后填写/选择的"高级自定义参数"会解析为独立参数，放在所有输入之后、输出路径之前。支持引号和转义，不经 shell 执行。以下是常用组合参考。
 
 ## CPU 编码（libx264 / libx265）
 
@@ -48,7 +48,7 @@ ffmpeg -i INPUT -sub_charenc UTF-8 -i INPUT.ass -map 0 -map '-0:s?' -map 1:s:0 -
   -metadata:s:s:0 language=chi -metadata:s:s:0 title="简体中文" OUTPUT
 ```
 
-batcher 组合流程会为每条字幕追加独立输入，并只取该输入的首条字幕流。默认先映射原视频的非字幕流，再映射新增字幕，最后保留原字幕，新增字幕序号因此从 0 开始且不依赖原字幕数量。
+otter 组合流程会为每条字幕追加独立输入，并只取该输入的首条字幕流。默认先映射原视频的非字幕流，再映射新增字幕，最后保留原字幕，新增字幕序号因此从 0 开始且不依赖原字幕数量。
 
 高级参数中的空格需要正确引用，例如 `-metadata title="hello  world"` 会保留标题中的两个空格。输入参数 `-i`、覆盖选项 `-y`、进度通道 `-progress`、提前显示信息并退出的选项，以及明显的额外输出/写文件选项不允许写入高级参数。
 
@@ -61,7 +61,7 @@ ffmpeg -i INPUT -map 0 -c copy -attach fonts/FONT.ttf \
   -metadata:s:t:m:filename:FONT.ttf mimetype=application/x-truetype-font OUTPUT.mkv
 ```
 
-字体 MIME 元数据按附件文件名匹配，不依赖原视频已有的附件数量，也不会改写其他附件的 MIME 类型。batcher 生成的命令会自动把字体路径转成正斜杠。
+字体 MIME 元数据按附件文件名匹配，不依赖原视频已有的附件数量，也不会改写其他附件的 MIME 类型。otter 生成的命令会自动把字体路径转成正斜杠。
 
 ## 相关工具
 

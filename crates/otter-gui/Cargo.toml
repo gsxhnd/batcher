@@ -1,0 +1,11 @@
+[package]
+name = "otter-gui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+otter-core = { workspace = true }
+cpui = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }

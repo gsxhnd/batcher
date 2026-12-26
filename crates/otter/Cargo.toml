@@ -1,0 +1,14 @@
+[package]
+name = "otter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "otter"
+path = "src/main.rs"
+
+[dependencies]
+otter-core = { workspace = true }
+otter-gui = { workspace = true }
+otter-tui = { workspace = true }
